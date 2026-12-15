@@ -180,10 +180,13 @@ def test_the_credential_path_does_not_need_the_excluded_module():
     weread_core is present in every bundle and owns PRIVATE, so the path must
     resolve from it.
     """
-    spec = (HERE.parent / "packaging" / "WeReadDesktop.spec").read_text(encoding="utf-8")
-    assert '"weread_desktop"' in spec, "the exclusion this test guards against is gone"
-    assert "weread_desktop" in spec.split("excludes=[")[1].split("]")[0], \
-        "weread_desktop is no longer excluded; this guard may need revisiting"
+    # The Tk GUI is no longer packaged (Rust GUI + Rust worker are the final
+    # runtime); keep the reference implementation importable and verify the
+    # Rust GUI packaging target owns the release layout.
+    assert (HERE.parent / "tools" / "package_gui.py").is_file()
+    assert (HERE.parent / "rust-gui" / "Cargo.toml").is_file()
+    assert (HERE.parent / "rust-gui" / "src" / "settings.rs").is_file()
+    assert not (HERE.parent / "packaging" / "WeReadDesktop.spec").exists()
 
     source = (HERE / "first_run.py").read_text(encoding="utf-8")
     assert "weread_core" in source, \

@@ -10,6 +10,9 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 
+# Rust worker build output
+rust-worker/target/
+
 # Local scratch
 *.log
 *.bak
@@ -40,3 +43,5 @@ credentials.json
 #   *.spec / installer\*.iss / installer\*.isl  - reproducible build + installer definition
 #   assets\ (icons) / docs\screenshots\ (README 用的对外截图，需随界面更新)
 #   *.py / *.lua / *.html / *.md                 - source and its tests
+rust-gui/target/
+rust-gui/.cargo/

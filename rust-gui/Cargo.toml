@@ -1,0 +1,29 @@
+[package]
+name = "weread-desktop"
+version = "1.0.12"
+edition = "2021"
+
+[lib]
+name = "weread_desktop_lib"
+path = "src/lib.rs"
+
+[[bin]]
+name = "WeReadDesktop"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "system_fonts", "accesskit", "clipboard", "links"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+regex = "1"
+sha2 = "0.10"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "gzip", "rustls-tls"] }
+url = "2"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = true

@@ -311,11 +311,14 @@ worker 启动、登录校验和断点扫描需要几秒；首次安装后系统�
 
 | 路径 | 内容 |
 |---|---|
-| `weread/desktop_app.py` | Tk 图形界面 |
+| `rust-gui/` | Rust 图形界面 `WeReadDesktop.exe`（eframe/egui，通过 stdio 驱动 worker） |
+| `weread/desktop_app.py` | 旧 Tk 图形界面（开发对照/测试参考，不再打包） |
 | `weread/weread_desktop.py` | 导出引擎（协议、抓取、打包、附录） |
-| `weread/weread_worker.py` | 进程入口：引擎模式与扫码登录模式 |
+| `rust-worker/` | Rust 下载引擎 `WeReadWorker.exe`（mlua LuaJIT；打包后替代 Python worker） |
+| `weread/weread_worker.py` | 旧 Python worker 入口（开发测试/参考实现） |
 | `weread/unified_appendix.py` | 「注释和想法」附录生成与校验 |
-| `packaging/*.spec` | 两个 PyInstaller 打包描述（GUI / worker） |
+| `tools/package_gui.py` | 构建并打包 Rust GUI 到 `release-fresh\WeReadDesktop` |
+| `tools/package_worker.py` | 构建并打包 Rust worker 到 `release-fresh\WeReadWorker` |
 | `installer/WeReadDesktop.iss` | Inno Setup 安装脚本 |
 | `tests/` | Python 测试 |
 
@@ -330,10 +333,16 @@ python -m pytest -q
 打包：
 
 ```
-pyinstaller --distpath release-fresh --workpath build-fresh-gui packaging/WeReadWorker.spec
-pyinstaller --distpath release-fresh --workpath build-fresh-gui packaging/WeReadDesktop.spec
-"%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe" installer/WeReadDesktop.iss
+python tools/package_gui.py             # cargo build --release --bin WeReadDesktop -> release-fresh\WeReadDesktop
+python tools/package_worker.py          # cargo build --release + 插件 + 许可 -> release-fresh\WeReadWorker
+python tools/sync_version.py
+"%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe" installer\WeReadDesktop.iss
 ```
+
+Rust GUI 需要 Rust 工具链（`rustup`）；Rust worker 还需要 C 编译器/`make`（mlua 的 vendored LuaJIT
+构建用：Windows GNU 工具链需 MSYS2 的 make，MSVC 工具链需 Visual Studio Build Tools）。
+发布前运行 `python tools/sync_version.py` 会同时更新 `installer/WeReadDesktop.iss`、
+`rust-worker/Cargo.toml` 与 `rust-gui/Cargo.toml` 的版本号。
 
 产物：`release-installer\WeReadDownloader-Setup.exe`。
 
