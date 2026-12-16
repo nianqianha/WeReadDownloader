@@ -511,30 +511,27 @@ def test_desktop_graphics_key_constant() -> None:
 
 
 def test_installer_closes_the_running_apps() -> None:
-    """AppMutex must name the mutexes the programs actually create.
+    """升级时安装程序要自动关闭正在运行的程序，而不是弹「请手动关闭」。
 
-    CloseApplications=yes works by looking for a running process holding one of
-    these mutexes. When desktop_app.py was renamed to WeReadDownloader-Graphics
-    and this list kept WeReadDesktop-Graphics, the installer stopped recognising
-    a running GUI: it tried to overwrite a locked exe and failed with "access is
-    denied" instead of offering to close it. The name lives in two
-    files, so nothing keeps them together except this test.
+    2026-12-16：用户反馈升级时被要求手动关闭程序。根因是 [Setup] 里声明了
+    AppMutex=WeReadDownloader-Graphics —— AppMutex 命中时 Inno 会显示阻塞提示
+    要求用户手动关闭程序，它并不会自动关闭进程。改为 CloseApplications=force，
+    由 Windows Restart Manager 检测占用文件的进程并直接关闭（静默安装同样生效）。
     """
     import re
     from pathlib import Path
 
-    from desktop_app import SINGLE_INSTANCE_KEY
-
     iss = Path(__file__).resolve().parent.parent / "installer" / "WeReadDesktop.iss"
     text = iss.read_text(encoding="utf-8", errors="replace")
-    match = re.search(r"^AppMutex=(.+)$", text, re.MULTILINE)
-    assert match, "AppMutex is missing from the installer script"
-
-    listed = {name.strip() for name in match.group(1).split(",") if name.strip()}
-    assert SINGLE_INSTANCE_KEY in listed, (
-        "installer AppMutex does not list the GUI mutex %r (it has %s), so "
-        "CloseApplications cannot find a running GUI"
-        % (SINGLE_INSTANCE_KEY, sorted(listed)))
+    assert not re.search(r"^AppMutex=", text, re.MULTILINE), (
+        "AppMutex makes Setup block with a 'please close the app' prompt; "
+        "use CloseApplications=force instead so upgrades close it automatically"
+    )
+    match = re.search(r"^CloseApplications=(.+)$", text, re.MULTILINE)
+    assert match, "CloseApplications is missing from the installer script"
+    assert match.group(1).strip().lower() == "force", (
+        "CloseApplications must be force so a running app is closed without asking"
+    )
 
 
 def test_installer_purges_stale_bundles_on_upgrade() -> None:

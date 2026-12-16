@@ -294,6 +294,8 @@ impl App {
             app.auth_text = "检查中…".to_string();
             app.start_service(JobAction::Auth, "auth", serde_json::json!({}), "", "");
         }
+        // 与旧版一致：启动后静默查一次更新，有新版且不忙时弹提示。
+        app.backend.check_update(true);
         app
     }
 
@@ -624,13 +626,17 @@ impl App {
                 self.update_checking = false;
                 self.update_latest = latest.clone();
                 if silent {
-                    // Startup silent check does not interrupt the user.
+                    // 与旧版一致：启动静默检查发现新版时，不忙且没有别的弹窗才提示。
                     if let Some(rel) = latest {
                         if updater::is_newer(env!("CARGO_PKG_VERSION"), &rel.version) {
                             self.set_status(format!(
                                 "发现新版本 v{}，可在设置页更新。",
                                 rel.version
                             ));
+                            let busy = self.queue_running || self.current_export_job.is_some();
+                            if !busy && matches!(self.modal, Modal::None) {
+                                self.modal = Modal::Update { release: rel };
+                            }
                         }
                     }
                 } else {
@@ -885,13 +891,13 @@ impl App {
                         .unwrap_or_else(|| "登录状态检查未通过。".into());
                     let component_missing =
                         friendly.contains("缺少下载组件") || friendly.contains("WeReadWorker");
-                    self.auth_text = if component_missing {
-                        "检查失败".into()
-                    } else {
-                        "需要登录".into()
-                    };
+                    let network_failure = friendly.contains("连接微信读书")
+                        || friendly.contains("安全连接失败")
+                        || friendly.contains("超时")
+                        || friendly.contains("服务暂时返回异常");
+                    self.auth_text = auth_failure_label(&friendly).into();
                     self.auth_ok = false;
-                    if component_missing || !self.silent_auth_pending {
+                    if component_missing || network_failure || !self.silent_auth_pending {
                         self.set_status(friendly);
                     }
                 }
@@ -1180,16 +1186,7 @@ impl App {
 
         // Star 卡片固定在侧栏底部（默认打开；设置里可关闭）。
         if self.show_star_card {
-            ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(14.0);
-                    ui.vertical(|ui| {
-                        ui.set_width((ui.available_width() - 14.0).max(1.0));
-                        star_card(ui);
-                    });
-                });
-            });
+            place_star_card(ui);
         }
     }
 
@@ -3289,11 +3286,19 @@ impl App {
                         });
                     });
                 if download {
-                    self.update_downloading = true;
-                    self.backend
-                        .download_update(release.setup_url.clone(), release.version.clone());
-                    self.set_status(format!("正在下载 v{} 安装包…", release.version));
-                    self.modal = Modal::None;
+                    let busy = self.queue_running || self.current_export_job.is_some();
+                    if busy {
+                        self.modal = Modal::Notice {
+                            title: "更新".into(),
+                            message: "当前有下载任务在运行，请等队列结束或暂停后再更新。".into(),
+                        };
+                    } else {
+                        self.update_downloading = true;
+                        self.backend
+                            .download_update(release.setup_url.clone(), release.version.clone());
+                        self.set_status(format!("正在下载 v{} 安装包…", release.version));
+                        self.modal = Modal::None;
+                    }
                 } else if !close {
                     self.modal = Modal::Update { release };
                 }
@@ -3542,6 +3547,23 @@ fn draw_nav_icon(ui: &mut egui::Ui, page: Page, active: bool) {
     }
 }
 
+// 登录检查失败时给状态牌用哪个词：只有明确的凭证/会话问题才显示「需要登录」，
+// 网络/连接失败和缺组件都显示「检查失败」，避免误导用户去重扫。
+fn auth_failure_label(friendly: &str) -> &'static str {
+    let component_missing = friendly.contains("缺少下载组件") || friendly.contains("WeReadWorker");
+    let network_failure = friendly.contains("连接微信读书")
+        || friendly.contains("安全连接失败")
+        || friendly.contains("超时")
+        || friendly.contains("服务暂时返回异常");
+    let needs_login = !network_failure
+        && (friendly.contains("登录") || friendly.contains("凭证") || friendly.contains("会话"));
+    if component_missing || network_failure || !needs_login {
+        "检查失败"
+    } else {
+        "需要登录"
+    }
+}
+
 // 侧栏底部 Star 卡片（样式 1）：可在设置里关闭。
 fn star_card(ui: &mut egui::Ui) {
     egui::Frame::NONE
@@ -3577,6 +3599,26 @@ fn star_card(ui: &mut egui::Ui) {
                 open_url("https://github.com/nianqianha/WeReadDownloader");
             }
         });
+}
+
+// Star 卡片块高度（Frame 内边距 20 + 两行文字 32 + 间距 6 + 按钮 26 + 间距与描边余量）。
+const STAR_CARD_BLOCK_H: f32 = 100.0;
+
+// 把 Star 卡片推到侧栏底部，离底部留约 10px；小窗口时退回 6px 间距，避免卡片被裁。
+fn place_star_card(ui: &mut egui::Ui) {
+    let avail = ui.available_height();
+    if avail > STAR_CARD_BLOCK_H + 10.0 {
+        ui.add_space(avail - STAR_CARD_BLOCK_H - 10.0);
+    } else {
+        ui.add_space(6.0);
+    }
+    ui.horizontal(|ui| {
+        ui.add_space(14.0);
+        ui.vertical(|ui| {
+            ui.set_width((ui.available_width() - 14.0).max(1.0));
+            star_card(ui);
+        });
+    });
 }
 
 fn card_frame() -> egui::Frame {
@@ -4281,5 +4323,60 @@ mod tests {
     #[test]
     fn fmt_time_is_non_empty() {
         assert!(!fmt_time(SystemTime::now()).is_empty());
+    }
+
+    #[test]
+    fn auth_failure_does_not_say_need_login_for_network_errors() {
+        assert_eq!(
+            auth_failure_label("连接微信读书服务失败，请检查网络和登录状态后重试。"),
+            "检查失败"
+        );
+        assert_eq!(
+            auth_failure_label("缺少下载组件 WeReadWorker.exe"),
+            "检查失败"
+        );
+        assert_eq!(
+            auth_failure_label(
+                "微信读书的登录会话已失效，请点右上角账号按钮重新扫码登录，然后点“开始下载 / 继续下载”重试。已下载的章节会保留。"
+            ),
+            "需要登录"
+        );
+        assert_eq!(
+            auth_failure_label(
+                "还没有配置微信读书基础凭证。请点顶栏「登录 / 切换账号」完成登录后重试。"
+            ),
+            "需要登录"
+        );
+    }
+
+    #[test]
+    fn star_card_sits_at_sidebar_bottom_without_clipping() {
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(216.0, 650.0),
+            )),
+            ..Default::default()
+        };
+        let mut card_bottom = 0.0f32;
+        let mut full = ctx.run_ui(raw, |ui| {
+            // 模拟侧栏：上方导航占掉约 370px，下面放 Star 卡片。
+            ui.set_width(216.0);
+            ui.add_space(370.0);
+            place_star_card(ui);
+            card_bottom = ui.min_rect().max.y;
+        });
+        // run_ui 产出的纹理增量必须由后端处理；这里只是布局测试，显式清空再 drop，
+        // 否则 epaint 会按「未应用的增量」panic。
+        full.textures_delta.clear();
+        assert!(
+            card_bottom <= 650.0,
+            "star card clipped below sidebar bottom: {card_bottom}"
+        );
+        assert!(
+            card_bottom >= 600.0,
+            "star card should sit near the bottom: {card_bottom}"
+        );
     }
 }

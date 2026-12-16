@@ -57,15 +57,12 @@ Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
 SetupIconFile=..\assets\weread-project.ico
-; 声明本安装包会创建的互斥体，安装/卸载时据此识别正在运行的实例并提示关闭，
-; 与程序内的单实例守卫（rust-gui/src/core.rs claim_single_instance）用同一组名字。
-; 这个名字必须和 rust-gui/src/core.rs 的 SINGLE_INSTANCE_KEY 逐字一致：改名时漏了这里，
-; CloseApplications 就再也认不出正在运行的实例，安装会直接去覆盖被占用的 exe，
-; 报 "拒绝访问" 而不是提示关闭。
-; test_multi_account_isolation.test_installer_closes_the_running_apps 会守住这两处。
-; 1.0.5 起只有图形版：Web 的互斥体名随网页版一起删了，留着没有任何东西会去创建它。
-AppMutex=WeReadDownloader-Graphics
-CloseApplications=yes
+; 升级时自动关闭正在运行的 WeReadDownloader：用 Windows Restart Manager
+; （CloseApplications=force）检测占用要更新文件的进程并直接关闭，不再弹
+; 「检测到程序正在运行，请手动关闭」的阻塞提示。AppMutex 正是那个手动关闭提示的
+; 来源，所以不再声明；程序内的单实例守卫（rust-gui/src/core.rs claim_single_instance）不受影响。
+; test_multi_account_isolation.test_installer_closes_the_running_apps 守住这条策略。
+CloseApplications=force
 RestartApplications=no
 SetupLogging=yes
 UninstallDisplayName={#MyAppName}
