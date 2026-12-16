@@ -1,0 +1,24 @@
+.wr-ap-h1{margin:0 0 .6em 0;font-size:1.3em;}
+.wr-ap-sec{margin:1.6em 0 .5em 0;font-size:1.05em;font-weight:bold;color:#222;
+  border-bottom:1px solid #bbb;padding-bottom:.25em;}
+.wr-ap-item{margin:0 0 .3em 0;text-indent:0;font-size:.88em;}
+.wr-ap-back{font-weight:bold;margin-right:.3em;text-decoration:none;color:#0366d6;}
+.wr-ap-quote{font-weight:bold;color:#333;}
+.wr-ap-author{color:#222;font-weight:bold;}
+.wr-ap-text{color:#333;}
+.wr-ap-likes{color:#888;font-size:.92em;white-space:nowrap;}
+.wr-ap-none{color:#888;font-style:italic;}
+.wr-ap-sub{margin:.9em 0 .4em 0;font-size:.95em;font-weight:bold;color:#555;}
+.wr-ap-note{color:#333;}
+.wr-ap-origin{color:#888;font-size:.92em;}
+/* 正文角标（想法）：上标、蓝色、可点 */
+.wr-fn-ref{display:inline;font-size:.72em;vertical-align:super;line-height:1;
+  white-space:nowrap;margin-left:.05em;}
+.wr-fn-ref a{text-decoration:none;color:#0366d6;}
+/* 正文注角标：橙色实心圆「注」位图（对齐微信读书视觉）
+   旧做法用 CSS 画圆：圆框跟着字体走，换第三方字体时行高/字宽对不上，圆容易
+   被挤成椭圆（issue #96）。现在是透明底正圆 PNG，不挑字体；尺寸用 em，随正文
+   字号缩放，竖直对齐沿用上标。 */
+.wr-fn-mark{display:inline-block;font-size:.85em;line-height:1;margin:0 .12em;
+  vertical-align:super;text-decoration:none;}
+.wr-fn-mark img{width:1em;height:1em;border:0;padding:0;vertical-align:middle;}

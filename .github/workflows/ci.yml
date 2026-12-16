@@ -48,6 +48,54 @@ jobs:
         # 也算作拦截项，那正是本地 pre-push 钩子省略它的原因。发布前要更严的话，
         # 在这里改成 `python weread/privacy_gate.py --strict`。
 
+  rust-worker:
+    name: rust worker (Windows)
+    # Rust 下载引擎：mlua vendored LuaJIT + reqwest/rustls/zip/tar；windows-latest
+    # 自带 MSVC Build Tools，luajit-src 在 MSVC 下走 msvcbuild.bat，不需要 make。
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: 格式检查
+        run: cargo fmt --manifest-path rust-worker/Cargo.toml --check
+
+      - name: Clippy
+        run: cargo clippy --manifest-path rust-worker/Cargo.toml --all-targets -- -D warnings
+
+      - name: Rust 单元测试
+        run: cargo test --manifest-path rust-worker/Cargo.toml
+
+      - name: Release 构建
+        run: cargo build --release --manifest-path rust-worker/Cargo.toml --bin weread-worker
+
+  rust-gui:
+    name: rust gui (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: 格式检查
+        run: cargo fmt --manifest-path rust-gui/Cargo.toml --check
+
+      - name: Clippy
+        run: cargo clippy --manifest-path rust-gui/Cargo.toml --all-targets -- -D warnings
+
+      - name: Rust 单元测试
+        run: cargo test --manifest-path rust-gui/Cargo.toml
+
+      - name: Release 构建
+        run: cargo build --release --manifest-path rust-gui/Cargo.toml --bin WeReadDesktop
+
   tests:
     name: tests (Windows / Python 3.9)
     # 必须用 Windows：被测代码依赖 DPAPI、icacls、单实例互斥体和

@@ -42,8 +42,11 @@ SOURCE = _plugin_source()
 
 
 def check_worker_distribution(dist: Path) -> None:
-    # The frozen bundle structure is WeReadWorker/_internal/... not WeReadWorker/WeReadWorker/_internal/...
-    bundled = dist / "_internal" / PLUGIN_RELATIVE
+    # Rust worker layout (tools/package_worker.py): WeReadWorker/kindle_data/...
+    # legacy PyInstaller layout: WeReadWorker/_internal/kindle_data/...
+    bundled = dist / PLUGIN_RELATIVE
+    if not bundled.is_file():
+        bundled = dist / "_internal" / PLUGIN_RELATIVE
     if not SOURCE.is_file():
         raise AssertionError(f"plugin source is missing: {SOURCE}")
     if not bundled.is_file():

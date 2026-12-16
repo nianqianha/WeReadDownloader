@@ -59,7 +59,7 @@ ARTWORK = (".jpeg", ".jpg", ".png", ".gif", ".bmp", ".webp", ".tif", ".tiff")
 # images -- which is the only thing the artwork rule exists to stop. Note these
 # are matched case-insensitively, and every capture must still be free of
 # credentials and personal data before it is committed.
-OURS_ARTWORK = ("design/", "docs/screenshots/")
+OURS_ARTWORK = ("design/", "docs/screenshots/", "rust-gui/assets/")
 
 # Path fragments that mean "vendored, not ours" -- skipped for secret scanning
 # because third-party code legitimately contains words like "token".
@@ -67,7 +67,7 @@ VENDORED = ("release-", "build-", "build/", "debug", "dist/", "_internal",
             "node_modules", "kindle_data", "jedi/", "typeshed")
 
 SCANNABLE = (".py", ".lua", ".html", ".css", ".js", ".iss", ".json",
-             ".md", ".txt", ".cfg", ".toml", ".yaml", ".yml")
+             ".md", ".txt", ".cfg", ".toml", ".yaml", ".yml", ".rs")
 
 PATTERNS = (
     ("wr_skey literal",   re.compile(r"wr_skey\s*[=:]\s*[\"'](?![\"'])[^\"']{8,}")),

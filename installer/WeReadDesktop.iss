@@ -22,8 +22,9 @@
 ; 而且因为 weread/ 不是包、相对导入被 except 吞掉，first_run 模块根本没被打进
 ; 包。结果是全新安装后程序只报 "Credential file not found" 而没有出路。
 ; 1.0.4 删掉组件选择界面与网页版：见文件头设计要点。
-#define MyAppVersion "1.0.12"
+#define MyAppVersion "1.0.13"
 #define MyAppPublisher "Kindle 桌面端项目"
+#define MyUninstallerBase "卸载 WeReadDownloader"
 
 [Setup]
 AppId={{7C4B2E51-9A3D-4C7B-8E15-6F2A9D4B7C30}
@@ -56,18 +57,16 @@ Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
 SetupIconFile=..\assets\weread-project.ico
-; 声明本安装包会创建的互斥体，安装/卸载时据此识别正在运行的实例并提示关闭，
-; 与程序内的单实例守卫（weread_core.claim_single_instance）用同一组名字。
-; 这个名字必须和 desktop_app.py 的 SINGLE_INSTANCE_KEY 逐字一致：改名时漏了这里，
-; CloseApplications 就再也认不出正在运行的实例，安装会直接去覆盖被占用的 exe，
-; 报 "拒绝访问" 而不是提示关闭。
-; test_multi_account_isolation.test_installer_closes_the_running_apps 会守住这两处。
-; 1.0.5 起只有图形版：Web 的互斥体名随网页版一起删了，留着没有任何东西会去创建它。
-AppMutex=WeReadDownloader-Graphics
-CloseApplications=yes
+; 升级时自动关闭正在运行的 WeReadDownloader：用 Windows Restart Manager
+; （CloseApplications=force）检测占用要更新文件的进程并直接关闭，不再弹
+; 「检测到程序正在运行，请手动关闭」的阻塞提示。AppMutex 正是那个手动关闭提示的
+; 来源，所以不再声明；程序内的单实例守卫（rust-gui/src/core.rs claim_single_instance）不受影响。
+; test_multi_account_isolation.test_installer_closes_the_running_apps 守住这条策略。
+CloseApplications=force
 RestartApplications=no
 SetupLogging=yes
 UninstallDisplayName={#MyAppName}
+UninstallDisplayIcon={app}\WeReadDesktop\WeReadDesktop.exe
 VersionInfoCompany={#MyAppPublisher}
 VersionInfoDescription={#MyAppName} 安装程序
 VersionInfoProductName={#MyAppName}
@@ -120,7 +119,6 @@ Source: "..\THIRD_PARTY_LICENSES.txt"; DestDir: "{app}"; Flags: ignoreversion
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\WeReadDesktop\WeReadDesktop.exe"; \
     WorkingDir: "{app}\WeReadDesktop"; IconFilename: "{app}\assets\weread-app.ico"
-Name: "{group}\卸载 {#MyAppName}"; Filename: "{uninstallexe}"
 
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\WeReadDesktop\WeReadDesktop.exe"; \
     WorkingDir: "{app}\WeReadDesktop"; IconFilename: "{app}\assets\weread-app.ico"; \
@@ -139,6 +137,8 @@ Filename: "{app}\WeReadDesktop\WeReadDesktop.exe"; Description: "立即启动 {#
 Type: filesandordirs; Name: "{app}\WeReadDesktop"
 Type: filesandordirs; Name: "{app}\WeReadWeb"
 Type: filesandordirs; Name: "{app}\WeReadWorker"
+Type: files; Name: "{group}\卸载 {#MyAppName}.lnk"
+Type: dirifempty; Name: "{group}"
 
 [InstallDelete]
 ; 1.0.0 把程序装在 {autopf}\WeReadDesktop，1.0.1 起目录名与产品名统一为
@@ -149,4 +149,87 @@ Type: filesandordirs; Name: "{autopf}\WeReadDesktop"
 ; 新版本里没有的文件（实测：旧插件目录残留 .git/199 个文件、tests/__pycache__）
 ; 会一直留在用户机器上，越升越多。用户数据不在 {app}，删这两个目录是安全的。
 Type: filesandordirs; Name: "{app}\WeReadDesktop"
-Type: filesandordirs; Name: "{app}\WeReadWorker"
+; 不再整目录删除 {app}\WeReadWorker：从 PyInstaller 版升级时，旧 worker 的
+; _internal\VCRUNTIME140.dll 常被进程或杀软占用，fileandordirs 删不掉会退化成
+; MoveFile 改名，再失败就弹「错误代码 5 拒绝访问」中断安装。改为覆盖同名文件，
+; 旧 _internal 交由 ssDone 里的 CleanupLegacyWorkerPayload 尽力清理；删不掉也不
+; 阻塞安装（Rust worker 不依赖这些文件），卸载时由 [UninstallDelete] 兜底全清。
+
+
+[Code]
+// 从 PyInstaller 版升级到 Rust 版后，旧 worker 会留下 _internal 目录（含
+// VCRUNTIME140.dll 等）。这些文件不参与新程序运行，但残留在用户机器上。
+// 这里尽力删除；任何失败都静默跳过，绝不让清理阻塞安装完成。
+procedure CleanupLegacyWorkerPayload();
+var
+  InternalDir: String;
+begin
+  InternalDir := ExpandConstant('{app}\WeReadWorker\_internal');
+  if DirExists(InternalDir) then
+    DelTree(InternalDir, True, True, True);
+end;
+
+// Inno 默认把卸载程序命名为 unins000.exe；用户反馈卸载时看到 un00 字样。
+// 安装收尾（注册表与文件都写完后）改成可读文件名，并同步注册表/快捷方式。
+// 升级时先删旧的重命名文件，再接管本次新生成的 unins000.*，避免残留。
+procedure RenameUninstaller();
+var
+  AppDir, UninsPath, NewExe, NewDat, NewMsg, RegSubKey: String;
+begin
+  AppDir := ExpandConstant('{app}');
+  UninsPath := ExpandConstant('{uninstallexe}');
+  if UninsPath = '' then
+    UninsPath := AppDir + '\unins000.exe';
+  NewExe := AppDir + '\{#MyUninstallerBase}.exe';
+  NewDat := AppDir + '\{#MyUninstallerBase}.dat';
+  NewMsg := AppDir + '\{#MyUninstallerBase}.msg';
+
+  if CompareText(UninsPath, NewExe) = 0 then
+    Exit;
+
+  if FileExists(NewExe) then
+    DeleteFile(NewExe);
+  if FileExists(NewDat) then
+    DeleteFile(NewDat);
+  if FileExists(NewMsg) then
+    DeleteFile(NewMsg);
+
+  if FileExists(UninsPath) then
+    RenameFile(UninsPath, NewExe);
+  if FileExists(ChangeFileExt(UninsPath, '.dat')) then
+    RenameFile(ChangeFileExt(UninsPath, '.dat'), NewDat);
+  if FileExists(ChangeFileExt(UninsPath, '.msg')) then
+    RenameFile(ChangeFileExt(UninsPath, '.msg'), NewMsg);
+
+  RegSubKey := 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{7C4B2E51-9A3D-4C7B-8E15-6F2A9D4B7C30}_is1';
+  RegWriteStringValue(HKA, RegSubKey, 'UninstallString', '"' + NewExe + '"');
+  RegWriteStringValue(HKA, RegSubKey, 'QuietUninstallString', '"' + NewExe + '" /SILENT');
+
+  if not WizardNoIcons then
+  begin
+    ForceDirectories(ExpandConstant('{group}'));
+    CreateShellLink(
+      ExpandConstant('{group}\卸载 {#MyAppName}.lnk'),
+      '卸载 {#MyAppName}',
+      NewExe,
+      '',
+      AppDir,
+      ExpandConstant('{app}\assets\weread-app.ico'),
+      0,
+      SW_SHOWNORMAL);
+  end;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssDone then
+  begin
+    CleanupLegacyWorkerPayload();
+    RenameUninstaller();
+  end;
+end;
+
+procedure InitializeUninstallProgressForm();
+begin
+  UninstallProgressForm.Caption := '{#MyAppName} 卸载';
+end;

@@ -511,47 +511,57 @@ def test_desktop_graphics_key_constant() -> None:
 
 
 def test_installer_closes_the_running_apps() -> None:
-    """AppMutex must name the mutexes the programs actually create.
+    """升级时安装程序要自动关闭正在运行的程序，而不是弹「请手动关闭」。
 
-    CloseApplications=yes works by looking for a running process holding one of
-    these mutexes. When desktop_app.py was renamed to WeReadDownloader-Graphics
-    and this list kept WeReadDesktop-Graphics, the installer stopped recognising
-    a running GUI: it tried to overwrite a locked exe and failed with "access is
-    denied" instead of offering to close it. The name lives in two
-    files, so nothing keeps them together except this test.
+    2026-12-16：用户反馈升级时被要求手动关闭程序。根因是 [Setup] 里声明了
+    AppMutex=WeReadDownloader-Graphics —— AppMutex 命中时 Inno 会显示阻塞提示
+    要求用户手动关闭程序，它并不会自动关闭进程。改为 CloseApplications=force，
+    由 Windows Restart Manager 检测占用文件的进程并直接关闭（静默安装同样生效）。
     """
     import re
     from pathlib import Path
 
-    from desktop_app import SINGLE_INSTANCE_KEY
-
     iss = Path(__file__).resolve().parent.parent / "installer" / "WeReadDesktop.iss"
     text = iss.read_text(encoding="utf-8", errors="replace")
-    match = re.search(r"^AppMutex=(.+)$", text, re.MULTILINE)
-    assert match, "AppMutex is missing from the installer script"
-
-    listed = {name.strip() for name in match.group(1).split(",") if name.strip()}
-    assert SINGLE_INSTANCE_KEY in listed, (
-        "installer AppMutex does not list the GUI mutex %r (it has %s), so "
-        "CloseApplications cannot find a running GUI"
-        % (SINGLE_INSTANCE_KEY, sorted(listed)))
+    assert not re.search(r"^AppMutex=", text, re.MULTILINE), (
+        "AppMutex makes Setup block with a 'please close the app' prompt; "
+        "use CloseApplications=force instead so upgrades close it automatically"
+    )
+    match = re.search(r"^CloseApplications=(.+)$", text, re.MULTILINE)
+    assert match, "CloseApplications is missing from the installer script"
+    assert match.group(1).strip().lower() == "force", (
+        "CloseApplications must be force so a running app is closed without asking"
+    )
 
 
 def test_installer_purges_stale_bundles_on_upgrade() -> None:
-    """升级时必须先清空 {app} 下两个 bundle 目录，否则旧文件会越积越多。
+    """升级清理策略：GUI 目录仍整目录清；worker 目录不再整目录删，改为 ssDone 尽力清旧 _internal。
 
-    实测 1.0.4 -> 1.0.5 覆盖安装后，worker 的插件目录残留 330 个文件（新构建
-    只有 122 个），包括旧版本的 .git 和 tests/__pycache__：Inno 只覆盖同名文件。
+    2026-12-16：旧版 PyInstaller worker 的 _internal\\VCRUNTIME140.dll 被占用时，
+    [InstallDelete] 的 filesandordirs 删不掉会退化成 MoveFile 改名，二次失败报
+    「错误代码 5 拒绝访问」中断安装。所以 [InstallDelete] 不再整目录删 WeReadWorker，
+    [Files] 覆盖同名文件，旧 _internal 由 CleanupLegacyWorkerPayload 在 ssDone 尽力清理。
     """
     from pathlib import Path
 
     iss = Path(__file__).resolve().parent.parent / "installer" / "WeReadDesktop.iss"
     text = iss.read_text(encoding="utf-8", errors="replace")
     section = text.split("[InstallDelete]", 1)[1].split("\n[", 1)[0]
-    for target in (r"{app}\WeReadDesktop", r"{app}\WeReadWorker"):
-        assert 'Name: "%s"' % target in section, (
-            "InstallDelete must purge %s so an upgrade cannot keep files the new "
-            "build no longer ships" % target)
+    assert 'Name: "{app}\\WeReadDesktop"' in section, (
+        "InstallDelete must purge {app}\\WeReadDesktop so an upgrade cannot keep "
+        "files the new build no longer ships"
+    )
+    assert 'Name: "{app}\\WeReadWorker"' not in section, (
+        "InstallDelete must not purge {app}\\WeReadWorker as a whole directory: a "
+        "locked old _internal DLL makes MoveFile fail with access denied"
+    )
+    assert "procedure CleanupLegacyWorkerPayload" in text, (
+        "the ssDone cleanup for the old PyInstaller _internal payload is missing"
+    )
+    tail = text.split("procedure CurStepChanged", 1)[1]
+    assert "CleanupLegacyWorkerPayload();" in tail, (
+        "CleanupLegacyWorkerPayload must be called from CurStepChanged(ssDone)"
+    )
 
 
 # -----------------------------------------------------------------------------

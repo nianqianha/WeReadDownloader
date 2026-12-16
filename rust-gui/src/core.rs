@@ -1,0 +1,665 @@
+// Pure GUI logic ported from weread/weread_core.py.
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use std::collections::HashMap;
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
+pub const APP_TITLE: &str = "WeReadDownloader";
+pub const PRODUCT_NAME: &str = "WeReadDownloader";
+pub const SINGLE_INSTANCE_KEY: &str = "WeReadDownloader-Graphics";
+pub const WORKER_NAME: &str = "WeReadWorker.exe";
+pub const SKILLS_URL: &str = "https://weread.qq.com/r/weread-skills";
+
+pub fn private_dir() -> PathBuf {
+    if let Ok(v) = env::var("WEREAD_PRIVATE") {
+        if !v.is_empty() {
+            return PathBuf::from(v);
+        }
+    }
+    let base = env::var("LOCALAPPDATA")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(env::var("HOME").unwrap_or_default())
+                .join("AppData")
+                .join("Local")
+        });
+    base.join("WeReadDesktop")
+}
+
+pub fn output_dir() -> PathBuf {
+    private_dir().join("exports")
+}
+
+pub fn log_dir() -> PathBuf {
+    private_dir().join("logs")
+}
+
+pub fn prefs_path() -> PathBuf {
+    private_dir().join("ui-prefs.json")
+}
+
+// ----------------------------------------------------------------- single instance
+
+#[cfg(windows)]
+fn wide(s: &str) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    std::ffi::OsStr::new(s)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+#[cfg(windows)]
+pub fn claim_single_instance(key: &str, window_title: &str) -> bool {
+    use std::ffi::c_void;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateMutexW(
+            lp_mutex_attributes: *mut c_void,
+            b_initial_owner: i32,
+            lp_name: *const u16,
+        ) -> *mut c_void;
+        fn GetLastError() -> u32;
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn FindWindowW(lp_class_name: *const u16, lp_window_name: *const u16) -> *mut c_void;
+        fn ShowWindow(h_wnd: *mut c_void, n_cmd_show: i32) -> i32;
+        fn SetForegroundWindow(h_wnd: *mut c_void) -> i32;
+    }
+    const ERROR_ALREADY_EXISTS: u32 = 183;
+    const SW_RESTORE: i32 = 9;
+    static HANDLES: OnceLock<Mutex<Vec<isize>>> = OnceLock::new();
+    let name = wide(&format!("Local\\{key}"));
+    unsafe {
+        let handle = CreateMutexW(std::ptr::null_mut(), 0, name.as_ptr());
+        if handle.is_null() {
+            return true;
+        }
+        HANDLES
+            .get_or_init(|| Mutex::new(Vec::new()))
+            .lock()
+            .unwrap()
+            .push(handle as isize);
+        if GetLastError() != ERROR_ALREADY_EXISTS {
+            return true;
+        }
+        if !window_title.is_empty() {
+            let title = wide(window_title);
+            let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
+            if !hwnd.is_null() {
+                ShowWindow(hwnd, SW_RESTORE);
+                SetForegroundWindow(hwnd);
+            }
+        }
+        false
+    }
+}
+
+#[cfg(not(windows))]
+pub fn claim_single_instance(_key: &str, _window_title: &str) -> bool {
+    true
+}
+
+pub fn is_first_instance(key: &str, window_title: &str) -> bool {
+    claim_single_instance(key, window_title)
+}
+
+// ----------------------------------------------------------------- text helpers
+
+const ERRORS_ZH: &[(&str, &str)] = &[
+    (
+        "empty body despite catalog wordCount",
+        "微信读书目录显示本章有正文，但服务器实际返回空正文。程序没有伪造内容，已保留进度。",
+    ),
+    (
+        "embedded marker(s)",
+        "部分划线无法可靠对应到正文，程序已保留正文、略去这些划线，以免标错位置。",
+    ),
+    ("not text", "章节数据格式异常，程序未能解析出正文。"),
+    (
+        "[IMAGE]",
+        "部分章节引用了服务端已不提供的图片，程序已保留正文、略去这些插图。",
+    ),
+    (
+        "[ANNOTATION]",
+        "部分划线未被微信读书嵌入到正文中，程序已保留正文并略去这些划线。",
+    ),
+    (
+        "preserved the previous complete export",
+        "想法/划线请求失败，本次没有覆盖上次的完整成品；点“继续下载”只会重取失败的章节。",
+    ),
+    (
+        "underline range(s) were not",
+        "部分划线未被微信读书嵌入到正文中，程序已保留正文并略去这些划线。",
+    ),
+    (
+        "Shard MD5 mismatch",
+        "章节数据校验失败，多次重新获取仍未通过；已保留断点，可稍后再试。",
+    ),
+    (
+        "marked paid",
+        "这本书的某个章节需要购买或当前账号没有阅读权限。已保留已下载章节；请先在微信读书确认该章可读，再点“继续下载”。",
+    ),
+    (
+        "Private credentials need",
+        "没有找到本机微信读书登录信息。请检查登录配置后重试。",
+    ),
+    (
+        "Credential file not found",
+        "还没有配置微信读书基础凭证。请点顶栏「登录 / 切换账号」完成登录后重试。",
+    ),
+    (
+        "unexpected format",
+        "凭证文件格式异常（写入可能被中断）。请点顶栏「登录 / 切换账号」重新登录，或用之前的 weread-live-settings.lua 备份恢复。",
+    ),
+    (
+        "already running",
+        "同一本书已有导出任务正在运行；请等待当前任务结束。",
+    ),
+    (
+        "cannot acquire desktop export lock",
+        "未能安全取得任务锁。若没有其他下载窗口，请关闭旧窗口后再重试；断点已保留。",
+    ),
+    (
+        "gateway error",
+        "微信读书服务暂时返回异常，请稍后重试；已有进度不会丢失。",
+    ),
+    (
+        "SSLError",
+        "与微信读书的安全连接失败，请检查网络后重试。",
+    ),
+    (
+        "Timeout",
+        "连接微信读书超时；已下载章节已保留，可以稍后继续。",
+    ),
+    (
+        "426 Client Error",
+        "微信读书触发了访问频率限制，程序已自动降速并退避重试；这不是网络故障，也不用重新登录。",
+    ),
+    (
+        "429 Client Error",
+        "微信读书触发了访问频率限制，程序已自动降速并退避重试；这不是网络故障，也不用重新登录。",
+    ),
+    (
+        "Upgrade Required",
+        "微信读书触发了访问频率限制，程序已自动降速并退避重试；这不是网络故障，也不用重新登录。",
+    ),
+    (
+        "Too Many Requests",
+        "微信读书触发了访问频率限制，程序已自动降速并退避重试；这不是网络故障，也不用重新登录。",
+    ),
+    (
+        "HTTPError",
+        "连接微信读书服务失败，请检查网络和登录状态后重试。",
+    ),
+    (
+        "ConnectionError",
+        "连接微信读书服务失败，请检查网络和登录状态后重试。",
+    ),
+    (
+        "WeRead session expired",
+        "微信读书的登录会话已失效，请点右上角账号按钮重新扫码登录，然后点“开始下载 / 继续下载”重试。已下载的章节会保留。",
+    ),
+    (
+        "No readable chapters in WeRead catalog",
+        "微信读书没有返回可读章节。这本书可能未购买、已下架，或只支持手机端阅读。已有进度已保留；确认权限后可以重试。",
+    ),
+];
+
+pub const FALLBACK_ZH: &str =
+    "操作没有完成。已有进度已保留；点击“查看技术日志”可查看详细原因和章节编号。";
+
+fn secret_patterns() -> &'static Vec<Regex> {
+    static PATTERNS: OnceLock<Vec<Regex>> = OnceLock::new();
+    PATTERNS.get_or_init(|| {
+        vec![
+            Regex::new(r"(?i)(authorization\s*[:=]\s*)(?:bearer\s+)?([^\s,;]+)").unwrap(),
+            Regex::new(r"(?i)(bearer\s+)([A-Za-z0-9._~+/=-]{6,})").unwrap(),
+            Regex::new(
+                r"(?i)\b((?:api[_-]?key|apikey|wr_skey|wr_ticket|wr_wrpa)\s*[:=]\s*)([^\s,;]+)",
+            )
+            .unwrap(),
+            Regex::new(r"(?i)\b((?:wr_skey|wr_ticket|wr_wrpa|vid|sid)=)([^&;\s]+)").unwrap(),
+        ]
+    })
+}
+
+pub fn redact_secrets(text: &str) -> String {
+    let mut out = text.to_string();
+    for re in secret_patterns() {
+        let mut replaced = String::with_capacity(out.len());
+        let mut last = 0usize;
+        for cap in re.captures_iter(&out) {
+            let whole = cap.get(0).unwrap();
+            let keep = cap.get(1).map(|m| m.as_str()).unwrap_or("");
+            replaced.push_str(&out[last..whole.start()]);
+            replaced.push_str(keep);
+            replaced.push_str("[已隐藏]");
+            last = whole.end();
+        }
+        replaced.push_str(&out[last..]);
+        out = replaced;
+    }
+    out
+}
+
+fn is_missing_detail(value: Option<&Value>) -> bool {
+    let text = match value {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Number(n)) => n.to_string(),
+        Some(Value::Bool(b)) => b.to_string(),
+        Some(_) => String::new(),
+    };
+    let trimmed = text.trim();
+    let lower = trimmed.to_lowercase();
+    if [
+        "",
+        "0",
+        "none",
+        "null",
+        "undefined",
+        "-",
+        "暂无",
+        "未知",
+        "无",
+    ]
+    .contains(&lower.as_str())
+    {
+        return true;
+    }
+    let parts: Vec<i64> = Regex::new(r"\d+")
+        .unwrap()
+        .find_iter(trimmed)
+        .filter_map(|m| m.as_str().parse::<i64>().ok())
+        .collect();
+    parts.len() >= 3 && parts[0] == 1970 && parts[1] == 1 && parts[2] == 1
+}
+
+pub fn rating_text(rating: Option<&str>, count: Option<&str>) -> String {
+    let rating = match rating {
+        Some(r) if !r.trim().is_empty() => r.trim(),
+        _ => return String::new(),
+    };
+    let numeric = match rating.parse::<f64>() {
+        Ok(n) => n,
+        Err(_) => return String::new(),
+    };
+    if numeric <= 0.0 {
+        return String::new();
+    }
+    let display = if numeric >= 100.0 {
+        format!("{:.2}", numeric / 100.0)
+    } else {
+        format!("{:.1}", numeric)
+    };
+    let count_part = count
+        .map(|c| c.trim())
+        .filter(|c| !c.is_empty())
+        .map(|c| format!("  ·  {c} 人评分"))
+        .unwrap_or_default();
+    format!("评分：{display} / 10{count_part}")
+}
+
+pub fn card_rating_text(rating: Option<&str>, count: Option<&str>) -> String {
+    let rating = rating.map(|s| s.trim()).unwrap_or("");
+    let numeric = match rating.parse::<f64>() {
+        Ok(n) => n,
+        Err(_) => return "评分：暂无信息".to_string(),
+    };
+    if numeric <= 0.0 || rating.is_empty() {
+        return "评分：暂无信息".to_string();
+    }
+    let display = if numeric >= 100.0 {
+        format!("{:.2}", numeric / 100.0)
+    } else {
+        format!("{:.1}", numeric)
+    };
+    let count_part = count
+        .map(|c| c.trim())
+        .filter(|c| !c.is_empty())
+        .map(|c| format!("  ·  {c} 人评分"))
+        .unwrap_or_else(|| "  ·  评分人数暂无信息".to_string());
+    format!("评分：{display} / 10{count_part}")
+}
+
+pub fn book_detail_lines(data: &Map<String, Value>) -> Vec<String> {
+    let mut details = Vec::new();
+    for (key, label) in [
+        ("category", "分类"),
+        ("publisher", "出版社"),
+        ("publishTime", "出版时间"),
+        ("isbn", "ISBN"),
+    ] {
+        let value = data.get(key);
+        if is_missing_detail(value) {
+            continue;
+        }
+        let text = match value {
+            Some(Value::String(s)) => s.trim().to_string(),
+            Some(Value::Number(n)) => n.to_string(),
+            Some(Value::Bool(b)) => b.to_string(),
+            _ => continue,
+        };
+        let text = if key == "publishTime" {
+            text.split_whitespace().next().unwrap_or("").to_string()
+        } else {
+            text
+        };
+        details.push(format!("{label}：{text}"));
+    }
+    if details.is_empty() {
+        vec!["分类/出版社：暂无信息".to_string()]
+    } else {
+        details
+    }
+}
+
+pub fn friendly_error(text: &str) -> String {
+    for (needle, message) in ERRORS_ZH {
+        if text.contains(needle) {
+            return (*message).to_string();
+        }
+    }
+    FALLBACK_ZH.to_string()
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BookRow {
+    #[serde(rename = "bookId")]
+    pub book_id: String,
+    pub title: String,
+    pub author: String,
+    pub cover: String,
+    #[serde(rename = "newRating")]
+    pub new_rating: String,
+    #[serde(rename = "newRatingCount")]
+    pub new_rating_count: String,
+    pub category: String,
+}
+
+impl BookRow {
+    pub fn from_value(v: &Value) -> Option<Self> {
+        let obj = v.as_object()?;
+        let s = |k: &str| {
+            obj.get(k)
+                .map(|x| match x {
+                    Value::String(s) => s.clone(),
+                    Value::Number(n) => n.to_string(),
+                    _ => String::new(),
+                })
+                .unwrap_or_default()
+        };
+        Some(BookRow {
+            book_id: s("bookId"),
+            title: s("title"),
+            author: s("author"),
+            cover: s("cover"),
+            new_rating: s("newRating"),
+            new_rating_count: s("newRatingCount"),
+            category: s("category"),
+        })
+    }
+}
+
+pub fn parse_search_row(value: &str) -> Option<BookRow> {
+    let fields: Vec<&str> = value.split('\t').collect();
+    if fields.len() < 6 {
+        return None;
+    }
+    let book_id = fields[0].trim();
+    if book_id.is_empty() || !book_id.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    Some(BookRow {
+        book_id: book_id.to_string(),
+        title: fields[1].trim().to_string(),
+        author: fields[2].trim().to_string(),
+        cover: fields[3].trim().to_string(),
+        new_rating: fields[4].trim().to_string(),
+        new_rating_count: fields[5].trim().to_string(),
+        category: fields.get(6).map(|s| s.trim()).unwrap_or("").to_string(),
+    })
+}
+
+pub fn parse_search_meta(value: &str) -> Option<(String, String)> {
+    if !value.starts_with("SEARCH_META\t") {
+        return None;
+    }
+    let fields: Vec<&str> = value.split('\t').collect();
+    if fields.len() < 2 {
+        return None;
+    }
+    let book_id = fields[1].trim();
+    if book_id.is_empty() {
+        return None;
+    }
+    Some((
+        book_id.to_string(),
+        fields.get(2).map(|s| s.trim()).unwrap_or("").to_string(),
+    ))
+}
+
+pub fn parse_book_info_message(value: &str) -> Option<Map<String, Value>> {
+    let rest = value.strip_prefix("BOOK_INFO\t")?;
+    let payload = rest.trim();
+    if payload.is_empty() {
+        return None;
+    }
+    match serde_json::from_str::<Value>(payload) {
+        Ok(Value::Object(m)) => Some(m),
+        _ => None,
+    }
+}
+
+// ----------------------------------------------------------------- preferences
+
+pub fn load_ui_prefs() -> Map<String, Value> {
+    load_ui_prefs_from(&prefs_path())
+}
+
+pub fn load_ui_prefs_from(path: &Path) -> Map<String, Value> {
+    match fs::read_to_string(path)
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+    {
+        Some(Value::Object(m)) => m,
+        _ => Map::new(),
+    }
+}
+
+pub fn save_ui_prefs(prefs: &Map<String, Value>) {
+    save_ui_prefs_to(&prefs_path(), prefs);
+}
+
+pub fn save_ui_prefs_to(path: &Path, prefs: &Map<String, Value>) {
+    let _ = save_ui_prefs_result(path, prefs);
+}
+
+fn save_ui_prefs_result(path: &Path, prefs: &Map<String, Value>) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let temp = path.with_extension("json.part");
+    let text = serde_json::to_string_pretty(&Value::Object(prefs.clone()))
+        .map_err(std::io::Error::other)?;
+    fs::write(&temp, text)?;
+    fs::rename(&temp, path)
+}
+
+// ----------------------------------------------------------------- worker resolution
+
+pub fn worker_command(args: &[String]) -> Option<Vec<String>> {
+    let exe = env::current_exe().ok()?;
+    let exe_dir = exe.parent()?;
+    let override_path = env::var("WEREAD_WORKER_EXE")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    worker_command_from(exe_dir, override_path.as_deref(), args)
+}
+
+pub fn worker_command_from(
+    exe_dir: &Path,
+    override_path: Option<&str>,
+    args: &[String],
+) -> Option<Vec<String>> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(p) = override_path {
+        candidates.push(PathBuf::from(p));
+    }
+    candidates.push(exe_dir.join("worker").join(WORKER_NAME));
+    if let Some(parent) = exe_dir.parent() {
+        candidates.push(parent.join("WeReadWorker").join(WORKER_NAME));
+    }
+    candidates.push(exe_dir.join("WeReadWorker").join(WORKER_NAME));
+    candidates.push(exe_dir.join(WORKER_NAME));
+    for candidate in candidates {
+        if candidate.is_file() {
+            let mut cmd = vec![candidate.to_string_lossy().to_string()];
+            cmd.extend(args.iter().cloned());
+            return Some(cmd);
+        }
+    }
+    None
+}
+
+pub fn worker_path() -> Option<PathBuf> {
+    worker_command(&[]).map(|mut c| {
+        if c.is_empty() {
+            PathBuf::new()
+        } else {
+            PathBuf::from(c.remove(0))
+        }
+    })
+}
+
+// keep HashMap import used by downstream tests/helpers
+pub fn cookie_map_to_ordered(cookies: &HashMap<String, String>) -> Vec<(String, String)> {
+    let mut keys: Vec<&String> = cookies.keys().collect();
+    keys.sort();
+    keys.into_iter()
+        .map(|k| (k.clone(), cookies[k].clone()))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redacts_common_secret_shapes() {
+        let s = redact_secrets(
+            "Authorization: Bearer abcdef123456 wr_skey=testsecret123&x=1 api_key: wrk-testkeyabcdefgh",
+        );
+        assert!(!s.contains("abcdef123456"));
+        assert!(!s.contains("testsecret123"));
+        assert!(!s.contains("wrk-testkeyabcdefgh"));
+        assert!(s.contains("[已隐藏]"));
+    }
+
+    #[test]
+    fn rating_formats_match_python() {
+        assert_eq!(
+            rating_text(Some("850"), Some("12")),
+            "评分：8.50 / 10  ·  12 人评分"
+        );
+        assert_eq!(rating_text(Some("8.8"), Some("")), "评分：8.8 / 10");
+        assert_eq!(rating_text(Some("88"), Some("")), "评分：88.0 / 10");
+        assert_eq!(rating_text(Some("0"), Some("12")), "");
+        assert_eq!(rating_text(None, Some("12")), "");
+        assert_eq!(card_rating_text(None, Some("12")), "评分：暂无信息");
+        assert_eq!(
+            card_rating_text(Some("8.8"), Some("")),
+            "评分：8.8 / 10  ·  评分人数暂无信息"
+        );
+    }
+
+    #[test]
+    fn detail_lines_skip_sentinels() {
+        let m = serde_json::json!({
+            "category": "文学", "publisher": "", "publishTime": "2018-04-01 00:00:00",
+            "isbn": "1970-01-01"
+        });
+        let lines = book_detail_lines(m.as_object().unwrap());
+        assert_eq!(lines, vec!["分类：文学", "出版时间：2018-04-01"]);
+        let empty = Map::new();
+        assert_eq!(book_detail_lines(&empty), vec!["分类/出版社：暂无信息"]);
+    }
+
+    #[test]
+    fn friendly_error_maps_ordered_needles() {
+        assert!(friendly_error("426 Client Error: Upgrade Required").contains("访问频率限制"));
+        assert!(friendly_error("empty body despite catalog wordCount=10").contains("空正文"));
+        assert_eq!(friendly_error("something else"), FALLBACK_ZH);
+    }
+
+    #[test]
+    fn parses_search_rows_meta_and_book_info() {
+        let row = parse_search_row("22297629\t三字经\t王应麟\thttps://c\t849\t2328\t历史").unwrap();
+        assert_eq!(row.book_id, "22297629");
+        assert_eq!(row.title, "三字经");
+        assert_eq!(row.category, "历史");
+        assert!(parse_search_row("CB_x\tbad\ta\tc\t1\t2").is_none());
+        assert_eq!(
+            parse_search_meta("SEARCH_META\t123\t文学"),
+            Some(("123".into(), "文学".into()))
+        );
+        assert!(parse_book_info_message("BOOK_INFO\t{\"bookId\":\"1\"}").is_some());
+        assert!(parse_book_info_message("BOOK_INFO\t[]").is_none());
+    }
+
+    #[test]
+    fn prefs_roundtrip_and_bad_file_fallback() {
+        let root = env::temp_dir().join(format!("weread-gui-prefs-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let path = root.join("ui-prefs.json");
+        assert!(load_ui_prefs_from(&path).is_empty());
+        let mut prefs = Map::new();
+        prefs.insert("annotation_mode".into(), Value::String("注释和想法".into()));
+        prefs.insert("open_output_when_done".into(), Value::Bool(true));
+        save_ui_prefs_to(&path, &prefs);
+        let loaded = load_ui_prefs_from(&path);
+        assert_eq!(loaded.get("annotation_mode").unwrap(), "注释和想法");
+        assert_eq!(loaded.get("open_output_when_done").unwrap(), true);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(&path, "not json").unwrap();
+        assert!(load_ui_prefs_from(&path).is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn worker_command_candidates_follow_install_layout() {
+        let root = env::temp_dir().join(format!("weread-gui-worker-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let gui = root.join("WeReadDesktop");
+        fs::create_dir_all(&gui).unwrap();
+        let args = vec!["--serve".to_string()];
+        assert!(worker_command_from(&gui, None, &args).is_none());
+        let worker_dir = root.join("WeReadWorker");
+        fs::create_dir_all(&worker_dir).unwrap();
+        let worker = worker_dir.join(WORKER_NAME);
+        fs::write(&worker, b"x").unwrap();
+        let cmd = worker_command_from(&gui, None, &args).unwrap();
+        assert_eq!(cmd[0], worker.to_string_lossy());
+        assert_eq!(cmd[1], "--serve");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn single_instance_mutex_refuses_second_claim() {
+        let key = format!("WeReadDownloader-Test-{}", std::process::id());
+        assert!(claim_single_instance(&key, ""));
+        assert!(!is_first_instance(&key, ""));
+        let other = format!("WeReadDownloader-Test-other-{}", std::process::id());
+        assert!(claim_single_instance(&other, ""));
+    }
+}

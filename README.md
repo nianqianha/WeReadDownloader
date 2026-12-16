@@ -2,7 +2,7 @@
 
 把微信读书里的书导出成 EPUB。正文按章节抓取、可断点续传；划线留在正文，注释和想法按你选的方式收进书末附录；一次可以排队下载多本。
 
-Windows 桌面程序，Tk 图形界面，下载引擎是一个独立的 worker 进程。
+Windows 桌面程序，Rust 图形界面，下载引擎是一个独立的 worker 进程。
 
 ![下载工坊](docs/screenshots/01-workflow.png)
 
@@ -50,8 +50,8 @@ Windows 桌面程序，Tk 图形界面，下载引擎是一个独立的 worker �
 ## 快速开始
 
 1. 安装并打开程序。
-2. 点右上角账号按钮，按提示完成登录（见[登录](#登录)）。
-3. 在顶栏搜索书名，点搜索结果里的一本。
+2. 点下载工坊标题行右侧的账号按钮，按提示完成登录（见[登录](#登录)）。
+3. 在下载工坊页顶部的搜索框输入书名，点搜索结果里的一本。
 4. 点「先检查第一章」，确认能取到正文。
 5. 点「开始下载 / 继续下载」。
 
@@ -186,7 +186,7 @@ Windows 桌面程序，Tk 图形界面，下载引擎是一个独立的 worker �
 
 1. 在搜索结果里勾选多本（卡片上的「加入队列」）。
 2. 点结果区右上角「加入队列 N 本」。
-3. 点顶栏「队列」打开队列面板，点「开始队列下载」。
+3. 点「开始下载 / 继续下载」右边的「队列 N」打开队列面板，点「开始队列下载」。
 
 | 操作 | 行为 |
 |---|---|
@@ -239,7 +239,7 @@ Windows 桌面程序，Tk 图形界面，下载引擎是一个独立的 worker �
 微信读书没有给第三方"扫码后自动下发 `api_key`"的接口，所以第一次需要两个步骤：
 
 1. **拿一次 `api_key`**：浏览器打开 [weread.qq.com/r/weread-skills](https://weread.qq.com/r/weread-skills)，登录后复制页面给出的 `api_key`（形如 `wrk-...`）。
-2. **在程序里扫码**：点右上角账号按钮 →「扫码」，用微信确认。程序会把 `api_key` 和扫码得到的会话一起保存。
+2. **在程序里扫码**：点下载工坊标题行右侧的账号按钮 →「扫码」，用微信确认。程序会把 `api_key` 和扫码得到的会话一起保存。
 
 | 文件 | 内容 | 有效期 |
 |---|---|---|
@@ -311,11 +311,14 @@ worker 启动、登录校验和断点扫描需要几秒；首次安装后系统�
 
 | 路径 | 内容 |
 |---|---|
-| `weread/desktop_app.py` | Tk 图形界面 |
+| `rust-gui/` | Rust 图形界面 `WeReadDesktop.exe`（eframe/egui，通过 stdio 驱动 worker） |
+| `weread/desktop_app.py` | 旧 Tk 图形界面（开发对照/测试参考，不再打包） |
 | `weread/weread_desktop.py` | 导出引擎（协议、抓取、打包、附录） |
-| `weread/weread_worker.py` | 进程入口：引擎模式与扫码登录模式 |
+| `rust-worker/` | Rust 下载引擎 `WeReadWorker.exe`（mlua LuaJIT；打包后替代 Python worker） |
+| `weread/weread_worker.py` | 旧 Python worker 入口（开发测试/参考实现） |
 | `weread/unified_appendix.py` | 「注释和想法」附录生成与校验 |
-| `packaging/*.spec` | 两个 PyInstaller 打包描述（GUI / worker） |
+| `tools/package_gui.py` | 构建并打包 Rust GUI 到 `release-fresh\WeReadDesktop` |
+| `tools/package_worker.py` | 构建并打包 Rust worker 到 `release-fresh\WeReadWorker` |
 | `installer/WeReadDesktop.iss` | Inno Setup 安装脚本 |
 | `tests/` | Python 测试 |
 
@@ -330,10 +333,16 @@ python -m pytest -q
 打包：
 
 ```
-pyinstaller --distpath release-fresh --workpath build-fresh-gui packaging/WeReadWorker.spec
-pyinstaller --distpath release-fresh --workpath build-fresh-gui packaging/WeReadDesktop.spec
-"%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe" installer/WeReadDesktop.iss
+python tools/package_gui.py             # cargo build --release --bin WeReadDesktop -> release-fresh\WeReadDesktop
+python tools/package_worker.py          # cargo build --release + 插件 + 许可 -> release-fresh\WeReadWorker
+python tools/sync_version.py
+"%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe" installer\WeReadDesktop.iss
 ```
+
+Rust GUI 需要 Rust 工具链（`rustup`）；Rust worker 还需要 C 编译器/`make`（mlua 的 vendored LuaJIT
+构建用：Windows GNU 工具链需 MSYS2 的 make，MSVC 工具链需 Visual Studio Build Tools）。
+发布前运行 `python tools/sync_version.py` 会同时更新 `installer/WeReadDesktop.iss`、
+`rust-worker/Cargo.toml` 与 `rust-gui/Cargo.toml` 的版本号。
 
 产物：`release-installer\WeReadDownloader-Setup.exe`。
 
