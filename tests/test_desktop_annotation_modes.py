@@ -15,7 +15,7 @@ import unittest
 
 class DesktopAnnotationModesTests(unittest.TestCase):
     def setUp(self):
-        path = Path(__file__).resolve().parents[1] / "weread/desktop_app.py"
+        path = Path(__file__).resolve().parents[1] / "src/weread/desktop_app.py"
         tree = ast.parse(path.read_text(encoding="utf-8"))
         app = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "DesktopApp")
         methods = [n for n in app.body if isinstance(n, ast.FunctionDef)

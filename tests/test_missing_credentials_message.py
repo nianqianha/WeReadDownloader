@@ -3,7 +3,7 @@ import importlib.util
 from pathlib import Path
 import unittest
 
-path = Path(__file__).resolve().parents[1] / "weread/weread_core.py"
+path = Path(__file__).resolve().parents[1] / "src/weread/weread_core.py"
 spec = importlib.util.spec_from_file_location("missing_credentials_core", path)
 core = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(core)

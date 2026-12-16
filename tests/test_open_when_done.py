@@ -13,10 +13,10 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "weread"))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src" / "weread"))
 import weread_core
 
-SCRIPT = Path(__file__).resolve().parent.parent / "weread" / "desktop_app.py"
+SCRIPT = Path(__file__).resolve().parent.parent / "src" / "weread" / "desktop_app.py"
 spec = importlib.util.spec_from_file_location("desktop_app", SCRIPT)
 app = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(app)

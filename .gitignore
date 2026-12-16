@@ -11,7 +11,7 @@ __pycache__/
 .pytest_cache/
 
 # Rust worker build output
-rust-worker/target/
+src/rust-worker/target/
 
 # Local scratch
 *.log
@@ -25,7 +25,7 @@ desktop.ini
 
 # The icon SOURCES are third-party artwork and must never be published. The
 # derived .ico files are tracked; the JPEGs they were built from are not.
-assets/icon-sources/
+packaging/assets/icon-sources/
 
 # 设计期基准截图与内部笔记不进公开仓：它们已随内部文档迁到私有仓
 # kindle-workspace 的 项目文档/weread-downloader/，这里只挡本机残留。
@@ -40,8 +40,8 @@ credentials.json
 *.p12
 
 # NOTE: these ARE tracked on purpose:
-#   *.spec / installer\*.iss / installer\*.isl  - reproducible build + installer definition
-#   assets\ (icons) / docs\screenshots\ (README 用的对外截图，需随界面更新)
+#   *.spec / packaging\installer\*.iss / packaging\installer\*.isl  - reproducible build + installer definition
+#   packaging\assets\ (icons) / docs\screenshots\ (README 用的对外截图，需随界面更新)
 #   *.py / *.lua / *.html / *.md                 - source and its tests
-rust-gui/target/
-rust-gui/.cargo/
+src/rust-gui/target/
+src/rust-gui/.cargo/

@@ -13,11 +13,11 @@ WeReadDownloader 的 Rust 桌面界面（`WeReadDesktop.exe`，eframe/egui）。
 ## 构建与测试
 
 ```
-cargo test --manifest-path rust-gui/Cargo.toml
-cargo build --release --manifest-path rust-gui/Cargo.toml --bin WeReadDesktop
+cargo test --manifest-path src/rust-gui/Cargo.toml
+cargo build --release --manifest-path src/rust-gui/Cargo.toml --bin WeReadDesktop
 ```
 
-打包请使用仓库根目录的 `python tools/package_gui.py`，产物在
+打包请使用仓库根目录的 `python src/tools/package_gui.py`，产物在
 `release-fresh/WeReadDesktop/`。安装包布局仍为 `WeReadDesktop/WeReadDesktop.exe`
 与 `WeReadWorker/WeReadWorker.exe`。
 

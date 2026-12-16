@@ -27,8 +27,8 @@ import sqlite3
 
 # Add the source directory to path
 
-# The program modules live in weread/ and import each other by bare name.
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "weread"))
+# The program modules live in src/weread/ and import each other by bare name.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src" / "weread"))
 sys.path.insert(0, str(Path(__file__).parent / "release-windowed" / "WeReadWorker.pre-underline-fix.rollback" / "_internal"))
 
 # Mock whoami for Windows tests to avoid encoding issues

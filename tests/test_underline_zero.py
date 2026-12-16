@@ -22,9 +22,9 @@ import re
 from pathlib import Path
 import sys
 
-# The program modules live in weread/ and import each other by bare name.
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "weread"))
-SCRIPT = (Path(__file__).resolve().parent.parent / "weread" / "weread_desktop.py")
+# The program modules live in src/weread/ and import each other by bare name.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src" / "weread"))
+SCRIPT = (Path(__file__).resolve().parent.parent / "src" / "weread" / "weread_desktop.py")
 _spec = importlib.util.spec_from_file_location("weread_desktop", SCRIPT)
 wd = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(wd)

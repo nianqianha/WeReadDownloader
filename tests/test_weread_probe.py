@@ -10,7 +10,7 @@ import unittest
 
 class ProbeBookTests(unittest.TestCase):
     def setUp(self):
-        path = Path(__file__).resolve().parents[1] / "weread" / "weread_desktop.py"
+        path = Path(__file__).resolve().parents[1] / "src" / "weread" / "weread_desktop.py"
         tree = ast.parse(path.read_text(encoding="utf-8"))
         definition = next(node for node in tree.body
                           if isinstance(node, ast.FunctionDef) and node.name == "probe_book")

@@ -21,11 +21,11 @@ from pathlib import Path
 from unittest.mock import patch
 
 
-# The program modules live in weread/ and import each other by bare name.
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "weread"))
+# The program modules live in src/weread/ and import each other by bare name.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src" / "weread"))
 PROJ = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJ))
-spec = importlib.util.spec_from_file_location("desktop_app", PROJ / "weread" / "desktop_app.py")
+spec = importlib.util.spec_from_file_location("desktop_app", PROJ / "src" / "weread" / "desktop_app.py")
 app = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(app)
 login = app.weread_login
@@ -128,7 +128,7 @@ def test_the_manual_form_never_shows_the_stored_cookie():
 @test
 def test_no_source_file_writes_the_cookie_into_a_visible_entry():
     """Guard the regression at the source level, where it actually happened."""
-    source = (PROJ / "weread" / "desktop_app.py").read_text(encoding="utf-8")
+    source = (PROJ / "src" / "weread" / "desktop_app.py").read_text(encoding="utf-8")
     assert 'manual_skey.insert' not in source, (
         "something pre-fills the stored cookie into the manual form again")
 
@@ -142,7 +142,7 @@ def test_the_engine_no_longer_owns_a_second_format_for_the_same_file():
     UnicodeDecodeError at import and then silently overwrote the seal on every
     cookie refresh. There must be exactly one owner of the format now.
     """
-    source = (PROJ / "weread" / "weread_desktop.py").read_text(encoding="utf-8")
+    source = (PROJ / "src" / "weread" / "weread_desktop.py").read_text(encoding="utf-8")
     assert "COOKIE_STATE.read_text" not in source, (
         "the engine still reads the sealed session file as plain text")
     assert "import weread_login" in source, (
@@ -150,7 +150,7 @@ def test_the_engine_no_longer_owns_a_second_format_for_the_same_file():
     # And the two paths must still be the same file, or the guard above is moot.
     assert 'COOKIE_STATE = PRIVATE / "session-cookies.json"' in source
     assert 'CREDENTIAL_STATE = PRIVATE / "session-cookies.json"' in (
-        (PROJ / "weread" / "weread_login.py").read_text(encoding="utf-8"))
+        (PROJ / "src" / "weread" / "weread_login.py").read_text(encoding="utf-8"))
 
 
 @test

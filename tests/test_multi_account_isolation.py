@@ -20,8 +20,8 @@ import threading
 import time
 from pathlib import Path
 from typing import Any
-# The program modules live in weread/ and import each other by bare name.
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "weread"))
+# The program modules live in src/weread/ and import each other by bare name.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src" / "weread"))
 
 # -----------------------------------------------------------------------------
 # Module loading helpers
@@ -30,7 +30,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "weread"))
 def load_module(name: str, filename: str) -> Any:
     """Load a module from the workspace root."""
 
-    SCRIPT = Path(__file__).resolve().parent.parent / "weread" / filename
+    SCRIPT = Path(__file__).resolve().parent.parent / "src" / "weread" / filename
     spec = importlib.util.spec_from_file_location(name, SCRIPT)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -54,7 +54,7 @@ def _session_writer_worker(args: tuple) -> None:
     
     # Load modules in child process - use the workspace directory
     workspace = Path(__file__).parent.parent
-    SCRIPT_LOGIN = workspace / "weread" / "weread_login.py"
+    SCRIPT_LOGIN = workspace / "src" / "weread" / "weread_login.py"
     spec = importlib.util.spec_from_file_location("weread_login", SCRIPT_LOGIN)
     weread_login = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(weread_login)
@@ -87,7 +87,7 @@ def _export_worker_worker(args: tuple) -> None:
     from pathlib import Path
     
     # Load modules in child process
-    workspace = Path(__file__).parent.parent / "weread"
+    workspace = Path(__file__).parent.parent / "src" / "weread"
     SCRIPT_DESKTOP = workspace / "weread_desktop.py"
     spec = importlib.util.spec_from_file_location("weread_desktop", SCRIPT_DESKTOP)
     weread_desktop = importlib.util.module_from_spec(spec)
@@ -521,7 +521,7 @@ def test_installer_closes_the_running_apps() -> None:
     import re
     from pathlib import Path
 
-    iss = Path(__file__).resolve().parent.parent / "installer" / "WeReadDesktop.iss"
+    iss = Path(__file__).resolve().parent.parent / "packaging" / "installer" / "WeReadDesktop.iss"
     text = iss.read_text(encoding="utf-8", errors="replace")
     assert not re.search(r"^AppMutex=", text, re.MULTILINE), (
         "AppMutex makes Setup block with a 'please close the app' prompt; "
@@ -544,7 +544,7 @@ def test_installer_purges_stale_bundles_on_upgrade() -> None:
     """
     from pathlib import Path
 
-    iss = Path(__file__).resolve().parent.parent / "installer" / "WeReadDesktop.iss"
+    iss = Path(__file__).resolve().parent.parent / "packaging" / "installer" / "WeReadDesktop.iss"
     text = iss.read_text(encoding="utf-8", errors="replace")
     section = text.split("[InstallDelete]", 1)[1].split("\n[", 1)[0]
     assert 'Name: "{app}\\WeReadDesktop"' in section, (

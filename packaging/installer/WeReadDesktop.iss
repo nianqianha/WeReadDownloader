@@ -14,7 +14,7 @@
 ;   * 安装完成页提供「立即启动」勾选框（[Run] 的 postinstall）。
 ;
 ;  构建（产物只落在项目内，不写桌面）：
-;     "%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe" installer\WeReadDesktop.iss
+;     "%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe" packaging\installer\WeReadDesktop.iss
 ; ============================================================================
 
 #define MyAppName "WeReadDownloader"
@@ -48,7 +48,7 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 
 ; 产物输出到项目内 release-installer\
-OutputDir=..\release-installer
+OutputDir=..\..\release-installer
 ; 跟 AppName 一致。README 里写的是这个名字，改这里之前两边对不上，下载链接
 ; 指的是一个不存在的文件。
 OutputBaseFilename=WeReadDownloader-Setup
@@ -91,11 +91,11 @@ Name: "desktopicon"; Description: "创建主程序桌面快捷方式"; GroupDesc
 ; 主程序。源目录是 release-fresh —— 每次发布前重新构建到那里，而不是复用某个
 ; 历史 release-* 目录：之前指向 release-qrlogin，那个目录停留在几轮改动之前，
 ; 装出来的程序和仓库里的源码根本不是一回事。
-Source: "..\release-fresh\WeReadDesktop\*"; DestDir: "{app}\WeReadDesktop"; \
+Source: "..\..\release-fresh\WeReadDesktop\*"; DestDir: "{app}\WeReadDesktop"; \
     Flags: ignoreversion recursesubdirs createallsubdirs
 
 ; 下载组件
-Source: "..\release-fresh\WeReadWorker\*"; DestDir: "{app}\WeReadWorker"; \
+Source: "..\..\release-fresh\WeReadWorker\*"; DestDir: "{app}\WeReadWorker"; \
     Flags: ignoreversion recursesubdirs createallsubdirs
 
 ; 图标文件必须随程序一起安装：快捷方式的 IconLocation 只能写绝对路径，
@@ -109,8 +109,8 @@ Source: "..\assets\weread-app.ico"; DestDir: "{app}\assets"; \
 ; THIRD_PARTY_LICENSES.txt 为打包进 exe 的第三方库许可声明。自更新拉起的
 ; Setup.exe 装出去也含这两份，满足 MIT/BSD/Apache 的署名义务，
 ; 且不与未签名的 SmartScreen 警告产生额外风险。
-Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\THIRD_PARTY_LICENSES.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\THIRD_PARTY_LICENSES.txt"; DestDir: "{app}"; Flags: ignoreversion
 
 ; 快捷方式必须显式指定图标。不设 IconFilename 时会沿用 PyInstaller exe 内嵌的
 ; 通用图标，桌面上会变成一个很难看的默认图标（已实测踩过：IconLocation 为 ",0"）。

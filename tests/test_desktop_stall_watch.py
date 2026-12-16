@@ -11,7 +11,7 @@ import tempfile
 import time
 from pathlib import Path
 
-PROJ = Path(__file__).resolve().parent.parent / "weread"
+PROJ = Path(__file__).resolve().parent.parent / "src" / "weread"
 sys.path.insert(0, str(PROJ))
 spec = importlib.util.spec_from_file_location("desktop_app", PROJ / "desktop_app.py")
 app = importlib.util.module_from_spec(spec)

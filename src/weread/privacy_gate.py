@@ -28,10 +28,10 @@ import json
 import time
 import subprocess
 
-# This file lives in weread/, but the gate audits the whole repository, so the
-# working directory is the repo root one level up. git itself finds the repo
+# This file lives in src/weread/, but the gate audits the whole repository, so the
+# working directory is the repo root two levels up. git itself finds the repo
 # from here; the disk checks and the .gitignore lookup need the explicit root.
-HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+HERE = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 LOG = os.path.join(HERE, "privacy-gate.log")
 
 # Files that must never be published, by exact name.
@@ -47,7 +47,7 @@ NEVER_PUBLISH = (
 #     directory but must never be committed, so .gitignore has to name it.
 #     Failing to ignore it is an error; its mere presence is not.
 #   MUST_NOT_EXIST: nothing of ours belongs here at all; presence is an error.
-MAY_EXIST_ON_DISK = ("assets/icon-sources/",)
+MAY_EXIST_ON_DISK = ("packaging/assets/icon-sources/",)
 MUST_NOT_EXIST = ()
 
 # Extensions that carry third-party artwork or binaries we do not own.
@@ -59,7 +59,7 @@ ARTWORK = (".jpeg", ".jpg", ".png", ".gif", ".bmp", ".webp", ".tif", ".tiff")
 # images -- which is the only thing the artwork rule exists to stop. Note these
 # are matched case-insensitively, and every capture must still be free of
 # credentials and personal data before it is committed.
-OURS_ARTWORK = ("design/", "docs/screenshots/", "rust-gui/assets/")
+OURS_ARTWORK = ("design/", "docs/screenshots/", "src/rust-gui/assets/")
 
 # Path fragments that mean "vendored, not ours" -- skipped for secret scanning
 # because third-party code legitimately contains words like "token".

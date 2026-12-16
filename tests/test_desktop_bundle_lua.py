@@ -17,8 +17,8 @@ except ImportError:
     from lupa import LuaRuntime
 
 
-# The program modules live in weread/ and import each other by bare name.
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "weread"))
+# The program modules live in src/weread/ and import each other by bare name.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src" / "weread"))
 PROJ = Path(__file__).resolve().parent.parent
 # the plugin tree is a SIBLING of the repo parent since the 2026-10 move
 def _plugin_dir():

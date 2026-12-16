@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import patch
 import zipfile
 
-SOURCE = Path(__file__).resolve().parents[1] / "weread/weread_desktop.py"
+SOURCE = Path(__file__).resolve().parents[1] / "src/weread/weread_desktop.py"
 sys.path.insert(0, str(SOURCE.parent))
 spec = importlib.util.spec_from_file_location("checkpoint_engine", SOURCE)
 wd = importlib.util.module_from_spec(spec)

@@ -7,9 +7,9 @@ from pathlib import Path
 import requests
 import sys
 
-# The program modules live in weread/ and import each other by bare name.
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "weread"))
-SCRIPT = (Path(__file__).resolve().parent.parent / "weread" / "weread_login.py")
+# The program modules live in src/weread/ and import each other by bare name.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src" / "weread"))
+SCRIPT = (Path(__file__).resolve().parent.parent / "src" / "weread" / "weread_login.py")
 spec = importlib.util.spec_from_file_location("weread_login", SCRIPT)
 login = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(login)

@@ -15,9 +15,9 @@ import time
 from pathlib import Path
 import sys
 
-# The program modules live in weread/ and import each other by bare name.
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "weread"))
-SCRIPT = (Path(__file__).resolve().parent.parent / "weread" / "desktop_app.py")
+# The program modules live in src/weread/ and import each other by bare name.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src" / "weread"))
+SCRIPT = (Path(__file__).resolve().parent.parent / "src" / "weread" / "desktop_app.py")
 spec = importlib.util.spec_from_file_location("desktop_app", SCRIPT)
 app = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(app)

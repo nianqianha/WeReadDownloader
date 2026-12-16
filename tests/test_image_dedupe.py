@@ -11,9 +11,9 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT / "weread"))
+sys.path.insert(0, str(ROOT / "src" / "weread"))
 _spec = importlib.util.spec_from_file_location(
-    "weread_desktop_dedupe_under_test", ROOT / "weread" / "weread_desktop.py")
+    "weread_desktop_dedupe_under_test", ROOT / "src" / "weread" / "weread_desktop.py")
 engine = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(engine)
 

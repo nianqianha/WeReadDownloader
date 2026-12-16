@@ -5,8 +5,8 @@ import time
 from pathlib import Path
 import sys
 
-# The program modules live in weread/ and import each other by bare name.
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "weread"))
+# The program modules live in src/weread/ and import each other by bare name.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src" / "weread"))
 # The plugin tree is a SIBLING of the repo's parent (repo: 各类/weread-downloader,
 # plugin: 各类/Kindle/03_插件源码与解压文件) -- parents[2] from this file since the
 # 2026-10 move; it was parents[3] when the repo sat inside 05_补丁与其他.
@@ -68,7 +68,7 @@ assert(not B.validate_parts(descriptor,manifest,{},epub))
 
 
 def test_desktop_exporter_offline_end_to_end():
-    exporter_path = (Path(__file__).resolve().parent.parent / "weread" / "weread_desktop.py")
+    exporter_path = (Path(__file__).resolve().parent.parent / "src" / "weread" / "weread_desktop.py")
     spec = importlib.util.spec_from_file_location("weread_desktop", exporter_path)
     exporter = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(exporter)

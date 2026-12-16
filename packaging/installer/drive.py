@@ -17,7 +17,7 @@ sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 from PIL import Image
 
 SETUP = Path("release-installer/WeReadDownloader-Setup.exe").resolve()
-SHOT = Path("installer/shots")
+SHOT = Path("packaging/installer/shots")
 SHOT.mkdir(parents=True, exist_ok=True)
 PROC_KEY = "WeReadDownloader-Setup"
 BM_CLICK = 0x00F5

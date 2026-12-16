@@ -10,7 +10,7 @@ from unittest.mock import Mock
 
 class LoginRefreshTests(unittest.TestCase):
     def setUp(self):
-        source = Path(__file__).resolve().parents[1] / "weread/desktop_app.py"
+        source = Path(__file__).resolve().parents[1] / "src/weread/desktop_app.py"
         sys.path.insert(0, str(source.parent))
         app = next(n for n in ast.parse(source.read_text(encoding="utf-8")).body
                    if isinstance(n, ast.ClassDef) and n.name == "DesktopApp")

@@ -26,7 +26,7 @@ class _InlineThread:
 
 @pytest.fixture
 def gui():
-    source = Path(__file__).resolve().parents[1] / "weread/desktop_app.py"
+    source = Path(__file__).resolve().parents[1] / "src/weread/desktop_app.py"
     tree = ast.parse(source.read_text(encoding="utf-8"))
     app = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "DesktopApp")
     names = ("_check_for_update", "_fetch_update", "_handle_update",

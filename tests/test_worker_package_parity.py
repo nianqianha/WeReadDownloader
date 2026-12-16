@@ -15,8 +15,8 @@ from pathlib import Path
 import sys
 
 
-# The program modules live in weread/ and import each other by bare name.
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "weread"))
+# The program modules live in src/weread/ and import each other by bare name.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src" / "weread"))
 PROJECT = Path(__file__).resolve().parent.parent
 PLUGIN_RELATIVE = Path(
     "kindle_data/03_插件源码与解压文件/weread.koplugin/weread/lib/annotation_source.lua"
@@ -32,7 +32,7 @@ def _plugin_source() -> Path:
     roots.append(PROJECT.parent / "Kindle")
     for root in roots:
         candidate = (root / "03_插件源码与解压文件" / "weread.koplugin"
-                     / "weread" / "lib" / "annotation_source.lua")
+                     / "src" / "weread" / "lib" / "annotation_source.lua")
         if candidate.is_file():
             return candidate
     return roots[-1] / "03_插件源码与解压文件" / "weread.koplugin" / "weread" / "lib" / "annotation_source.lua"
