@@ -78,6 +78,17 @@ pub fn create_backend(waker: Waker) -> (Backend, std::sync::mpsc::Receiver<Event
     )
 }
 
+/// 离屏截图工具专用：不启动服务线程、不访问网络与 worker 的空后端。
+pub fn dry_backend() -> Backend {
+    let (tx, _rx) = channel();
+    let (service_tx, _service_rx) = channel::<ServiceRequest>();
+    Backend {
+        tx,
+        service_tx,
+        waker: Arc::new(|| {}),
+    }
+}
+
 fn hide_console(cmd: &mut Command) {
     #[cfg(windows)]
     {

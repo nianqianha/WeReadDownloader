@@ -46,7 +46,7 @@ const SIDE_ICON_ON: Color32 = Color32::from_rgb(0x4A, 0x9E, 0x77);
 const RESULTS_PER_PAGE: usize = 6;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Page {
+pub enum Page {
     Workshop,
     Shelf,
     Downloads,
@@ -3375,8 +3375,155 @@ impl App {
     }
 }
 
-impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+impl App {
+    /// 离屏截图工具专用：用合成数据构造一个 App。
+    /// 不读取真实凭证、不扫描本机目录、不启动 worker、不发任何网络请求。
+    pub fn demo_app(ctx: &egui::Context, page: Page) -> Self {
+        setup_fonts(ctx);
+        setup_visuals(ctx);
+        let (tx, rx) = std::sync::mpsc::channel();
+        drop(tx); // 事件队列恒为空，drain_events 在截图帧里是空操作。
+        let book = |id: &str, title: &str, author: &str, cat: &str, rating: &str| BookRow {
+            book_id: id.to_string(),
+            title: title.to_string(),
+            author: author.to_string(),
+            cover: String::new(),
+            new_rating: rating.to_string(),
+            new_rating_count: "1024".to_string(),
+            category: cat.to_string(),
+        };
+        let books = vec![
+            book(
+                "12000001",
+                "山海旧闻",
+                "示例作者甲",
+                "文学-当代小说",
+                "8.62",
+            ),
+            book("12000002", "长夜行记", "示例作者乙", "悬疑-推理", "8.15"),
+            book("12000003", "星野随笔", "示例作者丙", "文学-散文", "7.94"),
+        ];
+        let mut detail = Map::new();
+        detail.insert("bookId".into(), Value::String("12000001".into()));
+        detail.insert("title".into(), Value::String("山海旧闻".into()));
+        detail.insert("author".into(), Value::String("示例作者甲".into()));
+        detail.insert("category".into(), Value::String("文学-当代小说".into()));
+        detail.insert("publisher".into(), Value::String("示例出版社".into()));
+        detail.insert("newRating".into(), Value::String("8.62".into()));
+        detail.insert("newRatingCount".into(), Value::String("1024".into()));
+        detail.insert(
+            "intro".into(),
+            Value::String(
+                "这是一段用于界面说明的示例简介。故事从一座海边小城开始，沿着旧报纸上的线索一路向北，把几代人的记忆重新串在一起。文中人物与地名均为示例，不对应任何真实作品。"
+                    .into(),
+            ),
+        );
+        let root = PathBuf::from(r"C:\Users\Public\WeReadDemo");
+        let cover = |title: &str, rgb: [u8; 3]| {
+            let img = egui::ColorImage::new(
+                [72, 96],
+                vec![egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]); 72 * 96],
+            );
+            let tex = ctx.load_texture(
+                format!("demo-cover-{title}"),
+                img,
+                egui::TextureOptions::LINEAR,
+            );
+            let _ = title;
+            tex
+        };
+        let mut covers = HashMap::new();
+        covers.insert("12000001".to_string(), cover("山海旧闻", [46, 92, 122]));
+        covers.insert("12000002".to_string(), cover("长夜行记", [92, 62, 108]));
+        covers.insert("12000003".to_string(), cover("星野随笔", [58, 104, 70]));
+        let exports = vec![
+            ExportRow {
+                name: "山海旧闻-12000001".into(),
+                size_mb: 4.2,
+                mtime: UNIX_EPOCH + std::time::Duration::from_secs(1_770_000_000),
+                kind: "done".into(),
+                path: root.join("exports").join("山海旧闻-12000001"),
+            },
+            ExportRow {
+                name: "长夜行记-12000002".into(),
+                size_mb: 7.1,
+                mtime: UNIX_EPOCH + std::time::Duration::from_secs(1_769_900_000),
+                kind: "done".into(),
+                path: root.join("exports").join("长夜行记-12000002"),
+            },
+        ];
+        App {
+            backend: service::dry_backend(),
+            rx,
+            page,
+            status: "书籍详情已加载。请核对封面、书名和作者后再下载。".to_string(),
+            auth_text: "登录有效".to_string(),
+            auth_ok: true,
+            silent_auth_pending: false,
+            search_query: "示例关键词".to_string(),
+            results: books.clone(),
+            search_done: true,
+            page_index: 0,
+            selected: Some(books[0].clone()),
+            book_info: detail,
+            info_loaded: true,
+            covers,
+            cover_requested: HashSet::new(),
+            checked: HashSet::new(),
+            queue: vec![books[1].clone()],
+            queue_running: false,
+            queue_paused: false,
+            queue_current: None,
+            queue_pause_requested: false,
+            queue_results: Vec::new(),
+            next_job: 1,
+            jobs: HashMap::new(),
+            job_pids: HashMap::new(),
+            current_export_job: None,
+            progress: 0.0,
+            last_artifact: None,
+            last_failure: false,
+            last_failure_status: None,
+            last_unresolved: false,
+            omissions: None,
+            prefs: Map::new(),
+            annotation_mode: "注释和想法".to_string(),
+            translation_mode: "双语".to_string(),
+            underline_marks: true,
+            open_when_done: false,
+            jobs_pref: 1,
+            show_star_card: true,
+            raw_log: Vec::new(),
+            run_log: Vec::new(),
+            shelf_rows: books.clone(),
+            shelf_loading: false,
+            shelf_loaded: true,
+            creds_ok: true,
+            has_api_key: true,
+            has_session: true,
+            account_name: "示例账号".to_string(),
+            creds_api_input: String::new(),
+            creds_skey_input: String::new(),
+            creds_error: String::new(),
+            exports,
+            exports_dirty: false,
+            modal: Modal::None,
+            login_qr: None,
+            login_status: String::new(),
+            login_otp_needed: false,
+            login_otp: String::new(),
+            login_handle: None,
+            login_manual: false,
+            login_manual_status: String::new(),
+            update_latest: None,
+            update_checking: false,
+            update_downloading: false,
+            footer_height: 280.0,
+        }
+    }
+
+    /// 渲染一帧界面。eframe 主程序与离屏截图工具共用这条路径，保证截图与正式界面一致。
+    pub fn paint(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         self.drain_events(&ctx);
         egui::Panel::left("sidebar")
@@ -3424,6 +3571,12 @@ impl eframe::App for App {
                 Page::Settings => self.settings_page(&ctx, ui),
             });
         self.show_modals(&ctx);
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.paint(ui);
     }
 }
 
