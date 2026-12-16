@@ -7,7 +7,7 @@ release-fresh\\WeReadWorker\\* to {app}\\WeReadWorker; the GUI resolves the work
 from its sibling directory.
 
 Usage:
-    python tools/package_gui.py [--skip-build]
+    python src/tools/package_gui.py [--skip-build]
 """
 from __future__ import annotations
 
@@ -20,8 +20,8 @@ import subprocess
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
-CRATE = ROOT / "rust-gui"
+ROOT = Path(__file__).resolve().parents[2]
+CRATE = ROOT / "src" / "rust-gui"
 
 
 def cargo_target_dir() -> Path:
@@ -37,7 +37,7 @@ def cargo_target_dir() -> Path:
 TARGET_DIR = cargo_target_dir()
 RELEASE_EXE = TARGET_DIR / "release" / "WeReadDesktop.exe"
 DIST = ROOT / "release-fresh" / "WeReadDesktop"
-VERSION_FILE = ROOT / "weread" / "version.py"
+VERSION_FILE = ROOT / "src" / "weread" / "version.py"
 
 
 def app_version() -> str:

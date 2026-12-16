@@ -1482,8 +1482,8 @@ class DesktopApp:
                 candidates.append(base / "assets" / "weread-app.ico")
                 candidates.append(base / "weread-app.ico")
         else:
-            # This module lives in weread/, while assets/ sits at the repo root.
-            candidates.append(here.parent / "assets" / "weread-app.ico")
+            # This module lives in src/weread/, while assets/ sits under packaging/.
+            candidates.append(here.parent.parent / "packaging" / "assets" / "weread-app.ico")
             candidates.append(here / "assets" / "weread-app.ico")
         return next((c for c in candidates if c.is_file()), None)
 

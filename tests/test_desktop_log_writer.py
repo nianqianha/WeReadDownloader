@@ -11,8 +11,8 @@ import threading
 import time
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "weread"))
-SCRIPT = (Path(__file__).resolve().parent.parent / "weread" / "desktop_app.py")
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src" / "weread"))
+SCRIPT = (Path(__file__).resolve().parent.parent / "src" / "weread" / "desktop_app.py")
 spec = importlib.util.spec_from_file_location("desktop_app", SCRIPT)
 app = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(app)

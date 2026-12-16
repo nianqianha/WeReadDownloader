@@ -8,7 +8,7 @@ from unittest.mock import Mock
 
 class ShelfFailuresTests(unittest.TestCase):
     def setUp(self):
-        path = Path(__file__).resolve().parents[1] / "weread/desktop_app.py"
+        path = Path(__file__).resolve().parents[1] / "src/weread/desktop_app.py"
         app = next(n for n in ast.parse(path.read_text(encoding="utf-8")).body
                    if isinstance(n, ast.ClassDef) and n.name == "DesktopApp")
         wanted = ("_finish_failed_action", "_handle_spawn_failed", "_show_shelf_error",

@@ -7,7 +7,7 @@ the worker finds the Lua plugin at `kindle_data/03_插件源码与解压文件/w
 relative to itself — no Python runtime or plugin env var needed.
 
 Usage:
-    python tools/package_worker.py [--skip-build]
+    python src/tools/package_worker.py [--skip-build]
 """
 from __future__ import annotations
 
@@ -20,8 +20,8 @@ import subprocess
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
-CRATE = ROOT / "rust-worker"
+ROOT = Path(__file__).resolve().parents[2]
+CRATE = ROOT / "src" / "rust-worker"
 
 
 def cargo_target_dir() -> Path:
@@ -39,7 +39,7 @@ def cargo_target_dir() -> Path:
 TARGET_DIR = cargo_target_dir()
 RELEASE_EXE = TARGET_DIR / "release" / "weread-worker.exe"
 DIST = ROOT / "release-fresh" / "WeReadWorker"
-VERSION_FILE = ROOT / "weread" / "version.py"
+VERSION_FILE = ROOT / "src" / "weread" / "version.py"
 
 
 def app_version() -> str:

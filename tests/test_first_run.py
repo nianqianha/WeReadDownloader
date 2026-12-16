@@ -18,8 +18,8 @@ import sys
 import tempfile
 from pathlib import Path
 
-# The program modules live in weread/ and import each other by bare name.
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "weread"))
+# The program modules live in src/weread/ and import each other by bare name.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src" / "weread"))
 
 # The merged-view check reads weread_login.CREDENTIAL_STATE. Point it at a
 # scratch path so the real profile's overlay (a genuine session on this
@@ -29,7 +29,7 @@ import weread_login as _weread_login
 _weread_login.CREDENTIAL_STATE = (
     Path(_OVERLAY_ISOLATION.name) / "session-cookies.json")
 
-HERE = Path(__file__).resolve().parent.parent / "weread"
+HERE = Path(__file__).resolve().parent.parent / "src" / "weread"
 
 # A deliberately self-describing fixture: it carries the word "fake" so
 # the repository's privacy gate classifies it as a stub rather than a
@@ -186,7 +186,7 @@ def test_the_credential_path_does_not_need_the_excluded_module():
     assert (HERE.parent / "tools" / "package_gui.py").is_file()
     assert (HERE.parent / "rust-gui" / "Cargo.toml").is_file()
     assert (HERE.parent / "rust-gui" / "src" / "settings.rs").is_file()
-    assert not (HERE.parent / "packaging" / "WeReadDesktop.spec").exists()
+    assert not (HERE.parent.parent / "packaging" / "WeReadDesktop.spec").exists()
 
     source = (HERE / "first_run.py").read_text(encoding="utf-8")
     assert "weread_core" in source, \

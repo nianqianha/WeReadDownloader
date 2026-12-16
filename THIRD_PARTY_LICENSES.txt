@@ -67,10 +67,10 @@ PyInstaller bootloader —— GPLv2-or-later WITH a special exception
 ================================================================================
 
 ================================================================================
-Rust worker (rust-worker/Cargo.toml) — 第三方 crate 清单
+Rust worker (src/rust-worker/Cargo.toml) — 第三方 crate 清单
   许可证以各 crate 的 Cargo metadata 声明为准（多数为 MIT / Apache-2.0 / MIT OR Apache-2.0 / BSD）。
   LuaJIT 随 mlua 的 vendored 特性静态编译，LuaJIT 为 MIT 许可；构建依赖 lua-src/luajit-src。
-  完整许可证文本见各 crate 发布包（版本锁定于 rust-worker/Cargo.lock）：
+  完整许可证文本见各 crate 发布包（版本锁定于 src/rust-worker/Cargo.lock）：
 adler2 2.0.1 — 0BSD OR MIT OR Apache-2.0
 aes 0.8.4 — MIT OR Apache-2.0
 aho-corasick 1.1.5 — Unlicense OR MIT
@@ -300,7 +300,7 @@ zopfli 0.8.4 — Apache-2.0
 zstd 0.13.6 — BSD-3-Clause
 zstd-safe 7.4.2 — BSD-3-Clause
 zstd-sys 2.2.0+zstd.1.6.0 — BSD-3-Clause AND BSD-2-Clause
-Rust GUI (rust-gui/Cargo.toml) — 第三方 crate 清单
+Rust GUI (src/rust-gui/Cargo.toml) — 第三方 crate 清单
 accesskit 0.25.2 — MIT OR Apache-2.0
 accesskit_atspi_common 0.21.2 — MIT OR Apache-2.0
 accesskit_consumer 0.39.3 — MIT OR Apache-2.0

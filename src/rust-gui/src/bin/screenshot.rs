@@ -30,6 +30,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     std::env::set_var("WEREAD_PRIVATE", r"C:\Users\Public\WeReadDemo");
     let out_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
+        .and_then(|p| p.parent())
         .ok_or("找不到仓库根目录")?
         .join("docs")
         .join("screenshots");

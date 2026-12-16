@@ -17,9 +17,9 @@ import unittest
 from pathlib import Path
 
 PROJ = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(PROJ / "weread"))
+sys.path.insert(0, str(PROJ / "src" / "weread"))
 spec = importlib.util.spec_from_file_location(
-    "unified_appendix", PROJ / "weread" / "unified_appendix.py")
+    "unified_appendix", PROJ / "src" / "weread" / "unified_appendix.py")
 ua = importlib.util.module_from_spec(spec)
 sys.modules["unified_appendix"] = ua
 spec.loader.exec_module(ua)

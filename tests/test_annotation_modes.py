@@ -23,8 +23,8 @@ from pathlib import Path
 # 于是这个文件在别人机器上、在 CI 上都在收集阶段就 FileNotFoundError。仓库里
 # 另外七个测试文件都用 __file__ 定位，这里统一成同一种写法。
 PROJ = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(PROJ / "weread"))
-spec = importlib.util.spec_from_file_location("weread_desktop", PROJ / "weread" / "weread_desktop.py")
+sys.path.insert(0, str(PROJ / "src" / "weread"))
+spec = importlib.util.spec_from_file_location("weread_desktop", PROJ / "src" / "weread" / "weread_desktop.py")
 mod = importlib.util.module_from_spec(spec)
 sys.modules["weread_desktop"] = mod
 spec.loader.exec_module(mod)

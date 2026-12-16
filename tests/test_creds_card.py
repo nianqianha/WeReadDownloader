@@ -17,8 +17,8 @@ import sys
 import tempfile
 from pathlib import Path
 
-# The program modules live in weread/ and import each other by bare name.
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "weread"))
+# The program modules live in src/weread/ and import each other by bare name.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src" / "weread"))
 
 # The merged-view check reads weread_login.CREDENTIAL_STATE. Point it at a
 # scratch path so the real profile's overlay (a genuine session on this machine)
@@ -29,7 +29,7 @@ import weread_login as _weread_login
 _weread_login.CREDENTIAL_STATE = (
     Path(_OVERLAY_ISOLATION.name) / "session-cookies.json")
 
-HERE = Path(__file__).resolve().parent.parent / "weread"
+HERE = Path(__file__).resolve().parent.parent / "src" / "weread"
 spec = importlib.util.spec_from_file_location("first_run", HERE / "first_run.py")
 first_run = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(first_run)

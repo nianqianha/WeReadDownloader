@@ -4,7 +4,7 @@ import importlib.util, tempfile, sys, os, time
 sys.stdout.reconfigure(encoding="utf-8")
 from pathlib import Path
 
-BASE = str(Path(__file__).resolve().parent.parent / "weread")
+BASE = str(Path(__file__).resolve().parent.parent / "src" / "weread")
 sys.path.insert(0, BASE)
 spec = importlib.util.spec_from_file_location("desktop_app", Path(BASE) / "desktop_app.py")
 app = importlib.util.module_from_spec(spec)

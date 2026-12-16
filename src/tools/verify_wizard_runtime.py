@@ -31,7 +31,7 @@ from pathlib import Path
 
 sys.stdout.reconfigure(encoding="utf-8")
 
-REPO = Path(__file__).resolve().parents[1]
+REPO = Path(__file__).resolve().parents[2]
 EXE = REPO / "release-fresh" / "WeReadDesktop" / "WeReadDesktop.exe"
 WIZARD_MARK = "首次运行"
 

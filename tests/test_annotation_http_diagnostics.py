@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 import requests
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "weread"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src" / "weread"))
 import weread_desktop as engine
 
 

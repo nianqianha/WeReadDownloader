@@ -9,8 +9,8 @@ import sys
 import tempfile
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "weread"))
-SCRIPT = (Path(__file__).resolve().parent.parent / "weread" / "updater.py")
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src" / "weread"))
+SCRIPT = (Path(__file__).resolve().parent.parent / "src" / "weread" / "updater.py")
 spec = importlib.util.spec_from_file_location("updater", SCRIPT)
 updater = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(updater)

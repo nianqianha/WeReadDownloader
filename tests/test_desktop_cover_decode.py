@@ -18,18 +18,18 @@ import time
 import sys
 from pathlib import Path
 
-# The program modules live in weread/ and import each other by bare name.
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "weread"))
+# The program modules live in src/weread/ and import each other by bare name.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src" / "weread"))
 
-SCRIPT = (Path(__file__).resolve().parent.parent / "weread" / "desktop_app.py")
+SCRIPT = (Path(__file__).resolve().parent.parent / "src" / "weread" / "desktop_app.py")
 spec = importlib.util.spec_from_file_location("desktop_app", SCRIPT)
 app = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(app)
 
 from PIL import Image
 import sys
-# The program modules live in weread/ and import each other by bare name.
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "weread"))
+# The program modules live in src/weread/ and import each other by bare name.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src" / "weread"))
 
 # Tests must never write into the real user profile.
 _TMP = tempfile.TemporaryDirectory(prefix="weread-cover-test-")

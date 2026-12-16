@@ -47,9 +47,9 @@ else:
     env_root = os.environ.get("WEREAD_KINDLE_ROOT")
     if env_root:
         candidates.append(Path(env_root))
-    # from <repo>/weread/: parent = repo, parent.parent = 各类, and the Kindle
+    # from <repo>/src/weread/: parents[2] = repo, parents[3] = 各类, and the Kindle
     # tree is 各类/Kindle
-    candidates.append(Path(__file__).resolve().parents[2] / "Kindle")
+    candidates.append(Path(__file__).resolve().parents[3] / "Kindle")
     for root in candidates:
         if (root / "03_插件源码与解压文件" / "weread.koplugin").is_dir():
             ROOT = root

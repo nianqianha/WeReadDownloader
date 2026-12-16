@@ -3,7 +3,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-TOOL = Path(__file__).resolve().parents[1] / "tools" / "verify_no_credentials.py"
+TOOL = Path(__file__).resolve().parents[1] / "src" / "tools" / "verify_no_credentials.py"
 
 
 def _run(root: Path):

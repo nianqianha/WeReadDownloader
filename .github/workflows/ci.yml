@@ -43,10 +43,10 @@ jobs:
         # 挂旧版本只会让这扇门在基础设施更新时自己倒下（2026-11-21 实测）。
 
       - name: 扫描凭证、第三方素材与超大文件
-        run: python weread/privacy_gate.py
+        run: python src/weread/privacy_gate.py
         # 不加 --strict：--strict 会把测试里刻意埋的假凭证（wrk-fake-… 之类）
         # 也算作拦截项，那正是本地 pre-push 钩子省略它的原因。发布前要更严的话，
-        # 在这里改成 `python weread/privacy_gate.py --strict`。
+        # 在这里改成 `python src/weread/privacy_gate.py --strict`。
 
   rust-worker:
     name: rust worker (Windows)
@@ -62,16 +62,16 @@ jobs:
           components: rustfmt, clippy
 
       - name: 格式检查
-        run: cargo fmt --manifest-path rust-worker/Cargo.toml --check
+        run: cargo fmt --manifest-path src/rust-worker/Cargo.toml --check
 
       - name: Clippy
-        run: cargo clippy --manifest-path rust-worker/Cargo.toml --all-targets -- -D warnings
+        run: cargo clippy --manifest-path src/rust-worker/Cargo.toml --all-targets -- -D warnings
 
       - name: Rust 单元测试
-        run: cargo test --manifest-path rust-worker/Cargo.toml
+        run: cargo test --manifest-path src/rust-worker/Cargo.toml
 
       - name: Release 构建
-        run: cargo build --release --manifest-path rust-worker/Cargo.toml --bin weread-worker
+        run: cargo build --release --manifest-path src/rust-worker/Cargo.toml --bin weread-worker
 
   rust-gui:
     name: rust gui (Windows)
@@ -85,16 +85,16 @@ jobs:
           components: rustfmt, clippy
 
       - name: 格式检查
-        run: cargo fmt --manifest-path rust-gui/Cargo.toml --check
+        run: cargo fmt --manifest-path src/rust-gui/Cargo.toml --check
 
       - name: Clippy
-        run: cargo clippy --manifest-path rust-gui/Cargo.toml --all-targets -- -D warnings
+        run: cargo clippy --manifest-path src/rust-gui/Cargo.toml --all-targets -- -D warnings
 
       - name: Rust 单元测试
-        run: cargo test --manifest-path rust-gui/Cargo.toml
+        run: cargo test --manifest-path src/rust-gui/Cargo.toml
 
       - name: Release 构建
-        run: cargo build --release --manifest-path rust-gui/Cargo.toml --bin WeReadDesktop
+        run: cargo build --release --manifest-path src/rust-gui/Cargo.toml --bin WeReadDesktop
 
   tests:
     name: tests (Windows / Python 3.9)

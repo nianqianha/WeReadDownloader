@@ -11,10 +11,10 @@ import sys
 import tempfile
 from pathlib import Path
 
-# The program modules live in weread/ and import each other by bare name.
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "weread"))
+# The program modules live in src/weread/ and import each other by bare name.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src" / "weread"))
 
-HERE = Path(__file__).resolve().parent.parent / "weread"
+HERE = Path(__file__).resolve().parent.parent / "src" / "weread"
 spec = importlib.util.spec_from_file_location("desktop_app", HERE / "desktop_app.py")
 app = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(app)

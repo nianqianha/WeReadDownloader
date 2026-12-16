@@ -2,7 +2,7 @@
 
 WeReadDownloader 的 Rust 下载引擎（`WeReadWorker.exe`），替代原有 Python worker。
 GUI 仍通过 stdio 行协议驱动它：`--serve`、`--login`、导出参数、`DONE/EPUB/OMISSIONS/FAILED` 行。
-与 Python 参考实现（`weread/weread_worker.py`）在离线 mock 服务上逐文件验证过：
+与 Python 参考实现（`src/weread/weread_worker.py`）在离线 mock 服务上逐文件验证过：
 命令输出、导出 EPUB/manifest/reviews/缓存、`--serve` 事件流、登录事件与 DPAPI 会话互读均一致。
 
 ## 模块
@@ -24,14 +24,14 @@ GUI 仍通过 stdio 行协议驱动它：`--serve`、`--login`、导出参数、
 ## 构建与测试
 
 ```
-cargo build --release --manifest-path rust-worker/Cargo.toml --bin weread-worker
-cargo test --manifest-path rust-worker/Cargo.toml
-cargo clippy --manifest-path rust-worker/Cargo.toml --all-targets -- -D warnings
+cargo build --release --manifest-path src/rust-worker/Cargo.toml --bin weread-worker
+cargo test --manifest-path src/rust-worker/Cargo.toml
+cargo clippy --manifest-path src/rust-worker/Cargo.toml --all-targets -- -D warnings
 ```
 
 Windows GNU 工具链下，如果仓库路径含非 ASCII 字符（如 `各类`），请把
-`CARGO_TARGET_DIR` 指向纯 ASCII 目录（`tools/package_worker.py` 已自动处理）；
-MSVC 工具链无此限制。打包请使用仓库根目录的 `python tools/package_worker.py`，
+`CARGO_TARGET_DIR` 指向纯 ASCII 目录（`src/tools/package_worker.py` 已自动处理）；
+MSVC 工具链无此限制。打包请使用仓库根目录的 `python src/tools/package_worker.py`，
 产物在 `release-fresh/WeReadWorker/`（`WeReadWorker.exe` + `kindle_data/…/weread.koplugin` + 许可）。
 
 ## 已知限制

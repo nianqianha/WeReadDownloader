@@ -15,8 +15,8 @@ import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "weread"))
-SCRIPT = (Path(__file__).resolve().parent.parent / "weread" / "weread_desktop.py")
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src" / "weread"))
+SCRIPT = (Path(__file__).resolve().parent.parent / "src" / "weread" / "weread_desktop.py")
 spec = importlib.util.spec_from_file_location("wd_css_merge", SCRIPT)
 wd = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(wd)

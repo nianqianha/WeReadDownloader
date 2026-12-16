@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "weread"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src" / "weread"))
 import weread_desktop as wd
 
 

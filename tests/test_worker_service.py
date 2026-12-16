@@ -17,7 +17,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT / "weread"))
+sys.path.insert(0, str(ROOT / "src" / "weread"))
 
 
 def _load(name, path):
@@ -27,8 +27,8 @@ def _load(name, path):
     return module
 
 
-engine = _load("weread_desktop_service_under_test", ROOT / "weread" / "weread_desktop.py")
-gui = _load("desktop_app_service_under_test", ROOT / "weread" / "desktop_app.py")
+engine = _load("weread_desktop_service_under_test", ROOT / "src" / "weread" / "weread_desktop.py")
+gui = _load("desktop_app_service_under_test", ROOT / "src" / "weread" / "desktop_app.py")
 
 
 def test_frame_writer_tags_every_line_with_the_request_id():

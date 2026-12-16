@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-HERE = Path(__file__).resolve().parents[1] / "weread"
+HERE = Path(__file__).resolve().parents[1] / "src" / "weread"
 sys.path.insert(0, str(HERE))
 import first_run
 import weread_login
