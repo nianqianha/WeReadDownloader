@@ -3816,6 +3816,21 @@ fn setup_fonts(ctx: &egui::Context) {
             break;
         }
     }
+    // 微软雅黑缺 ⭐/▤/⚠/◔/⌫/✓ 这类符号；补 Segoe UI Symbol 做后备字体，
+    // 只在前面字体缺字时使用，避免界面里出现豆腐块。
+    if let Ok(bytes) = fs::read(r"C:\Windows\Fonts\seguisym.ttf") {
+        if !bytes.is_empty() {
+            fonts.font_data.insert(
+                "symbols".to_string(),
+                Arc::new(egui::FontData::from_owned(bytes)),
+            );
+            for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+                if let Some(list) = fonts.families.get_mut(&family) {
+                    list.push("symbols".to_string());
+                }
+            }
+        }
+    }
     ctx.set_fonts(fonts);
 }
 
