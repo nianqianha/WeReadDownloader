@@ -3272,7 +3272,7 @@ impl App {
                             egui::ScrollArea::vertical()
                                 .max_height(160.0)
                                 .show(ui, |ui| {
-                                    ui.label(RichText::new(notes).color(MUTED).size(12.0));
+                                    release_notes_ui(ui, &notes);
                                 });
                         }
                         ui.add_space(6.0);
@@ -3794,6 +3794,141 @@ fn dialog_frame() -> egui::Frame {
             spread: 0,
             color: Color32::from_black_alpha(45),
         })
+}
+
+// GitHub Release 的正文是 Markdown。直接把它塞进一个 Label 会把 `###`、`-`、`**`
+// 原样显示；这里渲染发布说明常用的子集：标题、列表、**粗体**、`代码`、[文字](链接)。
+fn release_notes_ui(ui: &mut egui::Ui, notes: &str) {
+    let mut first = true;
+    for raw in notes.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !first {
+            ui.add_space(2.0);
+        }
+        first = false;
+        if let Some(heading) = md_heading(trimmed) {
+            let mut job = egui::text::LayoutJob::default();
+            append_inline_md(&mut job, heading, 13.0, INK);
+            ui.add(egui::Label::new(job));
+            ui.add_space(2.0);
+            continue;
+        }
+        let mut job = egui::text::LayoutJob::default();
+        if let Some(rest) = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+        {
+            job.append(
+                "• ",
+                0.0,
+                egui::TextFormat {
+                    font_id: FontId::proportional(12.0),
+                    color: MUTED,
+                    ..Default::default()
+                },
+            );
+            append_inline_md(&mut job, rest, 12.0, MUTED);
+        } else {
+            append_inline_md(&mut job, trimmed, 12.0, MUTED);
+        }
+        ui.add(egui::Label::new(job));
+    }
+}
+
+// `### 标题` → `标题`；不是标题行返回 None。
+fn md_heading(line: &str) -> Option<&str> {
+    let hashes = line.chars().take_while(|c| *c == '#').count();
+    if hashes > 0 && line.chars().nth(hashes) == Some(' ') {
+        Some(line[hashes..].trim_start())
+    } else {
+        None
+    }
+}
+
+// 行内 Markdown：**粗体**、`代码`、[文字](链接) 转成 egui 的 LayoutJob 片段；
+// 其它字符原样保留。只做发布说明用得到的子集。
+fn append_inline_md(job: &mut egui::text::LayoutJob, text: &str, size: f32, color: Color32) {
+    let plain = |job: &mut egui::text::LayoutJob, s: &str| {
+        job.append(
+            s,
+            0.0,
+            egui::TextFormat {
+                font_id: FontId::proportional(size),
+                color,
+                ..Default::default()
+            },
+        );
+    };
+    let mut rest = text;
+    while !rest.is_empty() {
+        let next = [rest.find("**"), rest.find('`'), rest.find('[')]
+            .into_iter()
+            .flatten()
+            .min();
+        let Some(pos) = next else {
+            plain(job, rest);
+            break;
+        };
+        if pos > 0 {
+            plain(job, &rest[..pos]);
+        }
+        let tail = &rest[pos..];
+        if let Some(after) = tail.strip_prefix("**") {
+            if let Some(end) = after.find("**") {
+                job.append(
+                    &after[..end],
+                    0.0,
+                    egui::TextFormat {
+                        font_id: FontId::proportional(size),
+                        color: INK,
+                        ..Default::default()
+                    },
+                );
+                rest = &after[end + 2..];
+                continue;
+            }
+        } else if let Some(after) = tail.strip_prefix('`') {
+            if let Some(end) = after.find('`') {
+                job.append(
+                    &after[..end],
+                    0.0,
+                    egui::TextFormat {
+                        font_id: FontId::monospace(size - 1.0),
+                        color: INK,
+                        background: SUNKEN,
+                        ..Default::default()
+                    },
+                );
+                rest = &after[end + 1..];
+                continue;
+            }
+        } else if let Some(after) = tail.strip_prefix('[') {
+            if let Some(mid) = after.find("](") {
+                let after_url = &after[mid + 2..];
+                if let Some(end) = after_url.find(')') {
+                    job.append(
+                        &after[..mid],
+                        0.0,
+                        egui::TextFormat {
+                            font_id: FontId::proportional(size),
+                            color: SKY,
+                            underline: Stroke::new(1.0, SKY),
+                            ..Default::default()
+                        },
+                    );
+                    rest = &after_url[end + 1..];
+                    continue;
+                }
+            }
+        }
+        // 不完整的标记按普通字符处理，保证循环前进。
+        let ch_len = tail.chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+        plain(job, &tail[..ch_len]);
+        rest = &tail[ch_len..];
+    }
 }
 
 fn notice_theme(title: &str, message: &str) -> (Color32, Color32, &'static str) {
@@ -4546,5 +4681,29 @@ mod tests {
             card_bottom >= 600.0,
             "star card should sit near the bottom: {card_bottom}"
         );
+    }
+
+    #[test]
+    fn release_notes_markdown_is_rendered() {
+        assert_eq!(md_heading("### 界面"), Some("界面"));
+        assert_eq!(md_heading("###"), None);
+        assert_eq!(md_heading("- 普通行"), None);
+
+        let mut job = egui::text::LayoutJob::default();
+        append_inline_md(
+            &mut job,
+            "改 **星卡** 与 `代码`，见 [说明](https://example.test)",
+            12.0,
+            MUTED,
+        );
+        assert_eq!(job.text, "改 星卡 与 代码，见 说明");
+        assert!(job
+            .sections
+            .iter()
+            .any(|s| s.format.font_id.family == egui::FontFamily::Monospace));
+        assert!(job
+            .sections
+            .iter()
+            .any(|s| s.format.underline != Stroke::NONE));
     }
 }
