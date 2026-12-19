@@ -4706,4 +4706,69 @@ mod tests {
             .iter()
             .any(|s| s.format.underline != Stroke::NONE));
     }
+
+    fn collect_shape_text(shape: &egui::Shape, out: &mut String) {
+        match shape {
+            egui::Shape::Text(t) => {
+                out.push_str(t.galley.text());
+                out.push('\n');
+            }
+            egui::Shape::Vec(v) => {
+                for s in v {
+                    collect_shape_text(s, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // 端到端检查：真的把更新弹窗画出来，断言屏幕上出现的文字不含 Markdown 标记。
+    // 之前只测了纯函数和三个页面截图，弹窗没人渲染过，才会漏出原始 `###`/`- `。
+    #[test]
+    fn update_dialog_renders_markdown_notes_not_raw() {
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1120.0, 720.0),
+            )),
+            ..Default::default()
+        };
+        let mut app = App::demo_app(&ctx, Page::Workshop);
+        app.modal = Modal::Update {
+            release: updater::Release {
+                version: "1.0.13".into(),
+                raw_tag: "v1.0.13".into(),
+                setup_url: "https://example.test/setup.exe".into(),
+                notes: "## Rust 重构版\n\n### 界面\n- 侧栏分组导航\n- **粗体**、`代码`、[链接](https://example.test)\n".into(),
+                prerelease: false,
+                draft: false,
+                source: "api".into(),
+            },
+        };
+        // egui 第一帧只做布局测量，Window 的内容第二帧才真正产出绘制形状。
+        let mut first = ctx.run_ui(raw.clone(), |ui| app.paint(ui));
+        first.textures_delta.clear();
+        let mut full = ctx.run_ui(raw, |ui| app.paint(ui));
+        full.textures_delta.clear();
+        let mut text = String::new();
+        for cs in &full.shapes {
+            collect_shape_text(&cs.shape, &mut text);
+        }
+        assert!(
+            text.contains("发现新版本 v1.0.13"),
+            "dialog title missing: {text}"
+        );
+        assert!(text.contains("侧栏分组导航"), "bullet missing: {text}");
+        assert!(
+            text.contains("粗体") && text.contains("代码") && text.contains("链接"),
+            "inline text missing: {text}"
+        );
+        for marker in ["## ", "### ", "**", "- 侧栏", "]("] {
+            assert!(
+                !text.contains(marker),
+                "raw markdown {marker:?} leaked: {text}"
+            );
+        }
+    }
 }
