@@ -317,7 +317,6 @@ pub fn export_book(
     } else {
         workspace_str.clone()
     });
-    crate::util::secure_dir(&package_dir)?;
     crate::util::secure_dir(&workspace)?;
     let workspace_images = workspace.join("images");
     fs::create_dir_all(&workspace_images)?;
@@ -989,6 +988,8 @@ pub fn export_book(
         }
     }
 
+    // 成品目录留到打包阶段再建：以前一启动就建好，下载中断会留下一个空的成品目录。
+    crate::util::secure_dir(&package_dir)?;
     // reviews.jsonl (LF newlines)
     let review_file = package_dir.join("reviews.jsonl");
     let review_temp = review_file.with_extension("jsonl.part");
