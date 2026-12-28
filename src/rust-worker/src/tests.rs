@@ -60,11 +60,25 @@ fn rewrite_images_maps_src_and_drops_unresolved() {
         "<p><img src=\"../images/x.png\" alt=\"&#x4E2D;&#x6587;\"/></p>"
     );
     let (dropped, n) = drop_unresolved_images(
-        "<p><img src=\"b.png\"/><img src=\"http://x/y.png\"/></p>",
+        "<p><img src=\"b.png\"/><img src=\"https://cdn.weread.qq.com/y.png\"/><img src=\"http://x/y.png\"/></p>",
         &mapping,
     );
-    assert_eq!(n, 1);
-    assert_eq!(dropped, "<p><img src=\"http://x/y.png\"/></p>");
+    assert_eq!(n, 2);
+    assert_eq!(
+        dropped,
+        "<p><img src=\"https://cdn.weread.qq.com/y.png\"/></p>"
+    );
+}
+
+#[test]
+fn drop_unresolved_images_respects_gt_inside_quoted_attr() {
+    let mut mapping = HashMap::new();
+    mapping.insert("a.png".to_string(), "x.png".to_string());
+    let html = "<p><img alt=\"a > b\" src=\"https://evil.example/x.png\"/><img src=\"https://evil.example/y.png\" alt=\"a > b\"/><img alt=\"z\" src=\"a.png\"/></p>";
+    let (out, removed) = drop_unresolved_images(html, &mapping);
+    assert_eq!(removed, 2);
+    assert!(!out.contains("evil.example"));
+    assert!(out.contains("src=\"a.png\""));
 }
 
 #[test]

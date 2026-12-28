@@ -6,7 +6,10 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::Method;
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::time::Duration;
+
+pub const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug)]
 pub struct HttpResponse {
@@ -100,17 +103,19 @@ impl HttpClient {
     }
 
     fn should_send_cookies(&self, url: &str) -> bool {
-        let host = url::Url::parse(url)
-            .ok()
-            .and_then(|u| u.host_str().map(|s| s.to_string()))
-            .unwrap_or_default();
-        if host.is_empty() || self.web_host.is_empty() {
+        let Ok(url) = url::Url::parse(url) else {
             return false;
-        }
-        host == self.web_host || host.ends_with(&format!(".{}", self.web_host))
+        };
+        let Ok(base) = url::Url::parse(&self.web_base) else {
+            return false;
+        };
+        same_origin(&url, &base)
     }
 
-    fn absorb_cookies(&mut self, headers: &HeaderMap) {
+    fn absorb_cookies(&mut self, headers: &HeaderMap, response_url: &str) {
+        if !self.should_send_cookies(response_url) {
+            return;
+        }
         for value in headers.get_all("set-cookie").iter() {
             if let Ok(raw) = value.to_str() {
                 let pair = raw.split(';').next().unwrap_or("").trim();
@@ -134,13 +139,76 @@ impl HttpClient {
         timeout: Duration,
         follow: bool,
     ) -> EResult<HttpResponse> {
+        self.request_inner(
+            method,
+            url,
+            headers,
+            json_body,
+            timeout,
+            follow,
+            None,
+            MAX_RESPONSE_BYTES,
+        )
+    }
+
+    pub fn request_guarded(
+        &mut self,
+        method: Method,
+        url: &str,
+        headers: &[(String, String)],
+        json_body: Option<&Value>,
+        timeout: Duration,
+        follow: bool,
+        guard: Option<&dyn Fn(&str) -> bool>,
+    ) -> EResult<HttpResponse> {
+        self.request_inner(
+            method,
+            url,
+            headers,
+            json_body,
+            timeout,
+            follow,
+            guard,
+            MAX_RESPONSE_BYTES,
+        )
+    }
+
+    fn request_inner(
+        &mut self,
+        method: Method,
+        url: &str,
+        headers: &[(String, String)],
+        json_body: Option<&Value>,
+        timeout: Duration,
+        follow: bool,
+        guard: Option<&dyn Fn(&str) -> bool>,
+        max_response_bytes: usize,
+    ) -> EResult<HttpResponse> {
         let mut current_url = url.to_string();
         let mut current_method = method;
         let mut send_body = json_body;
+        let initial_origin = origin_of(url);
         for _hop in 0..11 {
+            if let Some(guard) = guard {
+                if !guard(&current_url) {
+                    return Err(EngErr::Msg(format!("blocked unsafe URL: {current_url}")));
+                }
+            }
             let mut rb = self.client.request(current_method.clone(), &current_url);
+            let current_origin = origin_of(&current_url);
+            let cross_host = initial_origin.is_some()
+                && current_origin.is_some()
+                && current_origin != initial_origin;
             let mut has_cookie = false;
             for (k, v) in headers {
+                if cross_host
+                    && matches!(
+                        k.to_ascii_lowercase().as_str(),
+                        "authorization" | "cookie" | "proxy-authorization" | "x-api-key"
+                    )
+                {
+                    continue;
+                }
                 if k.eq_ignore_ascii_case("cookie") {
                     has_cookie = true;
                 }
@@ -169,14 +237,21 @@ impl HttpClient {
             let resp = rb.send().map_err(|e| map_send_err(&current_url, e))?;
             let status = resp.status().as_u16();
             let resp_headers = resp.headers().clone();
-            self.absorb_cookies(&resp_headers);
+            self.absorb_cookies(&resp_headers, &current_url);
             if follow && (300..400).contains(&status) {
                 if let Some(loc) = resp_headers.get("location").and_then(|v| v.to_str().ok()) {
                     if let Ok(base) = url::Url::parse(&current_url) {
                         if let Ok(next) = base.join(loc) {
+                            let next_origin = origin_of(next.as_str());
+                            let next_cross = initial_origin.is_some()
+                                && next_origin.is_some()
+                                && next_origin != initial_origin;
                             current_url = next.to_string();
                             if status == 303
                                 || ((status == 301 || status == 302)
+                                    && current_method != Method::GET
+                                    && current_method != Method::HEAD)
+                                || (next_cross
                                     && current_method != Method::GET
                                     && current_method != Method::HEAD)
                             {
@@ -188,17 +263,42 @@ impl HttpClient {
                     }
                 }
             }
-            let body = resp
-                .bytes()
-                .map_err(|e| {
+            if resp
+                .headers()
+                .get("content-length")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse::<u64>().ok())
+                .map(|n| n as usize > max_response_bytes)
+                .unwrap_or(false)
+            {
+                return Err(EngErr::Msg(format!(
+                    "response body exceeds {} bytes for {current_url}",
+                    max_response_bytes
+                )));
+            }
+            let mut resp = resp;
+            let mut body = Vec::new();
+            let mut chunk = [0u8; 65536];
+            loop {
+                let read = resp.read(&mut chunk).map_err(|e| {
                     let msg = format!("{e} for {current_url}");
-                    if e.is_timeout() {
+                    if e.kind() == std::io::ErrorKind::TimedOut {
                         EngErr::Transient(format!("Timeout: {msg}"))
                     } else {
                         EngErr::Transient(format!("ConnectionError: {msg}"))
                     }
-                })?
-                .to_vec();
+                })?;
+                if read == 0 {
+                    break;
+                }
+                if body.len() + read > max_response_bytes {
+                    return Err(EngErr::Msg(format!(
+                        "response body exceeds {} bytes for {current_url}",
+                        max_response_bytes
+                    )));
+                }
+                body.extend_from_slice(&chunk[..read]);
+            }
             return Ok(HttpResponse {
                 status,
                 headers: resp_headers,
@@ -222,6 +322,45 @@ impl HttpClient {
             None,
             Duration::from_secs(timeout_secs.max(1)),
             follow,
+        )
+    }
+
+    pub fn get_guarded(
+        &mut self,
+        url: &str,
+        headers: &[(String, String)],
+        timeout_secs: u64,
+        follow: bool,
+        guard: &dyn Fn(&str) -> bool,
+    ) -> EResult<HttpResponse> {
+        self.get_guarded_limited(
+            url,
+            headers,
+            timeout_secs,
+            follow,
+            guard,
+            MAX_RESPONSE_BYTES,
+        )
+    }
+
+    pub fn get_guarded_limited(
+        &mut self,
+        url: &str,
+        headers: &[(String, String)],
+        timeout_secs: u64,
+        follow: bool,
+        guard: &dyn Fn(&str) -> bool,
+        max_bytes: usize,
+    ) -> EResult<HttpResponse> {
+        self.request_inner(
+            Method::GET,
+            url,
+            headers,
+            None,
+            Duration::from_secs(timeout_secs.max(1)),
+            follow,
+            Some(guard),
+            max_bytes,
         )
     }
 
@@ -252,6 +391,76 @@ impl HttpClient {
     ) -> EResult<HttpResponse> {
         self.post_json(url, body, headers, timeout_secs, false)
     }
+}
+
+pub fn same_origin(a: &url::Url, b: &url::Url) -> bool {
+    a.scheme().eq_ignore_ascii_case(b.scheme())
+        && a.host_str()
+            .map(|s| s.trim_end_matches('.').to_ascii_lowercase())
+            == b.host_str()
+                .map(|s| s.trim_end_matches('.').to_ascii_lowercase())
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
+fn origin_of(raw: &str) -> Option<(String, String, Option<u16>)> {
+    let u = url::Url::parse(raw).ok()?;
+    Some((
+        u.scheme().to_ascii_lowercase(),
+        u.host_str()?.trim_end_matches('.').to_ascii_lowercase(),
+        u.port_or_known_default(),
+    ))
+}
+
+pub fn is_allowed_asset_url(raw: &str, web_base: &str) -> bool {
+    let Ok(url) = url::Url::parse(raw) else {
+        return false;
+    };
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty()
+        || host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+    {
+        return false;
+    }
+    let Ok(base) = url::Url::parse(web_base) else {
+        return false;
+    };
+    let base_host = base
+        .host_str()
+        .map(|s| s.trim_end_matches('.').to_ascii_lowercase())
+        .unwrap_or_default();
+    if base_host.is_empty() {
+        return false;
+    }
+    let port = url.port_or_known_default();
+    if host == base_host {
+        return url.scheme() == base.scheme() && port == base.port_or_known_default();
+    }
+    if host.parse::<std::net::IpAddr>().is_ok() || url.scheme() != "https" || port != Some(443) {
+        return false;
+    }
+    const ALLOWED: &[&str] = &[
+        "weread.qq.com",
+        "qq.com",
+        "qpic.cn",
+        "myqcloud.com",
+        "qcloud.com",
+        "gtimg.cn",
+    ];
+    ALLOWED
+        .iter()
+        .any(|suffix| host == *suffix || host.ends_with(&format!(".{suffix}")))
 }
 
 pub fn json_value(resp: &HttpResponse, url: &str) -> EResult<Value> {

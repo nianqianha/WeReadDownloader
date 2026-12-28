@@ -4346,7 +4346,7 @@ class DesktopApp:
                      wraplength=460).pack(anchor="w", padx=20)
         self.manual_api_key = ctk.CTkEntry(manual_box, placeholder_text="wrk-...", height=36,
                                            corner_radius=8, fg_color=self.SUNKEN,
-                                           border_color=self.HAIRLINE,
+                                           border_color=self.HAIRLINE, show="•",
                                            text_color=self.INK, font=_font(13))
         self.manual_api_key.pack(fill="x", padx=20, pady=(8, 16))
 
@@ -4539,9 +4539,10 @@ class DesktopApp:
         # carries api_key -- then the overlay, mirroring the manual path.
         try:
             from first_run import write_settings as _write_base
-            cookies = dict(credentials.get("cookies") or {})
-            if cookies.get("wr_skey") and credentials.get("api_key"):
-                _write_base(_settings_path(), str(credentials["api_key"]), cookies)
+            # Only the api_key goes into the Lua base; session cookies live in
+            # the DPAPI-sealed overlay written by weread_login below.
+            if credentials.get("api_key"):
+                _write_base(_settings_path(), str(credentials["api_key"]))
         except Exception:
             # The overlay save still proceeds; if the base write fails the
             # user sees the login card with a concrete error next launch.
@@ -4585,8 +4586,7 @@ class DesktopApp:
         # so anything that must be checked for this save to make sense is
         # checked before that cost is paid.
         try:
-            write_settings(_settings_path(), api_key,
-                           cookies={"wr_skey": skey})
+            write_settings(_settings_path(), api_key)
         except OSError as exc:
             self.login_manual_status.configure(text=f"保存失败：{exc}")
             return
@@ -4655,16 +4655,11 @@ class DesktopApp:
                      "只有扫码失败时才需要手动粘贴。")
         # Pre-fill api_key when the file has one, so a re-fill is not from scratch.
         try:
-            from lupa.luajit21 import LuaRuntime
-            raw = path.read_bytes()
-            start = raw.find(b"\nreturn {")
-            if start >= 0:
-                lua = LuaRuntime(unpack_returned_tuples=True, encoding=None)
-                table = lua.execute(raw[start + 1:])
-                key = table[b"api_key"]
-                if key:
-                    self.creds_api_entry.delete(0, "end")
-                    self.creds_api_entry.insert(0, key.decode(errors="replace"))
+            from first_run import _read_base_settings
+            key = _read_base_settings(path).get("api_key")
+            if key:
+                self.creds_api_entry.delete(0, "end")
+                self.creds_api_entry.insert(0, str(key))
         except Exception:
             pass
 
@@ -4677,14 +4672,16 @@ class DesktopApp:
             self.creds_error.configure(text=problem)
             return
         try:
-            settings = _settings_path()
-            settings.parent.mkdir(parents=True, exist_ok=True)
-            text_body = _build_settings_lua(
-                api_key, skey if skey else "",
-                cookies=({"wr_skey": skey} if skey else None))
-            temp = settings.with_suffix(settings.suffix + ".tmp")
-            temp.write_text(text_body, encoding="utf-8")
-            os.replace(temp, settings)
+            write_settings(_settings_path(), api_key)
+            cookies = {"wr_skey": skey} if skey else {}
+            weread_login.save_credentials({
+                "cookies": cookies,
+                "api_key": api_key,
+                "wr_ticket": "",
+                "wr_wrpa": "",
+                "account": {"name": "", "user_vid": "", "login_method": "manual",
+                            "login_time": int(time.time())},
+            })
         except OSError as exc:
             self.creds_error.configure(text="无法写入凭证文件：%s" % exc)
             return
@@ -5101,17 +5098,22 @@ class DesktopApp:
         if self.check_update_button is not None:
             self.check_update_button.configure(state="disabled")
 
+        sha256 = str(latest.get("setup_sha256") or "")
+        if not sha256:
+            self.events.put(("update-failed", ("该更新缺少安装包校验摘要，已拒绝下载。",)))
+            return
+
         def run():
             try:
-                path = _updater.download_setup(latest["setup_url"])
+                path = _updater.download_setup(latest["setup_url"], sha256)
             except Exception:
                 path = None
             if not path:
-                self.events.put(("update-failed", ("下载安装包失败，请稍后重试或手动从 GitHub 下载。",)))
+                self.events.put(("update-failed", ("下载安装包失败或校验不通过，请稍后重试或手动从 GitHub 下载。",)))
                 return
             try:
-                if not _updater.apply_update(path):
-                    self.events.put(("update-failed", ("启动安装程序失败，请手动运行下载的安装包。",)))
+                if not _updater.apply_update(path, sha256):
+                    self.events.put(("update-failed", ("安装包校验失败，已取消启动安装程序。",)))
             except Exception:
                 self.events.put(("update-failed", ("启动安装程序失败，请手动运行下载的安装包。",)))
 

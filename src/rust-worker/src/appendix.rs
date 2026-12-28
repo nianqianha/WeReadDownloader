@@ -23,6 +23,9 @@ pub const MAX_NOTES_PER_PART: usize = 3000;
 pub fn xml_escape_text(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
+        if !xml_safe_char(ch) {
+            continue;
+        }
         match ch {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
@@ -37,6 +40,9 @@ pub fn xml_escape_text(s: &str) -> String {
 pub fn xml_escape_attr(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
+        if !xml_safe_char(ch) {
+            continue;
+        }
         match ch {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
@@ -52,33 +58,66 @@ pub fn xml_escape_attr(s: &str) -> String {
 }
 
 pub fn epub_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            c if xml_safe_char(c) => out.push(c),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Normalize upstream book metadata (length + XML-invalid controls) before serialization.
+fn clean_metadata_text(s: &str, max_chars: usize) -> String {
+    let cleaned: String = s
+        .chars()
+        .filter(|c| xml_safe_char(*c))
+        .take(max_chars)
+        .collect();
+    if cleaned.trim().is_empty() {
+        "Unknown".to_string()
+    } else {
+        cleaned
+    }
 }
 
 /// Python html.unescape subset: numeric references + the common named refs.
+fn xml_safe_char(c: char) -> bool {
+    c == '\t' || c == '\n' || c == '\r' || (c >= ' ' && c != '\u{7f}')
+}
+
 pub fn html_unescape(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = String::with_capacity(s.len());
-    let mut i = 0;
+    let mut i = 0usize;
     while i < bytes.len() {
         if bytes[i] == b'&' {
-            if let Some(end) = s[i..].find(';').map(|off| i + off) {
-                if end - i <= 32 {
-                    let ent = &s[i + 1..end];
-                    let decoded = if let Some(hex) =
-                        ent.strip_prefix("#x").or_else(|| ent.strip_prefix("#X"))
-                    {
+            // Look ahead at most 32 bytes for ';': scanning the whole remaining
+            // tail for every '&' made unterminated runs quadratic.
+            let window_end = (i + 33).min(bytes.len());
+            let end_at = bytes[i + 1..window_end]
+                .iter()
+                .position(|&b| b == b';')
+                .map(|off| i + 1 + off);
+            if let Some(end) = end_at {
+                let ent = &s[i + 1..end];
+                let decoded =
+                    if let Some(hex) = ent.strip_prefix("#x").or_else(|| ent.strip_prefix("#X")) {
                         u32::from_str_radix(hex, 16)
                             .ok()
                             .and_then(char::from_u32)
+                            .filter(|c| xml_safe_char(*c))
                             .map(|c| c.to_string())
                     } else if let Some(dec) = ent.strip_prefix('#') {
                         dec.parse::<u32>()
                             .ok()
                             .and_then(char::from_u32)
+                            .filter(|c| xml_safe_char(*c))
                             .map(|c| c.to_string())
                     } else {
                         match ent {
@@ -91,11 +130,10 @@ pub fn html_unescape(s: &str) -> String {
                             _ => None,
                         }
                     };
-                    if let Some(d) = decoded {
-                        out.push_str(&d);
-                        i = end + 1;
-                        continue;
-                    }
+                if let Some(d) = decoded {
+                    out.push_str(&d);
+                    i = end + 1;
+                    continue;
                 }
             }
         }
@@ -104,6 +142,26 @@ pub fn html_unescape(s: &str) -> String {
         i += ch.len_utf8();
     }
     out
+}
+
+fn safe_id_fragment(value: &str) -> String {
+    let cleaned: String = value
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    if cleaned.is_empty() {
+        "x".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn valid_epub_filename(name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains("..")
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
 }
 
 pub fn str_of(v: &Value) -> String {
@@ -310,6 +368,8 @@ pub fn rewrite_notes(
     chapter_uid: &str,
     notes_file: &str,
 ) -> (String, Vec<(String, String, String)>) {
+    let chapter_uid = safe_id_fragment(chapter_uid);
+    let notes_file = xml_escape_attr(notes_file);
     let img_re = footnote_img_re();
     let class_re = footnote_class_re();
     let alt = alt_re();
@@ -364,6 +424,8 @@ pub fn rewrite_badges(
     let count_re = thought_count_re();
     let ul_re = underline_span_re();
     let tag = tag_re();
+    let expected_uid = safe_id_fragment(chapter_uid);
+    let thoughts_file = xml_escape_attr(thoughts_file);
     let mut placed: HashSet<String> = HashSet::new();
     let mut missing: Vec<String> = Vec::new();
     let mut out = String::with_capacity(xhtml.len());
@@ -386,7 +448,8 @@ pub fn rewrite_badges(
         let range_key = caps[2].to_string();
         out.push_str(&xhtml[last..m.start()]);
         last = m.end();
-        if uid != chapter_uid {
+        let safe_uid = safe_id_fragment(&uid);
+        if safe_uid != expected_uid {
             out.push_str(full);
             continue;
         }
@@ -410,7 +473,7 @@ pub fn rewrite_badges(
         let n = known[idx].items.len().max(1);
         let badge = format!(
             "<span class=\"wr-fn-ref\"><a epub:type=\"noteref\" role=\"doc-noteref\" href=\"{}#wrfn-{}-{}\" id=\"wrbadge-{}-{}\">[{}]</a></span>",
-            thoughts_file, uid, range_key, uid, range_key, n);
+            thoughts_file, safe_uid, range_key, safe_uid, range_key, n);
         out.push_str(&anchor_clean);
         out.push_str(&badge);
     }
@@ -463,8 +526,9 @@ pub fn thought_aside(
     chapter_file: &str,
     chapter_title: Option<&str>,
 ) -> String {
-    let target = format!("wrfn-{}-{}", entry.chapter_uid, entry.range_key);
-    let ref_id = format!("wrbadge-{}-{}", entry.chapter_uid, entry.range_key);
+    let chapter_uid = safe_id_fragment(&entry.chapter_uid);
+    let target = format!("wrfn-{}-{}", chapter_uid, entry.range_key);
+    let ref_id = format!("wrbadge-{}-{}", chapter_uid, entry.range_key);
     let mut s = format!(
         "<aside epub:type=\"footnote\" id=\"{}\" class=\"wr-book-footnote\"><p class=\"wr-ap-item\">",
         xml_escape_attr(&target));
@@ -899,6 +963,13 @@ pub fn apply_translation_mode(body: &str, mode: &str) -> (String, usize) {
             Some(m) => m,
             None => break,
         };
+        if !body.is_char_boundary(m.start())
+            || !body.is_char_boundary(m.end())
+            || lower.len() != body.len()
+        {
+            search_from = m.end().max(search_from + 1);
+            continue;
+        }
         let matched = m.as_str();
         let tag: String = matched[1..]
             .chars()
@@ -913,6 +984,9 @@ pub fn apply_translation_mode(body: &str, mode: &str) -> (String, usize) {
         };
         let close_start = after + close_rel;
         let mut end = close_start + close_needle.len();
+        if !body.is_char_boundary(close_start) || !body.is_char_boundary(end) {
+            break;
+        }
         // 跳过 `</p >` 之类的空白与结尾 `>`
         let bytes = body.as_bytes();
         while end < bytes.len()
@@ -925,6 +999,9 @@ pub fn apply_translation_mode(body: &str, mode: &str) -> (String, usize) {
         }
         if end < bytes.len() && bytes[end] == b'>' {
             end += 1;
+        }
+        if !body.is_char_boundary(end) {
+            break;
         }
         let text = &body[m.start()..end];
         blocks.push((m.start(), end, mark_re.is_match(text)));
@@ -1010,10 +1087,13 @@ pub fn write_repacked_epub(
     }
     if let Some((files, _)) = appendix {
         for (idx, (fname, _data)) in files.iter().enumerate() {
+            if !valid_epub_filename(fname) {
+                return Err(format!("invalid appendix filename: {fname}").into());
+            }
             manifest_items.push(format!(
                 "<item id=\"appendix{}\" href=\"text/{}\" media-type=\"application/xhtml+xml\"/>",
                 idx + 1,
-                fname
+                xml_escape_attr(fname)
             ));
             spine.push(format!("<itemref idref=\"appendix{}\"/>", idx + 1));
         }
@@ -1055,6 +1135,10 @@ pub fn write_repacked_epub(
         for entry in fs::read_dir(assets_dir)? {
             let p = entry?.path();
             if p.is_file() {
+                let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                if !valid_epub_filename(name) {
+                    continue;
+                }
                 asset_paths.push(p);
             }
         }
@@ -1118,7 +1202,7 @@ pub fn write_repacked_epub(
     for (index, ch) in chapters.iter().enumerate() {
         let t = field(ch, "title");
         let label = match t.as_str() {
-            Some(s) if !s.is_empty() => epub_escape(s),
+            Some(s) if !s.trim().is_empty() => epub_escape(&clean_metadata_text(s, 512)),
             _ => epub_escape(&(index + 1).to_string()),
         };
         nav_items.push_str(&format!(
@@ -1140,7 +1224,8 @@ pub fn write_repacked_epub(
             }
             nav_items.push_str(&format!(
                 "<li><a href=\"text/{}\">{}</a></li>",
-                fname, label
+                xml_escape_attr(fname),
+                label
             ));
         }
     }
@@ -1156,9 +1241,12 @@ pub fn write_repacked_epub(
     metadata_entries.push(("OEBPS/style.css".into(), style_css.into_bytes()));
 
     let modified = utc_now_iso();
+    let safe_book_id = clean_metadata_text(&book_id, 128);
+    let safe_title = clean_metadata_text(&title, 512);
+    let safe_author = clean_metadata_text(&author, 256);
     let opf = format!(
         "<?xml version=\"1.0\" encoding=\"utf-8\"?><package xmlns=\"http://www.idpf.org/2007/opf\" unique-identifier=\"bookid\" version=\"3.0\"><metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><dc:identifier id=\"bookid\">weread-{}</dc:identifier><dc:title>{}</dc:title><dc:creator>{}</dc:creator><dc:publisher>WeRead</dc:publisher><dc:language>zh-CN</dc:language><meta property=\"dcterms:modified\">{}</meta>{}</metadata><manifest>{}</manifest><spine>{}</spine></package>",
-        epub_escape(&book_id), epub_escape(&title), epub_escape(&author), modified, cover_meta,
+        epub_escape(&safe_book_id), epub_escape(&safe_title), epub_escape(&safe_author), modified, cover_meta,
         manifest_items.join(""), spine.join(""));
     metadata_entries.push(("OEBPS/content.opf".into(), opf.into_bytes()));
 
@@ -1188,7 +1276,7 @@ pub fn write_repacked_epub(
         let uid = str_of(field(ch, "chapterUid"));
         let t = field(ch, "title");
         let title_str = match t.as_str() {
-            Some(s) if !s.is_empty() => s.to_string(),
+            Some(s) if !s.trim().is_empty() => clean_metadata_text(s, 512),
             _ => format!("Chapter {}", index + 1),
         };
         let body_path = appendix_bodies
@@ -1230,6 +1318,9 @@ pub fn write_repacked_epub(
     }
     if let Some((files, _)) = appendix {
         for (fname, data) in files {
+            if !valid_epub_filename(fname) || fname.contains("..") {
+                return Err(format!("invalid appendix filename: {fname}").into());
+            }
             zw.start_file(format!("OEBPS/text/{}", fname), deflated)?;
             zw.write_all(data)?;
         }

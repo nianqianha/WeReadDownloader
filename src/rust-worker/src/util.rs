@@ -1,15 +1,21 @@
 // Shared text/path helpers mirroring weread_desktop.py.
-use crate::appendix::{read_text_py, write_text_py};
+use crate::appendix::read_text_py;
 use std::fs;
+use std::io::Write;
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub fn safe_name(value: &str) -> String {
     let mut out = String::new();
     let mut last_bad = false;
     for ch in value.chars() {
-        let bad =
-            ch <= '\u{1f}' || matches!(ch, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|');
+        let bidi =
+            ('\u{202a}'..='\u{202e}').contains(&ch) || ('\u{2066}'..='\u{2069}').contains(&ch);
+        let bad = ch <= '\u{1f}'
+            || ch.is_control()
+            || bidi
+            || matches!(ch, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|');
         if bad {
             if !last_bad {
                 out.push('_');
@@ -25,20 +31,66 @@ pub fn safe_name(value: &str) -> String {
     if cut.is_empty() {
         "WeRead".to_string()
     } else {
-        cut
+        let stem = cut
+            .split('.')
+            .next()
+            .unwrap_or("")
+            .trim_end()
+            .to_ascii_uppercase();
+        let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+            || (stem.len() == 4
+                && (stem.starts_with("COM") || stem.starts_with("LPT"))
+                && stem.as_bytes()[3].is_ascii_digit()
+                && stem.as_bytes()[3] != b'0');
+        if reserved {
+            format!("_{cut}")
+        } else {
+            cut
+        }
     }
+}
+
+fn unique_temp_sibling(path: &Path) -> std::path::PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
+    path.with_file_name(format!(
+        ".{name}.tmp-{}-{}-{}",
+        std::process::id(),
+        nanos,
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ))
+}
+
+fn write_new_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    file.write_all(data)?;
+    file.flush()
 }
 
 pub fn atomic_text(path: &Path, text: &str) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let temp = path.with_file_name(format!(
-        "{}.tmp",
-        path.file_name().and_then(|s| s.to_str()).unwrap_or("file")
-    ));
-    write_text_py(&temp, text)?;
-    fs::rename(&temp, path)?;
+    let temp = unique_temp_sibling(path);
+    if let Err(e) = write_new_file(&temp, text.as_bytes()) {
+        let _ = fs::remove_file(&temp);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&temp, path) {
+        let _ = fs::remove_file(&temp);
+        return Err(e);
+    }
     Ok(())
 }
 
@@ -46,12 +98,15 @@ pub fn atomic_bytes(path: &Path, data: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let temp = path.with_file_name(format!(
-        "{}.tmp",
-        path.file_name().and_then(|s| s.to_str()).unwrap_or("file")
-    ));
-    fs::write(&temp, data)?;
-    fs::rename(&temp, path)?;
+    let temp = unique_temp_sibling(path);
+    if let Err(e) = write_new_file(&temp, data) {
+        let _ = fs::remove_file(&temp);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&temp, path) {
+        let _ = fs::remove_file(&temp);
+        return Err(e);
+    }
     Ok(())
 }
 
@@ -113,7 +168,10 @@ pub fn now_unix() -> i64 {
 /// `urllib.parse.urljoin(base, raw)` for the cases used by the engine.
 pub fn join_url(base: &str, raw: &str) -> String {
     if let Ok(u) = url::Url::parse(raw) {
-        return u.to_string();
+        if matches!(u.scheme(), "http" | "https") {
+            return u.to_string();
+        }
+        return String::new();
     }
     if let Ok(b) = url::Url::parse(base) {
         if let Ok(j) = b.join(raw) {
@@ -124,11 +182,11 @@ pub fn join_url(base: &str, raw: &str) -> String {
 }
 
 #[cfg(windows)]
-pub fn restrict_acl(path: &Path, directory: bool) {
+pub fn restrict_acl(path: &Path, directory: bool) -> bool {
     let user = match (std::env::var("USERDOMAIN"), std::env::var("USERNAME")) {
         (Ok(d), Ok(u)) if !u.is_empty() => format!("{d}\\{u}"),
         (_, Ok(u)) if !u.is_empty() => u,
-        _ => return,
+        _ => return false,
     };
     let grant = if directory {
         format!("{user}:(OI)(CI)F")
@@ -144,39 +202,65 @@ pub fn restrict_acl(path: &Path, directory: bool) {
         .stderr(std::process::Stdio::null())
         .status();
     match result {
-        Ok(status) if status.success() => {}
-        Ok(status) => crate::logger::err(&format!(
-            "[ACL] could not restrict {} to {} (exit {}); continuing with existing permissions",
-            path.display(),
-            user,
-            status.code().unwrap_or(-1)
-        )),
-        Err(e) => crate::logger::err(&format!(
-            "[ACL] could not restrict {} to {} ({}); continuing with existing permissions",
-            path.display(),
-            user,
-            e
-        )),
+        Ok(status) if status.success() => true,
+        Ok(status) => {
+            crate::logger::err(&format!(
+                "[ACL] could not restrict {} to {} (exit {})",
+                path.display(),
+                user,
+                status.code().unwrap_or(-1)
+            ));
+            false
+        }
+        Err(e) => {
+            crate::logger::err(&format!(
+                "[ACL] could not restrict {} to {} ({})",
+                path.display(),
+                user,
+                e
+            ));
+            false
+        }
     }
 }
 
 #[cfg(not(windows))]
-pub fn restrict_acl(path: &Path, directory: bool) {
+pub fn restrict_acl(path: &Path, directory: bool) -> bool {
     use std::os::unix::fs::PermissionsExt;
     let mode = if directory { 0o700 } else { 0o600 };
-    let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+    match fs::set_permissions(path, fs::Permissions::from_mode(mode)) {
+        Ok(()) => true,
+        Err(e) => {
+            crate::logger::err(&format!(
+                "[ACL] could not restrict {} to mode {:o} ({})",
+                path.display(),
+                mode,
+                e
+            ));
+            false
+        }
+    }
 }
 
 pub fn secure_dir(path: &Path) -> std::io::Result<()> {
     fs::create_dir_all(path)?;
-    restrict_acl(path, true);
+    if !restrict_acl(path, true) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "could not restrict private directory permissions",
+        ));
+    }
     Ok(())
 }
 
-pub fn secure_file_acl(path: &Path) {
-    if path.exists() {
-        restrict_acl(path, false);
+pub fn secure_file_acl(path: &Path) -> std::io::Result<()> {
+    if path.exists() && !restrict_acl(path, false) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "could not restrict credential file permissions",
+        ));
     }
+    Ok(())
 }
 
 /// Minimal standard base64 decoder (RFC 4648 alphabet, whitespace ignored).

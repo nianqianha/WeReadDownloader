@@ -63,9 +63,33 @@ try:
     cover_url = info1.get("cover") or ""
     print("     book1 cover url:", cover_url[:80])
     import urllib.request
+    from urllib.parse import urlparse
+
+    def _cover_allowed(url: str) -> bool:
+        parsed_cover = urlparse(url)
+        cover_host = (parsed_cover.hostname or "").lower()
+        return (parsed_cover.scheme == "https"
+                and (cover_host == "weread.qq.com" or cover_host.endswith(".weread.qq.com")
+                     or cover_host.endswith(".myqcloud.com") or cover_host.endswith(".qpic.cn")))
+
+    class _CoverRedirectHandler(urllib.request.HTTPRedirectHandler):
+        max_redirections = 3
+
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            from urllib.parse import urljoin
+            target = urljoin(req.full_url, newurl)
+            if not _cover_allowed(target):
+                raise ValueError("cover redirect not allowlisted")
+            return super().redirect_request(req, fp, code, msg, headers, target)
+
     try:
-        with urllib.request.urlopen(cover_url, timeout=20) as resp:
-            jpeg = resp.read()
+        if not _cover_allowed(cover_url):
+            raise ValueError("cover URL not allowlisted")
+        opener = urllib.request.build_opener(_CoverRedirectHandler())
+        with opener.open(cover_url, timeout=20) as resp:
+            jpeg = resp.read(4 * 1024 * 1024 + 1)
+            if len(jpeg) > 4 * 1024 * 1024:
+                raise ValueError("cover too large")
     except Exception as exc:
         jpeg = b""
         print("     cover fetch failed:", exc)

@@ -2,16 +2,94 @@
 // consumes Events; every blocking call happens on a thread owned here.
 use crate::updater;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Write};
+use std::collections::{BTreeMap, HashMap};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
 pub type Waker = Arc<dyn Fn() + Send + Sync>;
+const MAX_COVER_BYTES: usize = 16 * 1024 * 1024;
+const MAX_WORKER_LINE_BYTES: usize = 4 * 1024 * 1024;
+
+fn read_limited_line<R: BufRead>(reader: &mut R, max: usize) -> std::io::Result<Option<String>> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut overflow = false;
+    loop {
+        let buf = reader.fill_buf()?;
+        if buf.is_empty() {
+            if out.is_empty() && !overflow {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            if !overflow {
+                if out.len() + pos > max {
+                    overflow = true;
+                    out.clear();
+                } else {
+                    out.extend_from_slice(&buf[..pos]);
+                }
+            }
+            reader.consume(pos + 1);
+            break;
+        }
+        let len = buf.len();
+        if !overflow {
+            if out.len() + len > max {
+                overflow = true;
+                out.clear();
+            } else {
+                out.extend_from_slice(buf);
+            }
+        }
+        reader.consume(len);
+    }
+    if overflow {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "worker line exceeds size limit",
+        ));
+    }
+    Ok(Some(
+        String::from_utf8_lossy(&out)
+            .trim_end_matches('\r')
+            .to_string(),
+    ))
+}
+
+const COVER_HOST_SUFFIXES: &[&str] = &[
+    "weread.qq.com",
+    "qq.com",
+    "qpic.cn",
+    "myqcloud.com",
+    "qcloud.com",
+    "gtimg.cn",
+];
+
+pub fn is_allowed_cover_url(raw: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(raw) else {
+        return false;
+    };
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() || host.parse::<std::net::IpAddr>().is_ok() {
+        return false;
+    }
+    COVER_HOST_SUFFIXES
+        .iter()
+        .any(|suffix| host == *suffix || host.ends_with(&format!(".{suffix}")))
+}
 
 #[derive(Debug, Clone)]
 pub enum LoginEvent {
@@ -47,6 +125,7 @@ pub enum Event {
     SetupDownloaded {
         path: Option<PathBuf>,
         version: String,
+        sha256: String,
     },
 }
 
@@ -60,6 +139,7 @@ pub struct Backend {
     tx: Sender<Event>,
     service_tx: Sender<ServiceRequest>,
     waker: Waker,
+    kills: Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>>,
 }
 
 pub fn create_backend(waker: Waker) -> (Backend, std::sync::mpsc::Receiver<Event>) {
@@ -67,12 +147,14 @@ pub fn create_backend(waker: Waker) -> (Backend, std::sync::mpsc::Receiver<Event
     let (service_tx, service_rx) = channel::<ServiceRequest>();
     let tx_thread = tx.clone();
     let waker_thread = waker.clone();
+    let kills: Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>> = Arc::new(Mutex::new(HashMap::new()));
     thread::spawn(move || service_loop(service_rx, tx_thread, waker_thread));
     (
         Backend {
             tx,
             service_tx,
             waker,
+            kills,
         },
         rx,
     )
@@ -86,6 +168,7 @@ pub fn dry_backend() -> Backend {
         tx,
         service_tx,
         waker: Arc::new(|| {}),
+        kills: Arc::new(Mutex::new(HashMap::new())),
     }
 }
 
@@ -117,9 +200,25 @@ impl Backend {
     pub fn spawn_job(&self, job: u64, command: Vec<String>) {
         let tx = self.tx.clone();
         let waker = self.waker.clone();
+        let kill = Arc::new(AtomicBool::new(false));
+        if let Ok(mut map) = self.kills.lock() {
+            map.insert(job, kill.clone());
+        }
+        let kills = self.kills.clone();
         thread::spawn(move || {
-            run_command_job(job, command, tx, waker);
+            run_command_job(job, command, tx, waker, kill);
+            if let Ok(mut map) = kills.lock() {
+                map.remove(&job);
+            }
         });
+    }
+
+    pub fn kill_job(&self, job: u64) {
+        if let Ok(map) = self.kills.lock() {
+            if let Some(flag) = map.get(&job) {
+                flag.store(true, Ordering::SeqCst);
+            }
+        }
     }
 
     pub fn fetch_cover(&self, book_id: String, url: String) {
@@ -129,21 +228,50 @@ impl Backend {
         let tx = self.tx.clone();
         let waker = self.waker.clone();
         thread::spawn(move || {
-            let bytes = reqwest::blocking::Client::builder()
-                .timeout(Duration::from_secs(12))
-                .connect_timeout(Duration::from_secs(6))
-                .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36 Edg/135.0.0.0")
-                .build()
-                .ok()
-                .and_then(|c| c.get(&url).send().ok())
-                .and_then(|r| {
-                    if r.status().is_success() {
-                        r.bytes().ok()
-                    } else {
-                        None
-                    }
-                })
-                .map(|b| b.to_vec());
+            let bytes = if !is_allowed_cover_url(&url) {
+                None
+            } else {
+                reqwest::blocking::Client::builder()
+                    .timeout(Duration::from_secs(12))
+                    .connect_timeout(Duration::from_secs(6))
+                    .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                        if attempt.previous().len() >= 3
+                            || !is_allowed_cover_url(attempt.url().as_str())
+                        {
+                            attempt.stop()
+                        } else {
+                            attempt.follow()
+                        }
+                    }))
+                    .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36 Edg/135.0.0.0")
+                    .build()
+                    .ok()
+                    .and_then(|c| c.get(&url).send().ok())
+                    .and_then(|resp| {
+                        if !resp.status().is_success() {
+                            return None;
+                        }
+                        if !is_allowed_cover_url(resp.url().as_str()) {
+                            return None;
+                        }
+                        if resp
+                            .content_length()
+                            .map(|n| n > MAX_COVER_BYTES as u64)
+                            .unwrap_or(false)
+                        {
+                            return None;
+                        }
+                        let mut body = Vec::new();
+                        resp.take(MAX_COVER_BYTES as u64 + 1)
+                            .read_to_end(&mut body)
+                            .ok()?;
+                        if body.len() > MAX_COVER_BYTES {
+                            None
+                        } else {
+                            Some(body)
+                        }
+                    })
+            };
             let _ = tx.send(Event::Cover { book_id, bytes });
             waker();
         });
@@ -159,12 +287,21 @@ impl Backend {
         });
     }
 
-    pub fn download_update(&self, url: String, version: String) {
+    pub fn download_update(&self, url: String, version: String, sha256: String) {
         let tx = self.tx.clone();
         let waker = self.waker.clone();
+        let verified = updater::is_trusted_setup_url(&url) && updater::is_valid_sha256_hex(&sha256);
         thread::spawn(move || {
-            let path = updater::download_setup(&url, None, |_, _| {}, 120.0);
-            let _ = tx.send(Event::SetupDownloaded { path, version });
+            let path = if verified {
+                updater::download_setup(&url, &sha256, None, |_, _| {}, 120.0)
+            } else {
+                None
+            };
+            let _ = tx.send(Event::SetupDownloaded {
+                path,
+                version,
+                sha256,
+            });
             waker();
         });
     }
@@ -212,11 +349,23 @@ fn spawn_login(worker: &[String], tx: Sender<Event>, waker: Waker) -> Option<Log
     let stdout = child.stdout.take()?;
     let stderr = child.stderr.take()?;
     let stdin_handle = Arc::new(Mutex::new(Some(stdin)));
+    // Drain stderr concurrently so a chatty worker cannot block on a full pipe.
+    let stderr_drain = thread::spawn(move || {
+        let mut reader = BufReader::new(stderr);
+        let mut sink = std::io::sink();
+        let _ = std::io::copy(&mut reader, &mut sink);
+    });
     let tx2 = tx.clone();
     let waker2 = waker.clone();
     thread::spawn(move || {
-        let reader = BufReader::new(stdout);
-        for line in reader.lines().map_while(Result::ok) {
+        let mut reader = BufReader::new(stdout);
+        loop {
+            let line = match read_limited_line(&mut reader, MAX_WORKER_LINE_BYTES) {
+                Ok(Some(line)) => line,
+                Ok(None) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::InvalidData => continue,
+                Err(_) => break,
+            };
             let line = line.trim_end_matches('\r').to_string();
             if let Some(path) = line.strip_prefix("LOGIN_QR ") {
                 let _ = tx2.send(Event::Login(LoginEvent::Qr(PathBuf::from(path.trim()))));
@@ -232,7 +381,7 @@ fn spawn_login(worker: &[String], tx: Sender<Event>, waker: Waker) -> Option<Log
             waker2();
         }
         let _ = child.wait();
-        let _ = stderr;
+        let _ = stderr_drain.join();
         waker2();
     });
     Some(LoginHandle {
@@ -240,7 +389,13 @@ fn spawn_login(worker: &[String], tx: Sender<Event>, waker: Waker) -> Option<Log
     })
 }
 
-fn run_command_job(job: u64, command: Vec<String>, tx: Sender<Event>, waker: Waker) {
+fn run_command_job(
+    job: u64,
+    command: Vec<String>,
+    tx: Sender<Event>,
+    waker: Waker,
+    kill: Arc<AtomicBool>,
+) {
     if command.is_empty() {
         let _ = tx.send(Event::JobEnd { job, code: -1 });
         waker();
@@ -280,28 +435,39 @@ fn run_command_job(job: u64, command: Vec<String>, tx: Sender<Event>, waker: Wak
     let waker_err = waker.clone();
     let err_thread = thread::spawn(move || {
         if let Some(stream) = stderr {
-            let reader = BufReader::new(stream);
-            for line in reader.lines().map_while(Result::ok) {
-                let _ = tx_err.send(Event::JobLine {
-                    job,
-                    line: line.trim_end_matches('\r').to_string(),
-                });
+            let mut reader = BufReader::new(stream);
+            while let Ok(Some(line)) = read_limited_line(&mut reader, MAX_WORKER_LINE_BYTES) {
+                let _ = tx_err.send(Event::JobLine { job, line });
                 waker_err();
             }
         }
     });
-    if let Some(stream) = stdout {
-        let reader = BufReader::new(stream);
-        for line in reader.lines().map_while(Result::ok) {
-            let _ = tx.send(Event::JobLine {
-                job,
-                line: line.trim_end_matches('\r').to_string(),
-            });
-            waker();
+    let tx_out = tx.clone();
+    let waker_out = waker.clone();
+    let out_thread = thread::spawn(move || {
+        if let Some(stream) = stdout {
+            let mut reader = BufReader::new(stream);
+            while let Ok(Some(line)) = read_limited_line(&mut reader, MAX_WORKER_LINE_BYTES) {
+                let _ = tx_out.send(Event::JobLine { job, line });
+                waker_out();
+            }
         }
-    }
+    });
+    let code = loop {
+        if kill.load(Ordering::SeqCst) {
+            let _ = child.kill();
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status.code().unwrap_or(-1),
+            Ok(None) => thread::sleep(Duration::from_millis(30)),
+            Err(_) => {
+                let _ = child.kill();
+                break -1;
+            }
+        }
+    };
+    let _ = out_thread.join();
     let _ = err_thread.join();
-    let code = child.wait().map(|s| s.code().unwrap_or(-1)).unwrap_or(-1);
     let _ = tx.send(Event::JobEnd { job, code });
     waker();
 }
@@ -346,8 +512,10 @@ fn service_loop(rx: std::sync::mpsc::Receiver<ServiceRequest>, tx: Sender<Event>
                 let stdout = child.stdout.take();
                 if let (Some(stdin), Some(stdout)) = (stdin, stdout) {
                     let mut stdout = BufReader::new(stdout);
-                    let mut first = String::new();
-                    let _ = stdout.read_line(&mut first);
+                    let first = read_limited_line(&mut stdout, MAX_WORKER_LINE_BYTES)
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default();
                     let ready: Value = serde_json::from_str(first.trim()).unwrap_or(Value::Null);
                     if ready.get("event").and_then(|v| v.as_str()) == Some("ready") {
                         proc = Some(ServiceProcess {
@@ -393,14 +561,13 @@ fn service_loop(rx: std::sync::mpsc::Receiver<ServiceRequest>, tx: Sender<Event>
         }
         let mut eof = false;
         loop {
-            let mut raw = String::new();
-            match p.stdout.read_line(&mut raw) {
-                Ok(0) | Err(_) => {
+            let raw = match read_limited_line(&mut p.stdout, MAX_WORKER_LINE_BYTES) {
+                Ok(Some(s)) => s,
+                Ok(None) | Err(_) => {
                     eof = true;
                     break;
                 }
-                Ok(_) => {}
-            }
+            };
             let msg: Value = match serde_json::from_str(raw.trim()) {
                 Ok(v) => v,
                 Err(_) => continue,
@@ -474,7 +641,10 @@ pub fn export_args(
     translation_mode: &str,
     underline_marks: bool,
     jobs: i64,
-) -> Vec<String> {
+) -> Option<Vec<String>> {
+    if !crate::core::is_valid_book_id(book_id) {
+        return None;
+    }
     let mut args: Vec<String> = vec![
         book_id.to_string(),
         "--output".into(),
@@ -513,7 +683,7 @@ pub fn export_args(
     };
     args.push("--translation".into());
     args.push(translation.into());
-    args
+    Some(args)
 }
 
 pub fn parse_export_workflow_line(value: &str) -> Option<(usize, usize)> {
@@ -542,18 +712,51 @@ mod tests {
     #[test]
     fn export_args_follow_annotation_and_translation_modes() {
         let out = Path::new("C:/out");
-        let args = export_args("123", out, "注释", "仅译文", false, 2);
+        let args = export_args("123", out, "注释", "仅译文", false, 2).unwrap();
         assert!(args.contains(&"--no-thoughts".to_string()));
         assert!(args.contains(&"--appendix-scope".to_string()));
         assert!(args.contains(&"notes".to_string()));
         assert!(args.contains(&"--no-underline-marks".to_string()));
         let pos = args.iter().position(|x| x == "--translation").unwrap();
         assert_eq!(args[pos + 1], "translation");
-        let args = export_args("123", out, "纯正文", "双语", true, 1);
+        let args = export_args("123", out, "纯正文", "双语", true, 1).unwrap();
         assert!(args.contains(&"--no-annotations".to_string()));
-        let args = export_args("123", out, "想法", "仅原文", true, 1);
+        let args = export_args("123", out, "想法", "仅原文", true, 1).unwrap();
         assert!(args.contains(&"thoughts".to_string()));
         assert_eq!(args[args.len() - 1], "original");
+        assert!(export_args("--output", out, "注释", "仅译文", false, 2).is_none());
+    }
+
+    #[test]
+    fn cover_urls_are_restricted_to_weread_domains() {
+        assert!(is_allowed_cover_url(
+            "https://cdn.weread.qq.com/weread/cover/1/t6_1.jpg"
+        ));
+        assert!(is_allowed_cover_url(
+            "https://wfqqreader-1.image.myqcloud.com/cover.jpg"
+        ));
+        assert!(!is_allowed_cover_url("http://cdn.weread.qq.com/cover.jpg"));
+        assert!(!is_allowed_cover_url("https://127.0.0.1/cover.jpg"));
+        assert!(!is_allowed_cover_url("https://evil.example/cover.jpg"));
+        assert!(!is_allowed_cover_url(
+            "https://cdn.weread.qq.com.evil.example/x.jpg"
+        ));
+    }
+
+    #[test]
+    fn book_rows_reject_non_identifier_book_ids() {
+        assert!(crate::core::BookRow::from_value(
+            &serde_json::json!({"bookId": "19480992", "title": "t"})
+        )
+        .is_some());
+        assert!(crate::core::BookRow::from_value(
+            &serde_json::json!({"bookId": "--output", "title": "t"})
+        )
+        .is_none());
+        assert!(crate::core::BookRow::from_value(
+            &serde_json::json!({"bookId": "a b", "title": "t"})
+        )
+        .is_none());
     }
 
     #[test]

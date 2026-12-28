@@ -70,12 +70,10 @@ def build() -> None:
             if Path(folder, "gcc.exe").is_file():
                 env["PATH"] = folder + os.pathsep + env.get("PATH", "")
                 break
-    cmd = [cargo, "build", "--release", "--manifest-path", str(CRATE / "Cargo.toml"),
+    cmd = [cargo, "build", "--release", "--locked",
+           "--manifest-path", str(CRATE / "Cargo.toml"),
            "--bin", "WeReadDesktop"]
-    extra = os.environ.get("WEREAD_CARGO_ARGS", "").strip()
-    if extra:
-        cmd.extend(extra.split())
-    elif os.environ.get("WEREAD_CARGO_OFFLINE", "").strip() in ("1", "true", "yes"):
+    if os.environ.get("WEREAD_CARGO_OFFLINE", "").strip() in ("1", "true", "yes"):
         cmd.append("--offline")
     subprocess.run(cmd, cwd=str(CRATE), env=env, check=True)
 

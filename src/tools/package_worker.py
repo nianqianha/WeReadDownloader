@@ -88,7 +88,8 @@ def build() -> None:
                 env["PATH"] = folder + os.pathsep + env.get("PATH", "")
                 break
     env["CARGO_TARGET_DIR"] = str(TARGET_DIR)
-    cmd = [cargo, "build", "--release", "--manifest-path", str(CRATE / "Cargo.toml"),
+    cmd = [cargo, "build", "--release", "--locked",
+           "--manifest-path", str(CRATE / "Cargo.toml"),
            "--bin", "weread-worker"]
     if os.environ.get("WEREAD_CARGO_OFFLINE", "").strip() in ("1", "true", "yes"):
         cmd.append("--offline")

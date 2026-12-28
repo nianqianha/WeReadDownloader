@@ -84,15 +84,9 @@ class TestDiskFullSimulation(unittest.TestCase):
         target = self.temp_dir / "test.txt"
         test_content = "Hello World"
 
-        # Mock the temp file write to raise ENOSPC
-        original_write_text = Path.write_text
-        
-        def mock_write_text(self, content, *args, **kwargs):
-            if str(self).endswith(".tmp"):
-                raise OSError(errno.ENOSPC, "No space left on device")
-            return original_write_text(self, content, *args, **kwargs)
-
-        with patch.object(Path, "write_text", mock_write_text):
+        # atomic_text writes through mkstemp + fsync; simulate full disk there.
+        with patch.object(weread_desktop.os, "fsync",
+                          side_effect=OSError(errno.ENOSPC, "No space left on device")):
             with self.assertRaises(OSError) as cm:
                 atomic_text(target, test_content)
             self.assertEqual(cm.exception.errno, errno.ENOSPC)

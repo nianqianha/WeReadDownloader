@@ -29,6 +29,7 @@ lupa exactly as before.
 """
 from __future__ import annotations
 
+import atexit
 import runpy
 import sys
 import time
@@ -38,7 +39,9 @@ CANCEL_WORDS = ("cancel", "quit", "exit")
 
 
 def _emit(line: str) -> None:
-    print(line, flush=True)
+    # 行协议把每条事件当一个完整行；远端可控文本里的换行必须压平，不能伪造事件。
+    safe = str(line).replace("\r", " ").replace("\n", " ")
+    print(safe, flush=True)
 
 
 def _read_otp() -> str:
@@ -65,6 +68,7 @@ def _write_qr_png(text: str) -> Path:
         image.save(name, format="PNG")
     finally:
         os.close(handle)
+    atexit.register(lambda p=name: Path(p).unlink(missing_ok=True))
     return Path(name)
 
 

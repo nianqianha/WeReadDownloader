@@ -134,7 +134,6 @@ pub struct App {
 
     next_job: u64,
     jobs: HashMap<u64, JobMeta>,
-    job_pids: HashMap<u64, u32>,
     current_export_job: Option<u64>,
     progress: f32,
     last_artifact: Option<PathBuf>,
@@ -246,7 +245,6 @@ impl App {
             queue_results: Vec::new(),
             next_job: 1,
             jobs: HashMap::new(),
-            job_pids: HashMap::new(),
             current_export_job: None,
             progress: 0.0,
             last_artifact: None,
@@ -354,11 +352,7 @@ impl App {
         self.has_api_key = settings::has_api_key(&settings_path);
         self.has_session = settings::has_saved_session();
         self.account_name = settings::account_name();
-        if self.creds_api_input.is_empty() {
-            if let Some(base) = settings::read_base_settings(&settings_path) {
-                self.creds_api_input = base.api_key;
-            }
-        }
+        // Do not copy the stored api_key into UI state on every refresh.
     }
 
     fn save_pref(&mut self, key: &str, value: Value) {
@@ -370,7 +364,8 @@ impl App {
     }
 
     fn set_status(&mut self, text: impl Into<String>) {
-        self.status = text.into();
+        let raw = text.into();
+        self.status = clean_worker_text(&raw, 2000);
     }
 
     fn start_service(
@@ -460,7 +455,10 @@ impl App {
 
     fn request_cover(&mut self, row: &BookRow) {
         let url = row.cover.trim().to_string();
-        if url.is_empty() || self.cover_requested.contains(&row.book_id) {
+        if url.is_empty()
+            || self.cover_requested.contains(&row.book_id)
+            || !service::is_allowed_cover_url(&url)
+        {
             return;
         }
         self.cover_requested.insert(row.book_id.clone());
@@ -512,14 +510,19 @@ impl App {
             self.set_status("请先选择一本书。");
             return;
         }
-        let args = service::export_args(
+        let Some(args) = service::export_args(
             &book.book_id,
             &core::output_dir(),
             &self.annotation_mode,
             &self.translation_mode,
             self.underline_marks,
             self.jobs_pref,
-        );
+        ) else {
+            self.set_status("书籍 ID 无效，无法开始下载。");
+            self.last_failure = true;
+            self.last_failure_status = Some("书籍 ID 无效，无法开始下载。".into());
+            return;
+        };
         let Some(command) = core::worker_command(&args) else {
             self.set_status("下载组件未找到：WeReadWorker.exe");
             self.last_failure = true;
@@ -550,7 +553,8 @@ impl App {
     }
 
     fn add_raw(&mut self, line: impl Into<String>) {
-        let line = line.into();
+        let raw = line.into();
+        let line = clean_worker_text(&raw, 16000);
         self.raw_log.push(line.clone());
         if self.raw_log.len() > 2000 {
             let excess = self.raw_log.len() - 2000;
@@ -560,9 +564,7 @@ impl App {
     }
 
     fn kill_job(&mut self, job: u64) {
-        if let Some(pid) = self.job_pids.get(&job).copied() {
-            kill_pid(pid);
-        }
+        self.backend.kill_job(job);
     }
 
     fn pause_or_stop(&mut self, ctx: &egui::Context) {
@@ -593,23 +595,23 @@ impl App {
 
     fn handle_event(&mut self, ev: Event, ctx: &egui::Context) {
         match ev {
-            Event::JobStarted { job, pid } => {
-                self.job_pids.insert(job, pid);
-            }
+            Event::JobStarted { .. } => {}
             Event::JobLine { job, line } => {
-                self.persist_line(job, &line);
-                self.append_run_log(job, &line);
-                self.add_raw(line.clone());
+                let suppressed = line.starts_with("LOGIN_") || line.starts_with("[SERVICE]");
+                if !suppressed {
+                    self.persist_line(job, &line);
+                    self.append_run_log(job, &line);
+                    self.add_raw(line.clone());
+                }
                 self.handle_line(job, &line, ctx);
             }
             Event::JobEnd { job, code } => {
-                self.job_pids.remove(&job);
                 self.handle_job_end(job, code, ctx);
             }
             Event::Login(ev) => self.handle_login_event(ev, ctx),
             Event::Cover { book_id, bytes } => {
                 if let Some(bytes) = bytes {
-                    if let Ok(img) = image::load_from_memory(&bytes) {
+                    if let Some(img) = decode_image_limited(&bytes, 2048, 64 * 1024 * 1024) {
                         let rgba = img.to_rgba8();
                         let size = [rgba.width() as usize, rgba.height() as usize];
                         let color = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
@@ -618,6 +620,9 @@ impl App {
                             color,
                             egui::TextureOptions::LINEAR,
                         );
+                        if self.covers.len() > 128 {
+                            self.covers.clear();
+                        }
                         self.covers.insert(book_id, tex);
                     }
                 }
@@ -663,12 +668,16 @@ impl App {
                     }
                 }
             }
-            Event::SetupDownloaded { path, version } => {
+            Event::SetupDownloaded {
+                path,
+                version,
+                sha256,
+            } => {
                 self.update_downloading = false;
                 match path {
                     Some(p) => {
                         self.set_status(format!("已下载 v{version} 安装包，正在启动安装程序…"));
-                        if updater::apply_update(&p) {
+                        if updater::apply_update(&p, &sha256) {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         } else {
                             self.modal = Modal::Notice {
@@ -694,9 +703,9 @@ impl App {
     fn handle_login_event(&mut self, ev: LoginEvent, ctx: &egui::Context) {
         match ev {
             LoginEvent::Qr(path) => {
-                match fs::read(&path)
-                    .ok()
-                    .and_then(|b| image::load_from_memory(&b).ok())
+                match contained_qr_path(&path)
+                    .and_then(|p| fs::read(&p).ok())
+                    .and_then(|b| decode_image_limited(&b, 1024, 16 * 1024 * 1024))
                 {
                     Some(img) => {
                         let rgba = img.to_rgba8();
@@ -715,43 +724,39 @@ impl App {
                 self.login_otp_needed = false;
             }
             LoginEvent::Otp(msg) => {
-                self.login_status = msg;
+                self.login_status = clean_worker_text(&msg, 500);
                 self.login_otp_needed = true;
             }
             LoginEvent::Ok(account) => {
                 self.login_otp_needed = false;
-                // The worker writes the sealed session overlay; the base Lua file
-                // must carry api_key + cookies too (fresh installs have none).
+                // The worker writes the DPAPI-sealed session overlay. The base
+                // Lua file only carries the api_key; never write session cookies
+                // into that plaintext file.
                 let session = settings::load_saved_session();
                 let api_key = session
                     .get("api_key")
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
-                let cookies: Vec<(String, String)> = settings::saved_session_cookies(&session)
-                    .into_iter()
-                    .collect();
-                if !api_key.is_empty()
-                    && cookies.iter().any(|(k, v)| k == "wr_skey" && !v.is_empty())
-                {
-                    let _ =
-                        settings::write_settings(&settings::settings_path(), &api_key, &cookies);
+                if !api_key.is_empty() {
+                    let _ = settings::write_settings(&settings::settings_path(), &api_key);
                 }
                 self.refresh_credentials();
                 self.login_handle = None;
                 self.login_qr = None;
                 self.modal = Modal::None;
-                let who = if account.trim().is_empty() {
+                let account = clean_worker_text(&account, 120);
+                let who = if account.is_empty() {
                     String::new()
                 } else {
-                    format!("（{}）", account.trim())
+                    format!("（{account}）")
                 };
                 self.auth_text = "登录有效".into();
                 self.auth_ok = true;
                 self.set_status(format!("登录成功{who}。现在可以搜索书籍了。"));
             }
             LoginEvent::Failed(msg) => {
-                self.login_status = msg;
+                self.login_status = clean_worker_text(&msg, 500);
                 self.login_otp_needed = false;
                 self.login_handle = None;
             }
@@ -761,7 +766,9 @@ impl App {
     fn handle_line(&mut self, job: u64, line: &str, ctx: &egui::Context) {
         let action = self.jobs.get(&job).map(|m| m.action);
         if let Some(artifact) = line.strip_prefix("DONE ") {
-            self.last_artifact = Some(PathBuf::from(artifact.trim()));
+            if let Some(safe) = contained_export_path(Path::new(artifact.trim())) {
+                self.last_artifact = Some(safe);
+            }
         }
         if let Some(info) = core::parse_book_info_message(line) {
             let payload_id = info.get("bookId").and_then(|v| v.as_str()).unwrap_or("");
@@ -778,13 +785,15 @@ impl App {
             }
             if let Some(sel) = self.selected.as_mut() {
                 if let Some(t) = info.get("title").and_then(|v| v.as_str()) {
-                    if !t.trim().is_empty() {
-                        sel.title = t.to_string();
+                    let clean = clean_worker_text(t, 300);
+                    if !clean.is_empty() {
+                        sel.title = clean;
                     }
                 }
                 if let Some(a) = info.get("author").and_then(|v| v.as_str()) {
-                    if !a.trim().is_empty() {
-                        sel.author = a.to_string();
+                    let clean = clean_worker_text(a, 200);
+                    if !clean.is_empty() {
+                        sel.author = clean;
                     }
                 }
             }
@@ -813,7 +822,7 @@ impl App {
         }
         if let Some(failed) = line.strip_prefix("FAILED ") {
             self.last_failure = true;
-            let friendly = core::friendly_error(failed);
+            let friendly = clean_worker_text(&core::friendly_error(failed), 500);
             self.last_failure_status = Some(friendly.clone());
             self.set_status(format!("本次操作未完成：{friendly}"));
             return;
@@ -959,7 +968,11 @@ impl App {
                     if self.queue_running {
                         // queue continues below; no modal blocking the queue
                     } else if self.open_when_done {
-                        if let Some(path) = self.last_artifact.clone() {
+                        if let Some(path) = self
+                            .last_artifact
+                            .clone()
+                            .and_then(|p| contained_export_path(&p))
+                        {
                             reveal_in_explorer(Some(&path));
                         }
                     }
@@ -1037,7 +1050,11 @@ impl App {
                                     format!("队列下载完成，共 {} 本。", self.queue_results.len());
                                 self.set_status(msg.clone());
                                 if self.open_when_done {
-                                    if let Some(path) = self.last_artifact.clone() {
+                                    if let Some(path) = self
+                                        .last_artifact
+                                        .clone()
+                                        .and_then(|p| contained_export_path(&p))
+                                    {
                                         reveal_in_explorer(Some(&path));
                                     }
                                 }
@@ -1051,6 +1068,15 @@ impl App {
                                 self.queue.len()
                             ));
                             self.start_export_for(&next, ctx);
+                            if self.current_export_job.is_none() {
+                                self.queue.insert(0, next);
+                                self.queue_running = false;
+                                self.queue_paused = false;
+                                self.queue_current = None;
+                                self.set_status(
+                                    "队列已停止：下一本未能开始下载（请检查凭证或下载组件）。",
+                                );
+                            }
                         }
                     }
                 }
@@ -1816,6 +1842,7 @@ impl App {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.creds_api_input)
                             .hint_text("wrk-xxxxxxxxxxxx")
+                            .password(true)
                             .desired_width(ui.available_width().min(520.0)),
                     );
                     ui.add_space(6.0);
@@ -1823,6 +1850,7 @@ impl App {
                     ui.label(RichText::new("扫码登录后自动填入；只有扫码失败时才需要手动粘贴。").color(FAINT).size(11.0));
                     ui.add(
                         egui::TextEdit::singleline(&mut self.creds_skey_input)
+                            .password(true)
                             .desired_width(ui.available_width().min(520.0)),
                     );
                     ui.add_space(8.0);
@@ -1853,14 +1881,10 @@ impl App {
             self.creds_error = problem;
             return;
         }
-        let cookies: Vec<(String, String)> = if skey.is_empty() {
-            Vec::new()
-        } else {
-            vec![("wr_skey".to_string(), skey)]
-        };
-        match settings::write_settings(&settings::settings_path(), &api_key, &cookies) {
-            Ok(_) => {
+        match settings::write_manual_credentials(&api_key, &skey) {
+            Ok(()) => {
                 self.creds_error.clear();
+                self.creds_api_input.clear();
                 self.creds_skey_input.clear();
                 self.refresh_credentials();
                 self.set_status("凭证已保存。");
@@ -2701,6 +2725,7 @@ impl App {
                                     ui.add(
                                         egui::TextEdit::singleline(&mut self.creds_api_input)
                                             .hint_text("wrk-...")
+                                            .password(true)
                                             .desired_width(ui.available_width()),
                                     );
                                     ui.add_space(10.0);
@@ -2774,25 +2799,14 @@ impl App {
                         if !problem.is_empty() {
                             self.login_manual_status = problem;
                         } else {
-                            match settings::write_settings(
-                                &settings::settings_path(),
-                                &api_key,
-                                &[("wr_skey".to_string(), skey.clone())],
-                            ) {
-                                Ok(_) => {
-                                    if let Err(e) = settings::save_session_overlay(
-                                        &api_key,
-                                        &[("wr_skey".to_string(), skey.clone())],
-                                        "",
-                                    ) {
-                                        self.login_manual_status = format!("保存会话失败：{e}");
-                                    } else {
-                                        self.refresh_credentials();
-                                        self.set_status("凭证已保存。请点“检查登录状态”确认。");
-                                        self.creds_skey_input.clear();
-                                        self.login_manual_status.clear();
-                                        close = true;
-                                    }
+                            match settings::write_manual_credentials(&api_key, &skey) {
+                                Ok(()) => {
+                                    self.refresh_credentials();
+                                    self.set_status("凭证已保存。请点“检查登录状态”确认。");
+                                    self.creds_api_input.clear();
+                                    self.creds_skey_input.clear();
+                                    self.login_manual_status.clear();
+                                    close = true;
                                 }
                                 Err(e) => {
                                     self.login_manual_status = format!("保存失败：{e}");
@@ -2809,6 +2823,9 @@ impl App {
                         handle.cancel();
                     }
                     self.login_qr = None;
+                    self.login_otp.clear();
+                    self.creds_api_input.clear();
+                    self.creds_skey_input.clear();
                     self.login_otp_needed = false;
                     self.modal = Modal::None;
                 } else {
@@ -2902,7 +2919,10 @@ impl App {
                         self.modal = Modal::None;
                     }
                 } else if let Some(idx) = remove_idx {
-                    if idx < self.queue.len() {
+                    if self.queue_running {
+                        self.set_status("队列正在运行，先暂停再移除。");
+                        self.modal = Modal::Queue;
+                    } else if idx < self.queue.len() {
                         let b = self.queue.remove(idx);
                         let label = if b.title.is_empty() {
                             b.book_id.clone()
@@ -3060,7 +3080,15 @@ impl App {
                     let mut removed: Vec<String> = Vec::new();
                     let mut failed = 0usize;
                     for row in &rows {
-                        match fs::remove_dir_all(&row.path) {
+                        let Some(target) = contained_export_path(&row.path) else {
+                            failed += 1;
+                            self.persist_line(
+                                0,
+                                &format!("[DELETE_FAILED] {}: path outside exports", row.name),
+                            );
+                            continue;
+                        };
+                        match fs::remove_dir_all(&target) {
                             Ok(_) => removed.push(row.name.clone()),
                             Err(e) => {
                                 failed += 1;
@@ -3153,20 +3181,30 @@ impl App {
                 if confirm {
                     let mut removed = 0usize;
                     let mut total = 0u64;
-                    let reviews = path.join("reviews.jsonl");
-                    if let Ok(meta) = fs::metadata(&reviews) {
-                        total += meta.len();
-                        if fs::remove_file(&reviews).is_ok() {
-                            removed += 1;
+                    let Some(safe_dir) = contained_export_path(&path) else {
+                        self.persist_line(0, "[DELETE_FAILED] thoughts path outside exports");
+                        self.modal = Modal::None;
+                        return;
+                    };
+                    let reviews = safe_dir.join("reviews.jsonl");
+                    if let Ok(meta) = fs::symlink_metadata(&reviews) {
+                        if meta.file_type().is_file() {
+                            total += meta.len();
+                            if fs::remove_file(&reviews).is_ok() {
+                                removed += 1;
+                            }
                         }
                     }
-                    if let Ok(entries) = fs::read_dir(&path) {
+                    if let Ok(entries) = fs::read_dir(&safe_dir) {
                         for entry in entries.flatten() {
                             let p = entry.path();
-                            if p.file_name()
-                                .and_then(|s| s.to_str())
-                                .map(|n| n.ends_with(".weread.zip"))
-                                .unwrap_or(false)
+                            let is_regular =
+                                entry.file_type().map(|t| t.is_file()).unwrap_or(false);
+                            if is_regular
+                                && p.file_name()
+                                    .and_then(|s| s.to_str())
+                                    .map(|n| n.ends_with(".weread.zip"))
+                                    .unwrap_or(false)
                             {
                                 total += entry.metadata().map(|m| m.len()).unwrap_or(0);
                                 if fs::remove_file(&p).is_ok() {
@@ -3238,9 +3276,9 @@ impl App {
                             );
                         }
                     } else if scope == "session" {
-                        self.set_status("本机没有已保存的登录会话，无需退出。");
+                        self.set_status("没有可清除的登录会话，或清除失败；请检查文件权限后重试。");
                     } else {
-                        self.set_status("本机没有已保存的登录凭证，无需退出。");
+                        self.set_status("没有可清除的本地凭证，或清除失败；请检查文件权限。");
                     }
                     self.modal = Modal::None;
                 } else if !close {
@@ -3292,10 +3330,19 @@ impl App {
                             title: "更新".into(),
                             message: "当前有下载任务在运行，请等队列结束或暂停后再更新。".into(),
                         };
+                    } else if !updater::release_is_verified(&release) {
+                        self.modal = Modal::Notice {
+                            title: "更新".into(),
+                            message: "更新信息未通过校验（来源或 SHA-256 无效），已拒绝下载。"
+                                .into(),
+                        };
                     } else {
                         self.update_downloading = true;
-                        self.backend
-                            .download_update(release.setup_url.clone(), release.version.clone());
+                        self.backend.download_update(
+                            release.setup_url.clone(),
+                            release.version.clone(),
+                            release.setup_sha256.clone(),
+                        );
                         self.set_status(format!("正在下载 v{} 安装包…", release.version));
                         self.modal = Modal::None;
                     }
@@ -3478,7 +3525,6 @@ impl App {
             queue_results: Vec::new(),
             next_job: 1,
             jobs: HashMap::new(),
-            job_pids: HashMap::new(),
             current_export_job: None,
             progress: 0.0,
             last_artifact: None,
@@ -4170,15 +4216,86 @@ fn fmt_time(t: SystemTime) -> String {
     dt.format("%Y-%m-%d %H:%M").to_string()
 }
 
+fn contained_export_path(path: &Path) -> Option<PathBuf> {
+    let root = fs::canonicalize(core::output_dir()).ok()?;
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() {
+        return None;
+    }
+    let real = fs::canonicalize(path).ok()?;
+    if real != root && real.starts_with(&root) {
+        Some(path.to_path_buf())
+    } else {
+        None
+    }
+}
+
+fn contained_qr_path(path: &Path) -> Option<PathBuf> {
+    let temp = fs::canonicalize(std::env::temp_dir()).ok()?;
+    let real = fs::canonicalize(path).ok()?;
+    if real.parent() != Some(temp.as_path()) {
+        return None;
+    }
+    let name = real.file_name()?.to_string_lossy();
+    if !name.starts_with("weread-login-") || !name.ends_with(".png") {
+        return None;
+    }
+    let meta = fs::metadata(&real).ok()?;
+    if meta.is_file() && meta.len() <= 2 * 1024 * 1024 {
+        Some(real)
+    } else {
+        None
+    }
+}
+
+fn decode_image_limited(
+    bytes: &[u8],
+    max_side: u32,
+    max_alloc: u64,
+) -> Option<image::DynamicImage> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(max_side);
+    limits.max_image_height = Some(max_side);
+    limits.max_alloc = Some(max_alloc);
+    reader.limits(limits);
+    reader.decode().ok()
+}
+
 fn dir_size(path: &Path) -> u64 {
+    dir_size_bounded(path, 16)
+}
+
+fn dir_size_bounded(path: &Path, depth: u8) -> u64 {
+    let mut budget = 20_000u32;
+    dir_size_walk(path, depth, &mut budget)
+}
+
+fn dir_size_walk(path: &Path, depth: u8, budget: &mut u32) -> u64 {
+    if depth == 0 || *budget == 0 {
+        return 0;
+    }
     let mut total = 0u64;
     if let Ok(entries) = fs::read_dir(path) {
         for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_dir() {
-                total += dir_size(&p);
-            } else if let Ok(meta) = entry.metadata() {
-                total += meta.len();
+            if *budget == 0 {
+                break;
+            }
+            *budget -= 1;
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_symlink() {
+                continue;
+            }
+            if kind.is_dir() {
+                total += dir_size_walk(&entry.path(), depth - 1, budget);
+            } else if kind.is_file() {
+                if let Ok(meta) = entry.metadata() {
+                    total += meta.len();
+                }
             }
         }
     }
@@ -4193,7 +4310,10 @@ fn scan_exports() -> Vec<ExportRow> {
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if !path.is_dir() {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_symlink() || !kind.is_dir() {
             continue;
         }
         let name = entry.file_name().to_string_lossy().to_string();
@@ -4492,32 +4612,51 @@ pub fn describe_omissions(report: Option<&Value>, compact: bool) -> String {
     )
 }
 
-#[cfg(windows)]
-fn kill_pid(pid: u32) {
-    use std::os::windows::process::CommandExt;
-    let _ = std::process::Command::new("taskkill")
-        .args(["/PID", &pid.to_string(), "/T", "/F"])
-        .creation_flags(0x0800_0000)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
-}
-
-#[cfg(not(windows))]
-fn kill_pid(pid: u32) {
-    let _ = std::process::Command::new("kill")
-        .args(["-9", &pid.to_string()])
-        .status();
-}
-
 pub fn open_url(url: &str) {
+    if url.chars().any(|c| c.is_control()) {
+        return;
+    }
+    let Ok(parsed) = url::Url::parse(url) else {
+        return;
+    };
+    let host = parsed
+        .host_str()
+        .map(|h| h.to_ascii_lowercase())
+        .unwrap_or_default();
+    let allowed = matches!(parsed.scheme(), "https" | "http")
+        && (host == "github.com"
+            || host.ends_with(".github.com")
+            || host == "weread.qq.com"
+            || host.ends_with(".weread.qq.com"));
+    if !allowed {
+        return;
+    }
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        let _ = std::process::Command::new("cmd")
-            .args(["/C", "start", "", url])
-            .creation_flags(0x0800_0000)
-            .status();
+        use std::ffi::c_void;
+        #[link(name = "shell32")]
+        extern "system" {
+            fn ShellExecuteW(
+                hwnd: *mut c_void,
+                operation: *const u16,
+                file: *const u16,
+                parameters: *const u16,
+                directory: *const u16,
+                show_cmd: i32,
+            ) -> isize;
+        }
+        let op: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
+        let file: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                op.as_ptr(),
+                file.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1,
+            );
+        }
     }
     #[cfg(not(windows))]
     {
@@ -4538,6 +4677,24 @@ pub fn reveal_dir(path: &Path) {
     {
         let _ = std::process::Command::new("xdg-open").arg(path).spawn();
     }
+}
+
+fn clean_worker_text(raw: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut count = 0usize;
+    for ch in raw.chars() {
+        if count >= max_chars {
+            break;
+        }
+        if ch == '\n' || ch == '\r' || ch == '\t' {
+            out.push(' ');
+            count += 1;
+        } else if !ch.is_control() {
+            out.push(ch);
+            count += 1;
+        }
+    }
+    out.trim().to_string()
 }
 
 pub fn reveal_in_explorer(file: Option<&Path>) {
@@ -4739,7 +4896,8 @@ mod tests {
             release: updater::Release {
                 version: "1.0.13".into(),
                 raw_tag: "v1.0.13".into(),
-                setup_url: "https://example.test/setup.exe".into(),
+                setup_url: "https://github.com/nianqianha/WeReadDownloader/releases/download/v1.0.13/WeReadDownloader-Setup.exe".into(),
+                setup_sha256: "0".repeat(64),
                 notes: "## Rust 重构版\n\n### 界面\n- 侧栏分组导航\n- **粗体**、`代码`、[链接](https://example.test)\n".into(),
                 prerelease: false,
                 draft: false,

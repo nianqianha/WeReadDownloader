@@ -495,6 +495,14 @@ pub fn export_book(
                             logger::err(&format!(
                                 "[WORKER] thread {worker_id} failed to load Lua runtime: {e}"
                             ));
+                            let mut q = queue_ref.lock().unwrap();
+                            let mut unresolved = unresolved_ref.lock().unwrap();
+                            while let Some((_, ch)) = q.pop_front() {
+                                let uid = s(ch.get("chapterUid").unwrap_or(&Value::Null));
+                                unresolved
+                                    .entry(uid)
+                                    .or_insert_with(|| "worker initialization failed".to_string());
+                            }
                             return;
                         }
                     };
@@ -504,6 +512,14 @@ pub fn export_book(
                             logger::err(&format!(
                                 "[WORKER] thread {worker_id} failed to initialize HTTP client: {e}"
                             ));
+                            let mut q = queue_ref.lock().unwrap();
+                            let mut unresolved = unresolved_ref.lock().unwrap();
+                            while let Some((_, ch)) = q.pop_front() {
+                                let uid = s(ch.get("chapterUid").unwrap_or(&Value::Null));
+                                unresolved
+                                    .entry(uid)
+                                    .or_insert_with(|| "worker initialization failed".to_string());
+                            }
                             return;
                         }
                     };
@@ -926,8 +942,20 @@ pub fn export_book(
             }
         }
         let mut ok = false;
+        let web_base = api.env.web_base.clone();
+        let cover_guard = |u: &str| crate::http_client::is_allowed_asset_url(u, &web_base);
         for url in candidates {
-            match api.http.get(&url, &[], 30, true) {
+            if !cover_guard(&url) {
+                continue;
+            }
+            match api.http.get_guarded_limited(
+                &url,
+                &[],
+                30,
+                true,
+                &cover_guard,
+                images::IMAGE_LIMIT,
+            ) {
                 Ok(resp) => {
                     if !(200..300).contains(&resp.status) {
                         continue;
@@ -1042,10 +1070,10 @@ pub fn export_book(
                 .map_err(|e| EngErr::Msg(e.to_string()))?;
         appendix_manifest = mex;
         let bodies_dir = workspace.join("appendix-bodies");
-        fs::create_dir_all(&bodies_dir)?;
+        crate::util::secure_dir(&bodies_dir)?;
         let mut appendix_bodies: HashMap<String, PathBuf> = HashMap::new();
         for (uid, xhtml) in &rewritten {
-            let body_copy = bodies_dir.join(format!("chapter-{uid}.body"));
+            let body_copy = bodies_dir.join(format!("chapter-{}.body", safe_name(uid)));
             atomic_text(&body_copy, xhtml)?;
             appendix_bodies.insert(uid.clone(), body_copy);
         }

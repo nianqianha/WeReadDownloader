@@ -94,7 +94,7 @@ class _FakeAPI:
 
     def fetch_book(self, book_id):
         return ({"bookId": book_id, "title": "Cover book", "author": "T",
-                 "cover": "https://cdn.invalid/weread/cover/9/X/t6_X.jpg"},
+                 "cover": "https://cdn.weread.qq.com/weread/cover/9/X/t6_X.jpg"},
                 [{"chapterUid": "1", "title": "第一章", "wordCount": 10}])
 
     def chapter_html(self, book, chapter):

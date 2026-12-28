@@ -3,10 +3,16 @@
 // weread_desktop._FrameWriter).
 use serde_json::json;
 use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 static CAPTURE: Mutex<Option<serde_json::Value>> = Mutex::new(None);
 static EMIT_LOCK: Mutex<()> = Mutex::new(());
+static SERVE_MODE: AtomicBool = AtomicBool::new(false);
+
+pub fn set_serve_mode(on: bool) {
+    SERVE_MODE.store(on, Ordering::SeqCst);
+}
 
 pub fn set_capture(id: Option<serde_json::Value>) {
     *CAPTURE.lock().unwrap() = id;
@@ -28,12 +34,18 @@ pub fn line(is_err: bool, text: &str) {
     let cap = captured();
     let trimmed = text.strip_suffix('\n').unwrap_or(text);
     for seg in trimmed.split('\n') {
+        // Strip ANSI/terminal control bytes from untrusted text before output.
+        let clean: String = seg
+            .chars()
+            .map(|c| if c.is_control() && c != '\t' { ' ' } else { c })
+            .collect();
         if let Some(id) = &cap {
-            emit_json(&json!({"id": id, "line": seg}));
-        } else if is_err {
-            eprintln!("{}", seg);
+            emit_json(&json!({"id": id, "line": clean}));
+        } else if is_err || SERVE_MODE.load(Ordering::SeqCst) {
+            // Serve mode reserves stdout exclusively for JSON frames.
+            eprintln!("{}", clean);
         } else {
-            println!("{}", seg);
+            println!("{}", clean);
         }
     }
 }

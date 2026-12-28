@@ -10,6 +10,7 @@
 流程：读 exports/<书>/.work 的章节正文缓存 + reviews.jsonl → build_appendix 改写
 → 用主引擎 write_epub 打包（与真实导出的 EPUB 结构一致）。
 """
+import atexit
 import importlib.util
 import json
 import re
@@ -110,6 +111,7 @@ def main() -> int:
 
     # 改写后的正文写到临时目录（不覆写 .work 缓存）
     tmp = Path(tempfile.mkdtemp(prefix="appendix-bodies-"))
+    atexit.register(shutil.rmtree, tmp, True)
     uid_to_path = {}
     for uid, text in rewritten:
         p = tmp / ("chapter-%s.body" % uid)
@@ -123,6 +125,7 @@ def main() -> int:
     base_css = css_file.read_text(encoding="utf-8") if css_file else ""
     css = base_css + "\n" + ua.APPENDIX_CSS
     assets = Path(tempfile.mkdtemp(prefix="appendix-assets-"))
+    atexit.register(shutil.rmtree, assets, True)
     cover = None
     # 原书图片必须一并打包：章节正文引用 ../images/<name>，缺图会让阅读器显示
     # 破图、Calibre 转换直接失败。

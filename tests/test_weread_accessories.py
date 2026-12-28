@@ -130,7 +130,7 @@ def test_a_real_server_error_still_raises_for_a_remote_image():
         (root / "incoming").mkdir(parents=True, exist_ok=True)
         try:
             wd.download_remote_images(
-                '<html><body><img src="https://x/y.png"/></body></html>',
+                '<html><body><img src="https://cdn.weread.qq.com/y.png"/></body></html>',
                 _Session(500), "https://weread.qq.com/r", root, set(), "7")
         except requests.HTTPError:
             return

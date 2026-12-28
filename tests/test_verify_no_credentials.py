@@ -17,7 +17,7 @@ def test_clean_bundle_passes(tmp_path):
     (tmp_path / "WeReadWorker" / "app.py").write_text("print('ok')", encoding="utf-8")
     result = _run(tmp_path)
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "scanned 1 files" in result.stdout
+    assert "scanned 1 payloads" in result.stdout
     assert "CLEAN" in result.stdout
 
 
@@ -34,3 +34,17 @@ def test_missing_bundle_fails_loudly_instead_of_passing(tmp_path):
     result = _run(tmp_path / "does-not-exist")
     assert result.returncode == 2
     assert "BUNDLE NOT FOUND" in result.stdout
+
+
+def test_nested_archive_is_scanned(tmp_path):
+    import io, zipfile
+    inner = io.BytesIO()
+    with zipfile.ZipFile(inner, "w") as z:
+        z.writestr("data.txt", "token=" + "wrk-" + "A" * 16)
+    outer = tmp_path / "bundle.zip"
+    with zipfile.ZipFile(outer, "w") as z:
+        z.writestr("inner.zip", inner.getvalue())
+    result = _run(tmp_path)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "REVIEW NEEDED" in result.stdout
+    assert "bundle.zip:inner.zip:data.txt" in result.stdout

@@ -341,9 +341,11 @@ impl WeRead {
         let url = self
             .reader_url(&book_id, chapter_uid)
             .map_err(EngErr::Msg)?;
-        let resp = self
-            .http
-            .get(&url, &[("Referer".into(), url.clone())], 30, true)?;
+        let web_base = self.env.web_base.clone();
+        let guard = |u: &str| crate::http_client::is_allowed_asset_url(u, &web_base);
+        let resp =
+            self.http
+                .get_guarded(&url, &[("Referer".into(), url.clone())], 30, true, &guard)?;
         if !(200..300).contains(&resp.status) {
             return Err(status_error(resp.status, &url, ""));
         }
@@ -397,7 +399,19 @@ impl WeRead {
             let t1 = self
                 .chapter_shard(book, chapter, &psvts, "/web/book/chapter/t_1")
                 .unwrap_or_default();
+            if t0.len().saturating_add(t1.len()) > CHAPTER_HTML_LIMIT.saturating_mul(4) {
+                return Err(EngErr::Msg(format!(
+                    "Chapter {uid_str} plain-text shards exceed safety limit"
+                )));
+            }
             let plain = lua_rt::decode_shards(&self.lua, &t0, &t1, b"").map_err(EngErr::Msg)?;
+            if let Value::String(s) = &plain {
+                if s.len() > 128 * 1024 * 1024 {
+                    return Err(EngErr::Msg(format!(
+                        "Chapter {uid_str} plain text exceeds size limit"
+                    )));
+                }
+            }
             let plain_text = match plain {
                 Value::String(s) => s,
                 other => {
@@ -407,8 +421,18 @@ impl WeRead {
                     )));
                 }
             };
+            if plain_text.len() > CHAPTER_HTML_LIMIT {
+                return Err(EngErr::Msg(format!(
+                    "Chapter {uid_str} plain text exceeds safety limit"
+                )));
+            }
             let xhtml =
                 lua_rt::txt_to_xhtml(&self.lua, plain_text.as_bytes()).map_err(EngErr::Msg)?;
+            if xhtml.len() > CHAPTER_HTML_LIMIT {
+                return Err(EngErr::Msg(format!(
+                    "Chapter {uid_str} plain-text XHTML exceeds safety limit"
+                )));
+            }
             return Ok((xhtml, String::new()));
         }
         let e1 = self.chapter_shard(book, chapter, &psvts, "/web/book/chapter/e_1")?;
@@ -426,6 +450,11 @@ impl WeRead {
                 )));
             }
         };
+        if xhtml.len() > CHAPTER_HTML_LIMIT {
+            return Err(EngErr::Msg(
+                "Decoded chapter exceeds 16 MiB safety limit".into(),
+            ));
+        }
         xhtml = normalize_chapter_xhtml(xhtml, &self.lua).map_err(EngErr::Msg)?;
         if xhtml.len() > CHAPTER_HTML_LIMIT {
             return Err(EngErr::Msg(
@@ -952,6 +981,11 @@ pub fn summarize_underline_audit(
             }
         }
     }
+    let chapter_uid_safe: String = chapter_uid
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(64)
+        .collect();
     let audit_result = lua_rt::audit(
         lua,
         xhtml,
@@ -961,17 +995,17 @@ pub fn summarize_underline_audit(
     );
     let records = match audit_result {
         Err(e) => {
-            logger::err(&format!("[ANNOTATION] chapter UID {chapter_uid}: text audit failed ({e}); highlight placement left unverified"));
+            logger::err(&format!("[ANNOTATION] chapter UID {chapter_uid_safe}: text audit failed ({e}); highlight placement left unverified"));
             return unmeasured;
         }
         Ok(None) => {
-            logger::err(&format!("[ANNOTATION] chapter UID {chapter_uid}: text audit returned NoneType, not a record list; highlight placement left unverified"));
+            logger::err(&format!("[ANNOTATION] chapter UID {chapter_uid_safe}: text audit returned NoneType, not a record list; highlight placement left unverified"));
             return unmeasured;
         }
         Ok(Some(records)) => records,
     };
     if records.len() < expected {
-        logger::err(&format!("[ANNOTATION] chapter UID {chapter_uid}: text audit answered {} record(s) for {expected} ranged underline(s); highlight placement left unmeasured", records.len()));
+        logger::err(&format!("[ANNOTATION] chapter UID {chapter_uid_safe}: text audit answered {} record(s) for {expected} ranged underline(s); highlight placement left unmeasured", records.len()));
         return unmeasured;
     }
     let mut verified = 0i64;
@@ -1154,64 +1188,6 @@ fn process_started_at(_pid: i64) -> Option<f64> {
     None
 }
 
-#[cfg(windows)]
-fn nt_process_alive(pid: i64) -> Option<bool> {
-    use std::ffi::c_void;
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn OpenProcess(
-            dw_desired_access: u32,
-            b_inherit_handle: i32,
-            dw_process_id: u32,
-        ) -> *mut c_void;
-        fn WaitForSingleObject(h_handle: *mut c_void, dw_milliseconds: u32) -> u32;
-        fn CloseHandle(h_object: *mut c_void) -> i32;
-        fn GetLastError() -> u32;
-    }
-    unsafe {
-        let handle = OpenProcess(0x0010_0000, 0, pid as u32);
-        if handle.is_null() {
-            return Some(GetLastError() == 5);
-        }
-        let wait = WaitForSingleObject(handle, 0);
-        CloseHandle(handle);
-        Some(wait != 0)
-    }
-}
-
-fn process_is_alive(pid: i64, started: Option<f64>) -> bool {
-    if pid <= 0 {
-        return false;
-    }
-    if pid == std::process::id() as i64 {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        match nt_process_alive(pid) {
-            Some(false) => return false,
-            Some(true) => {}
-            None => return true,
-        }
-        if let Some(started) = started.filter(|v| *v > 0.0) {
-            match process_started_at(pid) {
-                Some(created) => {
-                    if (created - started).abs() > 5.0 {
-                        return false;
-                    }
-                }
-                None => return true,
-            }
-        }
-        true
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = started;
-        Path::new(&format!("/proc/{pid}")).exists()
-    }
-}
-
 pub struct ExportLock {
     path: PathBuf,
     _guard: fs::File,
@@ -1285,7 +1261,8 @@ fn try_lock_guard(file: &fs::File) -> std::io::Result<()> {
 }
 
 pub fn acquire_export_lock(workspace: &Path, book_id: &str) -> EResult<ExportLock> {
-    // Keep the guard file: unlinking it would let callers lock different file objects.
+    // The OS guard is held for the whole export, so it is the sole exclusivity
+    // authority. Any pre-existing export.lock is stale metadata once we hold it.
     let guard_path = workspace.join(".export-lock-guard");
     let guard = fs::OpenOptions::new()
         .read(true)
@@ -1299,54 +1276,36 @@ pub fn acquire_export_lock(workspace: &Path, book_id: &str) -> EResult<ExportLoc
         ));
     }
     let lock = workspace.join("export.lock");
-    for _attempt in 0..2 {
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&lock)
-        {
-            Ok(mut file) => {
-                use std::io::Write;
-                let payload = json!({
-                    "pid": std::process::id(),
-                    "book_id": book_id,
-                    "started": now_unix(),
-                    "process_started": process_started_at(std::process::id() as i64),
-                });
-                let _ = writeln!(
-                    file,
-                    "{}",
-                    serde_json::to_string(&payload).unwrap_or_default()
-                );
-                crate::util::secure_file_acl(&lock);
-                return Ok(ExportLock {
-                    path: lock,
-                    _guard: guard,
-                });
-            }
-            Err(_) => {
-                let previous = fs::read_to_string(&lock)
-                    .ok()
-                    .and_then(|t| serde_json::from_str::<Value>(&t).ok());
-                let (pid, started) = match previous.as_ref().and_then(|v| v.as_object()) {
-                    Some(o) => (
-                        int_val(o.get("pid").unwrap_or(&Value::Null)),
-                        o.get("process_started")
-                            .and_then(|v| v.as_f64())
-                            .unwrap_or(0.0),
-                    ),
-                    None => (0, 0.0),
-                };
-                if process_is_alive(pid, if started > 0.0 { Some(started) } else { None }) {
-                    return Err(EngErr::Msg(
-                        "An export for this book is already running".into(),
-                    ));
-                }
-                let _ = fs::remove_file(&lock);
+    if lock.exists() {
+        match fs::remove_file(&lock) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(EngErr::Msg(format!("Cannot clear stale export lock: {e}")));
             }
         }
     }
-    Err(EngErr::Msg("Cannot acquire desktop export lock".into()))
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&lock)?;
+    use std::io::Write;
+    let payload = json!({
+        "pid": std::process::id(),
+        "book_id": book_id,
+        "started": now_unix(),
+        "process_started": process_started_at(std::process::id() as i64),
+    });
+    let _ = writeln!(
+        file,
+        "{}",
+        serde_json::to_string(&payload).unwrap_or_default()
+    );
+    crate::util::secure_file_acl(&lock)?;
+    Ok(ExportLock {
+        path: lock,
+        _guard: guard,
+    })
 }
 
 fn find_book_workspaces(output: &Path, book_id: &str, max_depth: usize) -> Vec<PathBuf> {
@@ -1357,8 +1316,12 @@ fn find_book_workspaces(output: &Path, book_id: &str, max_depth: usize) -> Vec<P
         let children: Vec<PathBuf> = match fs::read_dir(&folder) {
             Ok(it) => it
                 .flatten()
+                .filter(|e| {
+                    e.file_type()
+                        .map(|t| t.is_dir() && !t.is_symlink())
+                        .unwrap_or(false)
+                })
                 .map(|e| e.path())
-                .filter(|p| p.is_dir())
                 .collect(),
             Err(_) => continue,
         };
@@ -1384,6 +1347,26 @@ pub fn resolve_export_workspace(
     book_id: &str,
     package_name: &str,
 ) -> EResult<PathBuf> {
+    let stem = package_name
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.as_bytes()[3].is_ascii_digit()
+            && stem.as_bytes()[3] != b'0');
+    if package_name.is_empty()
+        || package_name == "."
+        || package_name == ".."
+        || package_name.contains(['/', '\\', ':'])
+        || reserved
+        || package_name.chars().any(|c| c.is_control())
+    {
+        return Err(EngErr::Msg("invalid export package name".into()));
+    }
     let exact = output.join(format!("{package_name}.work"));
     if exact.is_dir() {
         return Ok(exact);
@@ -1443,13 +1426,30 @@ pub fn discover_checkpoint_files(
         .map(|ch| str_of(ch.get("chapterUid").unwrap_or(&Value::Null)))
         .collect();
     let mut found = HashMap::new();
+    let root = match fs::canonicalize(workspace) {
+        Ok(p) => p,
+        Err(_) => return found,
+    };
+    let path_safe = |p: &Path| -> bool {
+        let meta = match fs::symlink_metadata(p) {
+            Ok(m) => m,
+            Err(_) => return false,
+        };
+        if !meta.file_type().is_file() || meta.file_type().is_symlink() {
+            return false;
+        }
+        match fs::canonicalize(p) {
+            Ok(real) => real.starts_with(&root),
+            Err(_) => false,
+        }
+    };
     let mut files: Vec<PathBuf> = match fs::read_dir(workspace) {
         Ok(it) => it
             .flatten()
             .map(|e| e.path())
             .filter(|p| {
                 let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                name.starts_with("chapter-") && name.ends_with(".json")
+                name.starts_with("chapter-") && name.ends_with(".json") && path_safe(p)
             })
             .collect(),
         Err(_) => Vec::new(),
@@ -1474,8 +1474,8 @@ pub fn discover_checkpoint_files(
         let css_path = workspace.join(format!("{stem}.css"));
         if !allowed.contains(&uid)
             || found.contains_key(&uid)
-            || !body_path.is_file()
-            || !css_path.is_file()
+            || !path_safe(&body_path)
+            || !path_safe(&css_path)
         {
             continue;
         }
@@ -1609,14 +1609,18 @@ where
                         t.backoff();
                         (t.max_attempts(), t.jobs)
                     };
-                    logger::out(&format!("[THROTTLED] chapter UID {uid} hit a WeRead rate limit (attempt {attempt}/{max_attempts}); concurrency now {jobs}, backing off: {reason}"));
+                    let uid_safe: String =
+                        uid.chars().filter(|c| !c.is_control()).take(64).collect();
+                    logger::out(&format!("[THROTTLED] chapter UID {uid_safe} hit a WeRead rate limit (attempt {attempt}/{max_attempts}); concurrency now {jobs}, backing off: {reason}"));
                     continue;
                 }
                 if is_transient(&exc) {
                     transient += 1;
                     if transient < 3 {
                         let delay = 2.0 * 2f64.powi(transient - 1);
-                        logger::out(&format!("[RETRY] chapter UID {uid} transient attempt {transient}/3 failed; retrying in {:.0}s: {reason}", delay));
+                        let uid_safe: String =
+                            uid.chars().filter(|c| !c.is_control()).take(64).collect();
+                        logger::out(&format!("[RETRY] chapter UID {uid_safe} transient attempt {transient}/3 failed; retrying in {:.0}s: {reason}", delay));
                         std::thread::sleep(Duration::from_secs_f64(delay));
                         continue;
                     }
@@ -1627,7 +1631,8 @@ where
                     .unwrap()
                     .insert(uid.to_string(), reason.clone());
                 let kind = if throttled { "THROTTLED" } else { "UNRESOLVED" };
-                logger::out(&format!("[{kind}] chapter UID {uid} marked INCOMPLETE: {reason}; will continue with other UIDs"));
+                let uid_safe: String = uid.chars().filter(|c| !c.is_control()).take(64).collect();
+                logger::out(&format!("[{kind}] chapter UID {uid_safe} marked INCOMPLETE: {reason}; will continue with other UIDs"));
                 logger::err(&reason);
                 return false;
             }

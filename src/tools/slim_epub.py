@@ -20,9 +20,12 @@ Exit codes: 0 when the file was slimmed (or already slim), 1 on error.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
+import posixpath
 import re
 import sys
+import tempfile
 import zipfile
 from pathlib import Path
 
@@ -34,70 +37,125 @@ def _is_image(name: str) -> bool:
     return name.lower().endswith(IMAGE_EXT)
 
 
+MAX_ENTRY_BYTES = 128 * 1024 * 1024
+MAX_TOTAL_BYTES = 1024 * 1024 * 1024
+MAX_ENTRIES = 20000
+
+
+def _read_bounded(archive: zipfile.ZipFile, info: zipfile.ZipInfo,
+                  limit: int = MAX_ENTRY_BYTES) -> bytes:
+    if info.file_size > limit:
+        raise RuntimeError("压缩包条目过大：%s（%d 字节）" % (info.filename, info.file_size))
+    # Stream in chunks so a forged ZIP header cannot make us allocate a bomb.
+    chunks = []
+    total = 0
+    with archive.open(info) as fh:
+        while True:
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > limit:
+                raise RuntimeError("压缩包条目解压后超过上限：%s" % info.filename)
+            chunks.append(chunk)
+    if total != info.file_size:
+        raise RuntimeError("压缩包条目大小与声明不符：%s（声明 %d，实际 %d）"
+                           % (info.filename, info.file_size, total))
+    return b"".join(chunks)
+
+
 def slim(epub: Path, dry_run: bool = False) -> int:
     before = epub.stat().st_size
     with zipfile.ZipFile(epub) as source:
         infos = [info for info in source.infolist() if not info.is_dir()]
-        keep: dict[str, str] = {}          # duplicate basename -> kept basename
-        owner_by_crc: dict[int, str] = {}  # crc -> kept basename
+        if len(infos) > MAX_ENTRIES:
+            raise RuntimeError("EPUB 条目数超过上限")
+        if sum(max(0, info.file_size) for info in infos) > MAX_TOTAL_BYTES:
+            raise RuntimeError("EPUB 声明解压总量超过上限")
+        keep: dict[str, str] = {}          # duplicate full path -> kept full path
+        owner_by_hash: dict[str, str] = {}  # sha256 -> kept full path
         for info in infos:
             if not _is_image(info.filename):
                 continue
-            base = Path(info.filename).name
-            owner = owner_by_crc.get(info.CRC)
+            full = posixpath.normpath(info.filename)
+            data = _read_bounded(source, info)
+            digest = hashlib.sha256(data).hexdigest()
+            owner = owner_by_hash.get(digest)
             if owner is None:
-                owner_by_crc[info.CRC] = base
-            elif owner != base:
-                keep[base] = owner
+                owner_by_hash[digest] = full
+            elif owner != full:
+                keep[full] = owner
         if not keep:
             print("没有重复图片，%s 保持原样（%.1f MB）" % (epub.name, before / 1048576))
             return 0
-        keep_bytes = {name.encode("utf-8"): owner.encode("utf-8")
-                      for name, owner in keep.items()}
 
-        def rewrite(data: bytes) -> bytes:
+        def rewrite(data: bytes, entry_name: str) -> bytes:
+            base_dir = posixpath.normpath(
+                posixpath.join(posixpath.dirname(entry_name), "../images"))
+
             def replaced(match: re.Match[bytes]) -> bytes:
-                target = keep_bytes.get(match.group(1))
-                return b"../images/" + target if target else match.group(0)
+                try:
+                    ref = match.group(1).decode("utf-8")
+                except UnicodeDecodeError:
+                    return match.group(0)
+                full = posixpath.normpath(posixpath.join(base_dir, ref))
+                owner = keep.get(full)
+                if not owner:
+                    return match.group(0)
+                rel = posixpath.relpath(owner, base_dir)
+                return b"../images/" + rel.encode("utf-8")
             return REF.sub(replaced, data)
 
-        temp = epub.with_suffix(epub.suffix + ".slim.part")
-        with zipfile.ZipFile(temp, "w") as target:
-            for info in infos:
-                name = info.filename
-                if _is_image(name) and Path(name).name in keep:
-                    continue  # duplicate of an entry written under another name
-                data = source.read(name)
-                if name.lower().endswith((".xhtml", ".html", ".htm")):
-                    data = rewrite(data)
-                    target.writestr(name, data, compress_type=zipfile.ZIP_DEFLATED,
-                                    compresslevel=1)
-                elif name == "mimetype":
-                    target.writestr(name, data, compress_type=zipfile.ZIP_STORED)
-                elif _is_image(name):
-                    target.writestr(name, data, compress_type=zipfile.ZIP_STORED)
-                else:
-                    target.writestr(name, data, compress_type=info.compress_type)
-
-    # Validate before touching the original: every ../images/ reference must
-    # resolve, and the archive must be readable end to end.
-    with zipfile.ZipFile(temp) as check:
-        if check.testzip() is not None:
+        fd, temp_name = tempfile.mkstemp(
+            prefix=epub.name + ".", suffix=".slim.part", dir=str(epub.parent))
+        temp = Path(temp_name)
+        try:
+            written = 0
+            with os.fdopen(fd, "w+b") as stream:
+                with zipfile.ZipFile(stream, "w") as target:
+                    for info in infos:
+                        name = info.filename
+                        if _is_image(name) and posixpath.normpath(name) in keep:
+                            continue  # duplicate of an entry written under another name
+                        data = _read_bounded(source, info)
+                        written += len(data)
+                        if written > MAX_TOTAL_BYTES:
+                            raise RuntimeError("EPUB 解压总量超过上限")
+                        if name.lower().endswith((".xhtml", ".html", ".htm")):
+                            data = rewrite(data, name)
+                            target.writestr(name, data, compress_type=zipfile.ZIP_DEFLATED,
+                                            compresslevel=1)
+                        elif name == "mimetype":
+                            target.writestr(name, data, compress_type=zipfile.ZIP_STORED)
+                        elif _is_image(name):
+                            target.writestr(name, data, compress_type=zipfile.ZIP_STORED)
+                        else:
+                            target.writestr(name, data, compress_type=info.compress_type)
+                stream.flush()
+                stream.seek(0)
+                with zipfile.ZipFile(stream) as check:
+                    if check.testzip() is not None:
+                        raise RuntimeError("新文件自检失败（zip 损坏），原文件未改动")
+                    entries = set(check.namelist())
+                    missing = []
+                    for name in entries:
+                        if not name.lower().endswith((".xhtml", ".html", ".htm")):
+                            continue
+                        info = check.getinfo(name)
+                        body = _read_bounded(check, info)
+                        for match in REF.finditer(body):
+                            ref = match.group(1).decode("utf-8", "replace")
+                            target = posixpath.normpath(
+                                posixpath.join(posixpath.dirname(name), "../images/" + ref))
+                            if target not in entries:
+                                missing.append("%s -> %s" % (name, ref))
+                    if missing:
+                        raise RuntimeError(
+                            "改写后仍有 %d 处图片引用找不到目标，原文件未改动：%s"
+                            % (len(missing), "; ".join(missing[:3])))
+        except Exception:
             temp.unlink(missing_ok=True)
-            raise RuntimeError("新文件自检失败（zip 损坏），原文件未改动")
-        entries = set(check.namelist())
-        missing = []
-        for name in entries:
-            if not name.lower().endswith((".xhtml", ".html", ".htm")):
-                continue
-            for match in REF.finditer(check.read(name)):
-                ref = match.group(1).decode("utf-8", "replace")
-                if name.startswith("OEBPS/") and ("OEBPS/images/" + ref) not in entries:
-                    missing.append("%s -> %s" % (name, ref))
-        if missing:
-            temp.unlink(missing_ok=True)
-            raise RuntimeError("改写后仍有 %d 处图片引用找不到目标，原文件未改动：%s"
-                               % (len(missing), "; ".join(missing[:3])))
+            raise
 
     after = temp.stat().st_size
     print("图片条目重复 %d 个：%.1f MB → %.1f MB（省 %.1f MB）"
@@ -110,7 +168,6 @@ def slim(epub: Path, dry_run: bool = False) -> int:
     os.replace(temp, epub)
     print("已替换：%s" % epub)
     return 0
-
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)

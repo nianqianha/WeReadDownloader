@@ -12,8 +12,14 @@ const LOGIN_SESSION_TIMEOUT: f64 = 300.0;
 const NO_SKILL_MESSAGE: &str = "这个微信读书账号还没有开启「微信读书技能」，因此拿不到官方 API Key。\n\n请在手机微信读书里打开：我 → 设置 → 微信读书技能 → 获取 API Key，然后再重新扫码。";
 const CANCEL_WORDS: [&str; 3] = ["cancel", "quit", "exit"];
 
+fn sanitize_protocol_line(line: &str) -> String {
+    line.chars()
+        .map(|c| if c.is_control() && c != '\t' { ' ' } else { c })
+        .collect()
+}
+
 fn emit(line: &str) {
-    println!("{}", line);
+    println!("{}", sanitize_protocol_line(line));
     let _ = std::io::stdout().flush();
 }
 
@@ -83,11 +89,14 @@ fn write_qr_png(text: &str) -> Result<PathBuf, String> {
             n,
             attempt
         ));
-        match File::options()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
+        let mut options = File::options();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
         {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&candidate) {
             Ok(f) => {
                 let w = BufWriter::new(f);
                 let mut encoder = png::Encoder::new(w, size as u32, size as u32);
@@ -423,6 +432,14 @@ pub fn run_login() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn protocol_lines_are_sanitized_to_one_line() {
+        assert_eq!(
+            sanitize_protocol_line("LOGIN_OK bad\nLOGIN_FAIL injected\rX"),
+            "LOGIN_OK bad LOGIN_FAIL injected X"
+        );
+    }
 
     #[test]
     fn interpret_poll_maps_all_states() {

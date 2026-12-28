@@ -18,6 +18,7 @@ import os
 import re
 import subprocess
 import shutil
+import tempfile
 import sys
 import threading
 import tarfile
@@ -26,7 +27,7 @@ import traceback
 import zipfile
 from pathlib import Path
 from typing import Any
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -34,6 +35,7 @@ from urllib3.util.retry import Retry
 from lxml import etree, html as lxml_html
 from lupa.luajit21 import LuaRuntime
 import weread_login
+import first_run
 
 if getattr(sys, "frozen", False):
     ROOT = Path(getattr(sys, "_MEIPASS", Path(sys.executable).parent)) / "kindle_data"
@@ -80,6 +82,8 @@ COOKIE_STATE_LOCK = threading.Lock()
 IMAGE_LIMIT = 64 * 1024 * 1024
 # 图片包里单个条目的声明大小上限；超过直接跳过、不读入内存。
 ARCHIVE_ENTRY_LIMIT = 128 * 1024 * 1024
+ARCHIVE_MAX_ENTRIES = 4096
+ARCHIVE_TOTAL_LIMIT = 512 * 1024 * 1024
 # Machine-readable stdout contract shared with desktop_app.py.
 SEARCH_FIELDS = ("bookId", "title", "author", "cover", "newRating", "newRatingCount", "category")
 # An underline's API range is a "<start>-<end>" character span, and the plugin
@@ -258,24 +262,18 @@ def secure_output_directory(path: Path) -> None:
 def load_credentials() -> dict[str, Any]:
     if not SETTINGS.is_file():
         raise RuntimeError(f"Credential file not found: {SETTINGS}")
-    raw = SETTINGS.read_bytes()
-    start = raw.find(b"\nreturn {")
-    if start < 0:
+    # Parse the settings table as data; never execute the credential file as Lua.
+    base = first_run._read_base_settings(SETTINGS)
+    if not base:
         raise RuntimeError("Credential file has an unexpected format")
-    lua = LuaRuntime(unpack_returned_tuples=True, encoding=None)
-    table = lua.execute(raw[start + 1:])
-    result: dict[str, Any] = {}
-    for key in (b"api_key", b"cookies", b"wr_ticket", b"wr_wrpa"):
-        value = table[key]
-        if key == b"cookies":
-            result["cookies"] = {k.decode(): v.decode() for k, v in value.items()}
-        else:
-            result[key.decode()] = value.decode() if value else ""
+    result: dict[str, Any] = {
+        "api_key": base["api_key"],
+        "cookies": dict(base["cookies"]),
+        "wr_ticket": base.get("wr_ticket", ""),
+        "wr_wrpa": base.get("wr_wrpa", ""),
+    }
     # The session overlay is owned by weread_login: it is the only writer that
-    # knows the file may be DPAPI-sealed. Reading it here as plain JSON raised
-    # UnicodeDecodeError at import time once it was encrypted, and persisting it
-    # as plain JSON silently undid the sealing on every cookie refresh -- two
-    # owners, two formats, one file.
+    # knows the file may be DPAPI-sealed.
     stored = weread_login.load_saved_credentials(COOKIE_STATE)
     if stored:
         overlay_cookies = stored.get("cookies")
@@ -284,12 +282,10 @@ def load_credentials() -> dict[str, Any]:
         for key in ("wr_ticket", "wr_wrpa"):
             if isinstance(stored.get(key), str) and stored[key]:
                 result[key] = stored[key]
-        # api_key deliberately not taken from the overlay: it stays the Lua
-        # base's value, exactly as before this file was ever sealed.
+        # api_key deliberately stays the base file's value.
     if not result["api_key"] or not result["cookies"].get("wr_skey"):
         raise RuntimeError("Private credentials need an API key and WeRead session")
     return result
-
 
 def lua_table(lua: LuaRuntime, value: Any) -> Any:
     if isinstance(value, dict):
@@ -419,6 +415,7 @@ def summarize_underline_audit(lua: LuaRuntime, xhtml: str, underlines: dict[str,
         return unmeasured
     rows = underlines.get("underlines")
     rows = rows if isinstance(rows, list) else []
+    rows = [row for row in rows if isinstance(row, dict)]
     # The rows identity already accepted as ranged. Reused as the contract check
     # on the answer below rather than recomputed differently.
     expected = len({str(row.get("range")).strip() for row in rows
@@ -537,10 +534,60 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+MAX_GATEWAY_RESPONSE_BYTES = 32 * 1024 * 1024
+MAX_READER_RESPONSE_BYTES = 64 * 1024 * 1024
+MAX_CHAPTER_SHARD_BYTES = 64 * 1024 * 1024
+MAX_CATALOG_RESPONSE_BYTES = 32 * 1024 * 1024
+
+
+def _read_capped_response(response: Any, limit: int, what: str) -> bytes:
+    """Read a streamed response with a hard ceiling and always close it."""
+    try:
+        headers = getattr(response, "headers", None) or {}
+        try:
+            declared = int(headers.get("content-length") or 0)
+        except (TypeError, ValueError):
+            declared = 0
+        if declared > limit:
+            raise RuntimeError(f"{what} response exceeds {limit} bytes")
+        chunks: list[bytes] = []
+        total = 0
+        iterator = getattr(response, "iter_content", None)
+        if callable(iterator):
+            for chunk in iterator(64 * 1024):
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if total > limit:
+                    raise RuntimeError(f"{what} response exceeds {limit} bytes")
+                chunks.append(chunk)
+            return b"".join(chunks)
+        data = getattr(response, "content", b"") or b""
+        if len(data) > limit:
+            raise RuntimeError(f"{what} response exceeds {limit} bytes")
+        return data
+    finally:
+        close = getattr(response, "close", None)
+        if callable(close):
+            close()
+
+
 def atomic_text(path: Path, text: str) -> None:
-    temp = path.with_suffix(path.suffix + ".tmp")
-    temp.write_text(text, encoding="utf-8")
-    os.replace(temp, path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(
+        prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
+    temp = Path(temp_name)
+    try:
+        if os.name != "nt":
+            os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp, path)
+    except Exception:
+        temp.unlink(missing_ok=True)
+        raise
 
 
 # 死链缓存：403/404/410 的图片 URL 在整本书里只请求一次。
@@ -670,7 +717,8 @@ class WeRead:
         # Reader cookies are scoped to weread.qq.com; never send them to the
         # separate bearer-token gateway at i.weread.com.
         for name, value in credentials["cookies"].items():
-            self.http.cookies.set(name, value, domain=".weread.qq.com", path="/")
+            self.http.cookies.set(name, value, domain=".weread.qq.com", path="/",
+                                  secure=True)
         self._initial_cookies = dict(credentials["cookies"])
 
     def persist_cookies(self) -> None:
@@ -707,9 +755,14 @@ class WeRead:
         payload = {"api_name": name, "skill_version": "1.0.5", **params}
         response = self.http.post(API, json=payload,
             headers={"Authorization": "Bearer " + self.auth["api_key"],
-                     "Origin": WEB, "Referer": WEB + "/"}, timeout=timeout)
+                     "Origin": WEB, "Referer": WEB + "/"}, timeout=timeout,
+            stream=True)
         response.raise_for_status()
-        data = response.json()
+        raw = _read_capped_response(response, MAX_GATEWAY_RESPONSE_BYTES, f"gateway {name}")
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise RuntimeError(f"Gateway returned invalid data for {name}") from exc
         if not isinstance(data, dict): raise RuntimeError(f"Gateway returned invalid data for {name}")
         err_code = data.get("errCode", data.get("errcode"))
         if err_code not in (None, 0, "0"):
@@ -719,9 +772,10 @@ class WeRead:
     def reader_state(self, book: dict[str, Any], chapter_uid: str | None = None) -> dict[str, Any]:
         url = py_value(self.lua.globals()[b"_EXPORT"][b"reader_url"](
             book["bookId"].encode(), chapter_uid.encode() if chapter_uid else None))
-        response = self.http.get(url, headers={"Referer": url}, timeout=(10, 30))
+        response = self.http.get(url, headers={"Referer": url}, timeout=(10, 30), stream=True)
         response.raise_for_status()
-        state = py_value(self.lua.globals()[b"_EXPORT"][b"reader_state"](response.content))
+        content = _read_capped_response(response, MAX_READER_RESPONSE_BYTES, "reader_state")
+        state = py_value(self.lua.globals()[b"_EXPORT"][b"reader_state"](content))
         if not state.get("psvts"): raise RuntimeError("Reader session has no psvts")
         self.persist_cookies()
         return state
@@ -736,7 +790,8 @@ class WeRead:
             str(book["bookId"]).encode(), str(chapter["chapterUid"]).encode()))
         response = self.http.post(WEB + endpoint, json=params,
             headers={"Content-Type": "application/json;charset=UTF-8",
-                     "Origin": WEB, "Referer": reader_url}, timeout=(10, 45))
+                     "Origin": WEB, "Referer": reader_url}, timeout=(10, 45),
+            stream=True)
         response.raise_for_status()
         # 分片必须按原始字节直通 Lua：每个分片响应开头自带 32 位 MD5，Lua 侧
         # 核对的是"收到的密文"。旧实现把响应解码成 str（非 UTF-8 响应走
@@ -744,7 +799,7 @@ class WeRead:
         # >=0x80 的字节，MD5 必挂且 4 次重试全败（外部用户实测 UID 90 4/4
         # 失败、相邻 154 章全过的机制）。lupa 在 encoding=None 下原生接受
         # bytes，密文字节一个都不动。
-        return response.content or b""
+        return _read_capped_response(response, MAX_CHAPTER_SHARD_BYTES, "chapter_shard")
 
     def chapter_html(self, book: dict[str, Any], chapter: dict[str, Any]) -> tuple[str, str]:
         # Retry checksum mismatches and transport faults, and refetch the whole
@@ -786,6 +841,8 @@ class WeRead:
                 t1 = self.chapter_shard(book, chapter, state["psvts"], "/web/book/chapter/t_1")
             except requests.RequestException:
                 t1 = b""
+            if len(t0) + len(t1) > CHAPTER_HTML_LIMIT * 4:
+                raise RuntimeError("Encoded chapter exceeds safety limit")
             plain = py_value(self.lua.globals()[b"_EXPORT"][b"decode_shards"](t0, t1, b""))
             # decode_shards answers with a string for real text, but on some
             # catalogue entries it hands back a Lua table, and calling
@@ -799,6 +856,8 @@ class WeRead:
                 raise RuntimeError(
                     f"Chapter {chapter['chapterUid']} plain-text shards decoded to "
                     f"{type(plain).__name__}, not text")
+            if len(plain.encode("utf-8")) > CHAPTER_HTML_LIMIT * 4:
+                raise RuntimeError("Decoded chapter exceeds safety limit")
             xhtml = py_value(self.lua.globals()[b"_EXPORT"][b"txt_to_xhtml"](plain.encode()))
             return xhtml, ""
         e1 = self.chapter_shard(book, chapter, state["psvts"], "/web/book/chapter/e_1")
@@ -816,6 +875,8 @@ class WeRead:
             css_state = self.reader_state(book, str(chapter["chapterUid"]))
             shard = self.chapter_shard(book, chapter, css_state["psvts"],
                                        "/web/book/chapter/e_2")
+            if len(shard) > CHAPTER_HTML_LIMIT * 4:
+                raise RuntimeError("Encoded chapter CSS exceeds safety limit")
             decoded = py_value(self.lua.globals()[b"_EXPORT"][b"decode_shard"](shard))
             # decode_shard can also answer with several Lua values, which lupa
             # hands back as a tuple; .encode() on that is an AttributeError
@@ -823,6 +884,8 @@ class WeRead:
             if isinstance(decoded, bytes):
                 decoded = decoded.decode("utf-8", "replace")
             if isinstance(decoded, str):
+                if len(decoded.encode("utf-8")) > CHAPTER_HTML_LIMIT:
+                    raise RuntimeError("Decoded chapter CSS exceeds safety limit")
                 css = py_value(self.lua.globals()[b"_EXPORT"][b"sanitize_css"](decoded.encode()))
         except Exception:
             # Chapter CSS is optional; a stale/invalid e_2 shard must not
@@ -925,8 +988,18 @@ class WeRead:
             rows = []
             underlines["underlines"] = rows
             fetch_failures["underlines"] += 1
+        clean_rows = [row for row in rows if isinstance(row, dict)]
+        if len(clean_rows) != len(rows):
+            print(f"[ANNOTATION] chapter {chapter_uid}: dropped "
+                  f"{len(rows) - len(clean_rows)} non-object underline row(s)",
+                  file=sys.stderr, flush=True)
+            fetch_failures["underlines"] += 1
+        rows = clean_rows
+        underlines["underlines"] = rows
         underlines["chapterUid"] = chapter_uid
-        ranges = list(dict.fromkeys(str(row["range"]) for row in rows if row.get("range")))
+        ranges = list(dict.fromkeys(
+            str(row["range"]) for row in rows
+            if isinstance(row, dict) and row.get("range")))
         reviews: list[dict[str, Any]] = []
         for start in range(0, len(ranges), 30):
             if start: time.sleep(0.3)
@@ -965,9 +1038,17 @@ class WeRead:
             book["bookId"].encode(), None))
         response = self.http.post(WEB + "/web/book/chapterInfos",
             json={"bookIds": [book["bookId"]]}, headers={"Referer": referer},
-            timeout=(10, 45))
+            timeout=(10, 45), stream=True)
         response.raise_for_status()
-        payload = response.json()
+        if callable(getattr(response, "iter_content", None)) or hasattr(response, "content"):
+            raw = _read_capped_response(response, MAX_CATALOG_RESPONSE_BYTES,
+                                        "chapterInfos")
+            try:
+                payload = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError) as exc:
+                raise RuntimeError("invalid chapterInfos response") from exc
+        else:
+            payload = response.json()
         # WeRead answers 200 with an error envelope instead of an HTTP status.
         # errCode -2010 is "用户未登录": the reader session has expired, and the
         # catalog is legitimately empty because of it. Reporting that as "no
@@ -990,6 +1071,8 @@ class WeRead:
         for record in records if isinstance(records, list) else [records]:
             if isinstance(record, dict) and str(record.get("bookId", "")) == book["bookId"]:
                 chapters = record.get("updated") or record.get("chapterInfos") or record.get("chapters") or []
+                if isinstance(chapters, list) and len(chapters) > 200000:
+                    raise RuntimeError("catalog entry count exceeds limit")
                 break
         raw_count = len(chapters)
         chapters = [chapter for chapter in chapters
@@ -1073,12 +1156,39 @@ TRANSLATION_MODES = ("bilingual", "translation", "original")
 # <h1 class="wr-translation">，只按 <p> 过滤会漏掉全书 49 条标题译文。这里覆盖
 # 到标题，但不收 <div>/<blockquote>：同类标签可以互相嵌套，非贪婪匹配会在内层
 # 闭合处提前截断，宁可漏掉也不把正文截坏（可预期的那类已在真机验证里确认没有）。
-_BLOCK_BLOCK = re.compile(r"<(p|h[1-6])\b[^>]*>.*?</\1\s*>", re.S | re.I)
+_BLOCK_OPEN = re.compile(r"<(p|h[1-6])\b[^>]*>", re.I)
+_BLOCK_CLOSE = {
+    tag: re.compile(r"</%s\s*>" % tag, re.I)
+    for tag in ("p", "h1", "h2", "h3", "h4", "h5", "h6")
+}
 _TRANSLATION_MARK = re.compile(r'\bclass\s*=\s*"[^"]*\bwr-translation\b', re.I)
 
 
 def _is_translation_block(tag: str) -> bool:
     return bool(_TRANSLATION_MARK.search(tag))
+
+
+def _translation_blocks(body: str):
+    """Linear scan for top-level <p>/<hN>...</...> blocks (no ReDoS)."""
+    blocks = []
+    pos = 0
+    no_close = set()
+    while True:
+        m = _BLOCK_OPEN.search(body, pos)
+        if not m:
+            break
+        tag = m.group(1).lower()
+        if tag in no_close:
+            pos = m.end()
+            continue
+        close = _BLOCK_CLOSE[tag].search(body, m.end())
+        if not close:
+            no_close.add(tag)
+            pos = m.end()
+            continue
+        blocks.append((m.start(), close.end(), body[m.start():close.end()]))
+        pos = close.end()
+    return blocks
 
 
 def apply_translation_mode(body: str, mode: str) -> tuple[str, int]:
@@ -1093,10 +1203,10 @@ def apply_translation_mode(body: str, mode: str) -> tuple[str, int]:
     """
     if mode not in TRANSLATION_MODES:
         raise ValueError(f"Unknown translation mode: {mode}")
-    blocks = list(_BLOCK_BLOCK.finditer(body))
+    blocks = _translation_blocks(body)
     if not blocks:
         return body, 0
-    flags = [_is_translation_block(block.group(0)) for block in blocks]
+    flags = [_is_translation_block(block[2]) for block in blocks]
     translated = sum(flags)
     if mode == "bilingual" or translated == 0:
         return body, translated
@@ -1111,9 +1221,9 @@ def apply_translation_mode(body: str, mode: str) -> tuple[str, int]:
     pieces: list[str] = []
     cursor = 0
     for index in sorted(drop):
-        block = blocks[index]
-        pieces.append(body[cursor:block.start()])
-        cursor = block.end()
+        start, end, _text = blocks[index]
+        pieces.append(body[cursor:start])
+        cursor = end
     pieces.append(body[cursor:])
     return "".join(pieces), translated
 
@@ -1210,6 +1320,7 @@ def _replace_retry(source: Path, target: Path) -> None:
 
 _IMAGE_DIGESTS: dict[tuple[str, str], str] = {}
 _IMAGE_DIGESTS_LOCK = threading.Lock()
+_IMAGE_WRITE_LOCK = threading.Lock()
 
 
 def _reuse_image(data: bytes, root: Path) -> str | None:
@@ -1235,20 +1346,89 @@ def _remember_image(data: bytes, root: Path, name: str) -> None:
 def _save_image(data: bytes, root: Path, used: set[str], stem: str) -> str | None:
     ext = _image_extension(data)
     if not ext: return None
-    reused = _reuse_image(data, root)
-    if reused:
-        return reused
-    candidate = safe_name(Path(stem).stem) + ext
-    index = 1
-    while candidate.lower() in used or candidate.lower() in {"cover.jpg", "cover.jpeg", "cover.png", "cover.gif", "cover.webp"}:
-        index += 1
-        candidate = f"{safe_name(Path(stem).stem)}-{index}{ext}"
-    used.add(candidate.lower())
-    target = root / "images" / candidate
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_bytes(data)
-    _remember_image(data, root, candidate)
-    return candidate
+    with _IMAGE_WRITE_LOCK:
+        reused = _reuse_image(data, root)
+        if reused:
+            return reused
+        candidate = safe_name(Path(stem).stem) + ext
+        index = 1
+        images_dir = root / "images"
+        while (candidate.lower() in used
+               or candidate.lower() in {"cover.jpg", "cover.jpeg", "cover.png", "cover.gif", "cover.webp"}
+               or (images_dir / candidate).exists()):
+            index += 1
+            candidate = f"{safe_name(Path(stem).stem)}-{index}{ext}"
+        used.add(candidate.lower())
+        target = images_dir / candidate
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        _remember_image(data, root, candidate)
+        return candidate
+
+
+_ASSET_HOST_SUFFIXES = (
+    "weread.qq.com",
+    "qq.com",
+    "qpic.cn",
+    "myqcloud.com",
+    "qcloud.com",
+    "gtimg.cn",
+)
+
+
+def _is_allowed_asset_url(raw: str) -> bool:
+    try:
+        parts = urlparse(raw)
+    except Exception:
+        return False
+    if parts.scheme != "https":
+        return False
+    if parts.username or parts.password:
+        return False
+    try:
+        port = parts.port
+    except ValueError:
+        return False
+    if port not in (None, 80, 443):
+        return False
+    host = (parts.hostname or "").rstrip(".").lower()
+    if not host or host == "localhost" or host.endswith((".localhost", ".local", ".internal")):
+        return False
+    web_host = (urlparse(WEB).hostname or "").rstrip(".").lower()
+    if host == web_host:
+        return True
+    if parts.scheme != "https" or port not in (None, 443):
+        return False
+    try:
+        import ipaddress
+        ipaddress.ip_address(host)
+        return False
+    except ValueError:
+        pass
+    return any(host == suffix or host.endswith("." + suffix) for suffix in _ASSET_HOST_SUFFIXES)
+
+
+def _guarded_asset_get(http: Any, url: str, *, headers: dict[str, str],
+                       timeout: tuple[float, float], stream: bool):
+    current = url
+    for _hop in range(4):
+        if not _is_allowed_asset_url(current):
+            raise RuntimeError("blocked unsafe asset URL: " + current)
+        response = http.get(current, headers=headers, timeout=timeout,
+                            stream=stream, allow_redirects=False)
+        status = getattr(response, "status_code", 0)
+        if status in (301, 302, 303, 307, 308):
+            location = (getattr(response, "headers", None) or {}).get("Location") \
+                or (getattr(response, "headers", None) or {}).get("location")
+            close = getattr(response, "close", None)
+            if callable(close):
+                close()
+            if not location:
+                return response
+            current = urljoin(current, location)
+            continue
+        return response
+    raise RuntimeError("too many redirects for asset")
 
 
 def extract_images(chapter: dict[str, Any], http: requests.Session, referer: str,
@@ -1256,13 +1436,22 @@ def extract_images(chapter: dict[str, Any], http: requests.Session, referer: str
     tar_url = chapter.get("tar")
     if not tar_url: return {}, []
     tar_url = urljoin(WEB + "/", tar_url)
+    if not _is_allowed_asset_url(tar_url):
+        print(f"[IMAGE] refusing untrusted chapter image archive URL: {tar_url}",
+              file=sys.stderr, flush=True)
+        return {}, [f"blocked-archive:{tar_url}"]
     incoming_dir = root / "incoming"
     incoming_dir.mkdir(parents=True, exist_ok=True)
     archive_path = incoming_dir / f"{safe_name(str(chapter['chapterUid']))}.archive.part"
     total = 0
     dropped_archive_images: list[str] = []
-    with http.get(tar_url, headers={"Referer": referer}, timeout=(10, 90),
-                  stream=True) as response:
+    try:
+        archive_response = _guarded_asset_get(
+            http, tar_url, headers={"Referer": referer}, timeout=(10, 90), stream=True)
+    except RuntimeError as exc:
+        print(f"[IMAGE] refusing chapter image archive: {exc}", file=sys.stderr, flush=True)
+        return {}, [f"blocked-archive:{tar_url}"]
+    with archive_response as response:
         # The image archive is an accessory, not the chapter. Any 4xx means this
         # tarball is not obtainable -- 403/404/410 are the usual "artwork gone",
         # and WeRead's own CDN answers a persistent 499 ("ERR") for some
@@ -1288,86 +1477,161 @@ def extract_images(chapter: dict[str, Any], http: requests.Session, referer: str
     archive_path.rename(archive_path.with_suffix(""))
     archive_path = archive_path.with_suffix("")
     mapped: dict[str, str] = {}
+    archive_budget = [ARCHIVE_TOTAL_LIMIT]
+    declared_total = [0]
     try:
         try:
             with zipfile.ZipFile(archive_path) as archive:
-                for info in archive.infolist():
+                infos = archive.infolist()
+                if sum(1 for i in infos if not i.is_dir()) > ARCHIVE_MAX_ENTRIES:
+                    dropped_archive_images.append("archive-entry-limit")
+                    infos = []
+                for info in infos:
                     if info.is_dir(): continue
                     entry_name = Path(info.filename).name
-                    if info.file_size > ARCHIVE_ENTRY_LIMIT:
+                    size = info.file_size
+                    if size > ARCHIVE_ENTRY_LIMIT:
                         dropped_archive_images.append("oversize %s" % entry_name)
-                        mapped[entry_name] = ""     # src="" -> 该 <img> 会被删掉
+                        mapped[entry_name] = ""
                         continue
+                    if declared_total[0] + size > ARCHIVE_TOTAL_LIMIT:
+                        dropped_archive_images.append("archive-total-oversize")
+                        break
+                    declared_total[0] += size
                     with archive.open(info) as source:
                         head = source.read(12)
                         if not _image_extension(head): continue
                         try:
                             target_name = _save_image_stream(source, head, root, used,
                                                              entry_name,
-                                                             str(chapter["chapterUid"]))
+                                                             str(chapter["chapterUid"]),
+                                                             budget=archive_budget)
                         except _OversizeImage as exc:
                             dropped_archive_images.append(
                                 "oversize %s (%s)" % (entry_name, exc))
                             mapped[entry_name] = ""
                             continue
+                        except RuntimeError:
+                            dropped_archive_images.append("archive-total-oversize")
+                            break
                         if target_name:
                             mapped[entry_name] = "../images/" + target_name
                             mapped[target_name] = "../images/" + target_name
         except zipfile.BadZipFile:
-            with tarfile.open(archive_path, mode="r:*") as archive:
-                for member in archive.getmembers():
-                    if not member.isfile(): continue
-                    entry_name = Path(member.name).name
-                    if member.size > ARCHIVE_ENTRY_LIMIT:
-                        dropped_archive_images.append("oversize %s" % entry_name)
-                        mapped[entry_name] = ""
-                        continue
-                    source = archive.extractfile(member)
-                    if not source: continue
-                    with source:
-                        head = source.read(12)
-                        if not _image_extension(head): continue
-                        try:
-                            target_name = _save_image_stream(source, head, root, used,
-                                                             entry_name,
-                                                             str(chapter["chapterUid"]))
-                        except _OversizeImage as exc:
-                            dropped_archive_images.append(
-                                "oversize %s (%s)" % (entry_name, exc))
+            class _BoundedStream:
+                def __init__(self, inner, limit):
+                    self.inner = inner
+                    self.limit = limit
+                    self.used = 0
+
+                def read(self, size=-1):
+                    if size is None or size < 0:
+                        size = self.limit - self.used + 1
+                    else:
+                        size = min(size, self.limit - self.used + 1)
+                    if size <= 0:
+                        raise RuntimeError("archive decompressed total exceeds limit")
+                    chunk = self.inner.read(size)
+                    self.used += len(chunk)
+                    if self.used > self.limit:
+                        raise RuntimeError("archive decompressed total exceeds limit")
+                    return chunk
+
+            with archive_path.open("rb") as probe:
+                magic = probe.read(8)
+            if magic.startswith(b"\x1f\x8b"):
+                import gzip
+                raw_stream = gzip.open(archive_path, "rb")
+            elif magic.startswith(b"BZh"):
+                import bz2
+                raw_stream = bz2.open(archive_path, "rb")
+            elif magic.startswith(b"\xfd7zXZ\x00"):
+                import lzma
+                raw_stream = lzma.open(archive_path, "rb")
+            else:
+                raw_stream = archive_path.open("rb")
+            with raw_stream:
+                bounded = _BoundedStream(raw_stream, ARCHIVE_TOTAL_LIMIT + 4 * 1024 * 1024)
+                archive = tarfile.open(fileobj=bounded, mode="r|")
+                try:
+                    entry_count = 0
+                    for member in archive:
+                        entry_count += 1
+                        if entry_count > ARCHIVE_MAX_ENTRIES:
+                            dropped_archive_images.append("archive-entry-limit")
+                            break
+                        if not member.isfile(): continue
+                        entry_name = Path(member.name).name
+                        size = member.size
+                        if size > ARCHIVE_ENTRY_LIMIT:
+                            dropped_archive_images.append("oversize %s" % entry_name)
                             mapped[entry_name] = ""
                             continue
-                        if target_name:
-                            mapped[entry_name] = "../images/" + target_name
-                            mapped[target_name] = "../images/" + target_name
+                        if declared_total[0] + size > ARCHIVE_TOTAL_LIMIT:
+                            dropped_archive_images.append("archive-total-oversize")
+                            break
+                        declared_total[0] += size
+                        source = archive.extractfile(member)
+                        if not source: continue
+                        with source:
+                            head = source.read(12)
+                            if not _image_extension(head): continue
+                            try:
+                                target_name = _save_image_stream(source, head, root, used,
+                                                                 entry_name,
+                                                                 str(chapter["chapterUid"]),
+                                                                 budget=archive_budget)
+                            except _OversizeImage as exc:
+                                dropped_archive_images.append(
+                                    "oversize %s (%s)" % (entry_name, exc))
+                                mapped[entry_name] = ""
+                                continue
+                            except RuntimeError:
+                                dropped_archive_images.append("archive-total-oversize")
+                                break
+                            if target_name:
+                                mapped[entry_name] = "../images/" + target_name
+                                mapped[target_name] = "../images/" + target_name
+                except RuntimeError:
+                    dropped_archive_images.append("archive-total-oversize")
+                except (tarfile.TarError, OSError, EOFError):
+                    dropped_archive_images.append("archive-unreadable")
     finally:
         _unlink_quietly(archive_path)
     return mapped, dropped_archive_images
 
-
 def _save_image_stream(source: Any, head: bytes, root: Path,
-                       used: set[str], stem: str, namespace: str) -> str | None:
+                       used: set[str], stem: str, namespace: str,
+                       budget: list[int] | None = None) -> str | None:
     ext = _image_extension(head)
     if not ext: return None
     # 整张读进内存（上限 16 MiB）才能按内容去重；之前是流式写盘，
     # 同一张图换个章节号就会再存一份。
     data = head + source.read(IMAGE_LIMIT)
+    if budget is not None:
+        budget[0] -= len(data)
+        if budget[0] < 0:
+            raise RuntimeError("archive decompressed data exceeds total limit")
     if len(data) > IMAGE_LIMIT:
         raise _OversizeImage("%.1f MiB" % (len(data) / 1048576.0))
-    reused = _reuse_image(data, root)
-    if reused:
-        return reused
-    candidate = safe_name(namespace + "-" + Path(stem).stem) + ext
-    suffix = 1
-    reserved = {"cover.jpg", "cover.jpeg", "cover.png", "cover.gif", "cover.webp"}
-    while candidate.lower() in used or candidate.lower() in reserved:
-        suffix += 1
-        candidate = f"{safe_name(namespace)}-{safe_name(Path(stem).stem)}-{suffix}{ext}"
-    used.add(candidate.lower())
-    target = root / "images" / candidate
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_bytes(data)
-    _remember_image(data, root, candidate)
-    return candidate
+    with _IMAGE_WRITE_LOCK:
+        reused = _reuse_image(data, root)
+        if reused:
+            return reused
+        candidate = safe_name(namespace + "-" + Path(stem).stem) + ext
+        suffix = 1
+        reserved = {"cover.jpg", "cover.jpeg", "cover.png", "cover.gif", "cover.webp"}
+        images_dir = root / "images"
+        while (candidate.lower() in used or candidate.lower() in reserved
+               or (images_dir / candidate).exists()):
+            suffix += 1
+            candidate = f"{safe_name(namespace)}-{safe_name(Path(stem).stem)}-{suffix}{ext}"
+        used.add(candidate.lower())
+        target = images_dir / candidate
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        _remember_image(data, root, candidate)
+        return candidate
 
 
 def download_remote_images(xhtml: str, http: requests.Session,
@@ -1410,7 +1674,16 @@ def download_remote_images(xhtml: str, http: requests.Session,
                 reported_dead.add(url)
                 dropped.append(f"cached-dead {url}")
             return 'src=""' if _is_note_img(match) else ""
-        response = http.get(url, headers={"Referer": referer}, timeout=(10, 45), stream=True)
+        if not _is_allowed_asset_url(url):
+            dropped.append(f"blocked-url {url}")
+            print(f"[IMAGE] refusing untrusted image URL: {url}", file=sys.stderr, flush=True)
+            return 'src=""' if _is_note_img(match) else ""
+        try:
+            response = _guarded_asset_get(
+                http, url, headers={"Referer": referer}, timeout=(10, 45), stream=True)
+        except RuntimeError:
+            dropped.append(f"blocked-url {url}")
+            return 'src=""' if _is_note_img(match) else ""
         # A missing or unreadable image must not cost the reader the chapter.
         # Some catalogue entries reference artwork that no longer exists
         # server-side (a 404 on every chapter of 盗墓笔记 25079310), and raising
@@ -1460,23 +1733,25 @@ def download_remote_images(xhtml: str, http: requests.Session,
                   file=sys.stderr, flush=True)
             return ""
         # 正文 URL 和图片包里常常是同一张图：按内容复用已经落盘的那份。
-        reused = _reuse_image(data, root)
-        if reused:
-            _unlink_quietly(image_path)
-            href = "../images/" + reused
-            url_to_href[url] = href
-            mapping[Path(url.split("?", 1)[0]).name] = href
-            return match.group(1) + match.group(2) + href + match.group(4)
-        base = filename + ext
-        suffix = 1
-        while base.lower() in used:
-            suffix += 1
-            base = f"{filename}-{suffix}{ext}"
-        used.add(base.lower())
-        final_path = root / "images" / base
-        final_path.parent.mkdir(parents=True, exist_ok=True)
-        _replace_retry(image_path, final_path)
-        _remember_image(data, root, base)
+        with _IMAGE_WRITE_LOCK:
+            reused = _reuse_image(data, root)
+            if reused:
+                _unlink_quietly(image_path)
+                href = "../images/" + reused
+                url_to_href[url] = href
+                mapping[Path(url.split("?", 1)[0]).name] = href
+                return match.group(1) + match.group(2) + href + match.group(4)
+            base = filename + ext
+            suffix = 1
+            images_dir = root / "images"
+            while base.lower() in used or (images_dir / base).exists():
+                suffix += 1
+                base = f"{filename}-{suffix}{ext}"
+            used.add(base.lower())
+            final_path = images_dir / base
+            final_path.parent.mkdir(parents=True, exist_ok=True)
+            _replace_retry(image_path, final_path)
+            _remember_image(data, root, base)
         href = "../images/" + base
         url_to_href[url] = href
         mapping[Path(url.split("?", 1)[0]).name] = href
@@ -2676,8 +2951,11 @@ def export_book(book_id: str, output: Path, settings: dict[str, Any], jobs: int 
         # 先取 t9_ 高清变体，取不到再回退原 URL（issue #95）。两个都失败才放弃
         # 封面；取到但不是图片的响应不算成功，继续下一个候选。
         for url in dict.fromkeys((hd_cover_url(book["cover"]), book["cover"])):
+            if not _is_allowed_asset_url(url):
+                continue
             try:
-                response = api.http.get(url, timeout=(10, 30), stream=True)
+                response = _guarded_asset_get(
+                    api.http, url, headers={}, timeout=(10, 30), stream=True)
                 response.raise_for_status()
                 with cover_path.open("wb") as target:
                     total = 0
@@ -2689,7 +2967,8 @@ def export_book(book_id: str, output: Path, settings: dict[str, Any], jobs: int 
                 if _cover_extension(cover_path.read_bytes()[:12]):
                     break
                 cover_path.unlink(missing_ok=True)
-            except requests.RequestException:
+            except (requests.RequestException, RuntimeError):
+                cover_path.unlink(missing_ok=True)
                 continue
         if not cover_path.is_file():
             cover_path = None
@@ -2737,8 +3016,12 @@ def export_book(book_id: str, output: Path, settings: dict[str, Any], jobs: int 
         bodies_dir = workspace / "appendix-bodies"
         bodies_dir.mkdir(parents=True, exist_ok=True)
         appendix_bodies = {}
+        bodies_root = bodies_dir.resolve()
         for uid, rewritten in rewritten_bodies:
-            body_copy = bodies_dir / ("chapter-%s.body" % uid)
+            safe_uid = safe_name(str(uid))
+            body_copy = bodies_dir / ("chapter-%s.body" % safe_uid)
+            if body_copy.resolve().parent != bodies_root:
+                raise RuntimeError("unsafe appendix body path")
             atomic_text(body_copy, rewritten)
             appendix_bodies[uid] = body_copy
         appendix_arg = (appendix_files, appendix_bodies)
@@ -2891,7 +3174,10 @@ def serve_forever() -> int:
         if command == "quit":
             emit({"id": request_id, "event": "end", "code": 0})
             break
-        argv = service_argv(command, request.get("args") or {})
+        try:
+            argv = service_argv(command, request.get("args") or {})
+        except Exception:
+            argv = None
         if argv is None:
             emit({"id": request_id, "event": "end", "code": 2,
                   "detail": "unknown command %r" % command})

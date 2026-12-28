@@ -79,6 +79,8 @@ scratch = Path(tempfile.mkdtemp(prefix="weread-frozen-"))
 assert not (scratch / "WeReadDesktop" / "weread-live-settings.lua").exists()
 
 env = dict(os.environ)
+env.pop("WEREAD_PRIVATE", None)
+env["HOME"] = str(scratch)
 env["LOCALAPPDATA"] = str(scratch)
 
 proc = subprocess.Popen([str(EXE)], env=env,
@@ -105,11 +107,11 @@ try:
     if wizard:
         print("RUNTIME: PASS -- the wizard opened with no credential file present")
         result = 0
-    elif proc.poll() is not None and n_other > 0:
+    elif proc.poll() == 0 and n_other > 0:
         print("RUNTIME: SKIP -- another instance holds the single-instance guard,")
         print("         so this process exited before it could show anything.")
         print("         Close WeReadDownloader and re-run to get a real answer.")
-        result = 0
+        result = 2
     else:
         print("RUNTIME: FAIL -- no wizard window")
         print("  own windows:", seen)
