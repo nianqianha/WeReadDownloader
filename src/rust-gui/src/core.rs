@@ -32,8 +32,35 @@ pub fn private_dir() -> PathBuf {
     base.join("WeReadDesktop")
 }
 
-pub fn output_dir() -> PathBuf {
+pub fn default_output_dir() -> PathBuf {
     private_dir().join("exports")
+}
+
+pub fn output_dir() -> PathBuf {
+    default_output_dir()
+}
+
+pub fn normalize_output_dir_input(raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        return Err("请填写下载目录路径。".into());
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err("路径里不能包含换行或控制字符。".into());
+    }
+    let path = PathBuf::from(trimmed);
+    if !path.is_absolute() {
+        return Err("请填写完整路径（例如 D:\\WeReadExport）。".into());
+    }
+    Ok(path)
+}
+
+pub fn output_dir_from_prefs(prefs: &Map<String, Value>) -> PathBuf {
+    prefs
+        .get("output_dir")
+        .and_then(|v| v.as_str())
+        .and_then(|raw| normalize_output_dir_input(raw).ok())
+        .unwrap_or_else(default_output_dir)
 }
 
 pub fn log_dir() -> PathBuf {
@@ -694,6 +721,23 @@ mod tests {
         fs::write(&path, "not json").unwrap();
         assert!(load_ui_prefs_from(&path).is_empty());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn output_dir_pref_requires_absolute_and_falls_back() {
+        let mut prefs = Map::new();
+        assert_eq!(output_dir_from_prefs(&prefs), default_output_dir());
+        prefs.insert("output_dir".into(), Value::String("relative/path".into()));
+        assert_eq!(output_dir_from_prefs(&prefs), default_output_dir());
+        let abs = env::temp_dir().join("weread-out-test");
+        prefs.insert(
+            "output_dir".into(),
+            Value::String(format!("  \"{}\"  ", abs.display())),
+        );
+        assert_eq!(output_dir_from_prefs(&prefs), abs);
+        assert!(normalize_output_dir_input("").is_err());
+        assert!(normalize_output_dir_input("relative").is_err());
+        assert!(normalize_output_dir_input("C:\\bad\npath").is_err());
     }
 
     #[test]

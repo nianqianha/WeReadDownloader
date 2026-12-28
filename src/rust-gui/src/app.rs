@@ -12,7 +12,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 // 原始绿白配色（用户指定的截图颜色）：冷灰白底 + 唯一森林绿主色；不再用天蓝。
 const BG: Color32 = Color32::from_rgb(0xF0, 0xF2, 0xF5);
@@ -44,6 +44,8 @@ const SIDE_LABEL: Color32 = Color32::from_rgb(0x87, 0x93, 0xA2);
 const SIDE_ICON_ON: Color32 = Color32::from_rgb(0x4A, 0x9E, 0x77);
 
 const RESULTS_PER_PAGE: usize = 6;
+const AUTH_RECHECK_INTERVAL: Duration = Duration::from_secs(300);
+const AUTH_RECHECK_BUSY_DELAY: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Page {
@@ -88,7 +90,9 @@ enum Modal {
     None,
     Login,
     Queue,
+    QueueFailed { message: String },
     Notice { title: String, message: String },
+    OutputDir,
     DeleteExports { rows: Vec<ExportRow> },
     DeleteThoughts { name: String, path: PathBuf },
     Logout,
@@ -112,6 +116,7 @@ pub struct App {
     auth_text: String,
     auth_ok: bool,
     silent_auth_pending: bool,
+    auth_recheck_at: Instant,
 
     search_query: String,
     results: Vec<BookRow>,
@@ -131,6 +136,7 @@ pub struct App {
     queue_current: Option<BookRow>,
     queue_pause_requested: bool,
     queue_results: Vec<(String, bool, String)>,
+    queue_failed: Vec<BookRow>,
 
     next_job: u64,
     jobs: HashMap<u64, JobMeta>,
@@ -167,6 +173,9 @@ pub struct App {
 
     exports: Vec<ExportRow>,
     exports_dirty: bool,
+    output_dir: PathBuf,
+    output_dir_input: String,
+    output_dir_error: String,
 
     modal: Modal,
     login_qr: Option<egui::TextureHandle>,
@@ -192,6 +201,7 @@ impl App {
         let waker: service::Waker = Arc::new(move || ctx.request_repaint());
         let (backend, rx) = service::create_backend(waker);
         let prefs = core::load_ui_prefs();
+        let output_dir = core::output_dir_from_prefs(&prefs);
         let annotation_mode = match prefs.get("annotation_mode").and_then(|v| v.as_str()) {
             Some(v) if ["注释和想法", "注释", "想法", "纯正文"].contains(&v) => {
                 v.to_string()
@@ -227,6 +237,7 @@ impl App {
             auth_text: "尚未检查".to_string(),
             auth_ok: false,
             silent_auth_pending: false,
+            auth_recheck_at: Instant::now() + AUTH_RECHECK_INTERVAL,
             search_query: String::new(),
             results: Vec::new(),
             search_done: false,
@@ -243,6 +254,7 @@ impl App {
             queue_current: None,
             queue_pause_requested: false,
             queue_results: Vec::new(),
+            queue_failed: Vec::new(),
             next_job: 1,
             jobs: HashMap::new(),
             current_export_job: None,
@@ -273,6 +285,9 @@ impl App {
             creds_error: String::new(),
             exports: Vec::new(),
             exports_dirty: true,
+            output_dir,
+            output_dir_input: String::new(),
+            output_dir_error: String::new(),
             modal: Modal::None,
             login_qr: None,
             login_status: String::new(),
@@ -390,6 +405,32 @@ impl App {
         self.last_failure_status = None;
         self.set_status("正在检查登录状态…");
         self.start_service(JobAction::Auth, "auth", serde_json::json!({}), "", "");
+    }
+
+    fn maybe_periodic_auth_check(&mut self, ctx: &egui::Context) {
+        if !self.creds_ok {
+            return;
+        }
+        let now = Instant::now();
+        if self.jobs.values().any(|j| j.action == JobAction::Auth) {
+            ctx.request_repaint_after(AUTH_RECHECK_INTERVAL);
+            return;
+        }
+        if now >= self.auth_recheck_at {
+            if self.queue_running || self.current_export_job.is_some() {
+                self.auth_recheck_at = now + AUTH_RECHECK_BUSY_DELAY;
+            } else {
+                self.silent_auth_pending = true;
+                self.auth_text = "检查中…".to_string();
+                self.start_service(JobAction::Auth, "auth", serde_json::json!({}), "", "");
+                self.auth_recheck_at = now + AUTH_RECHECK_INTERVAL;
+            }
+        }
+        let wait = self
+            .auth_recheck_at
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_secs(1));
+        ctx.request_repaint_after(wait);
     }
 
     fn start_search(&mut self) {
@@ -512,7 +553,7 @@ impl App {
         }
         let Some(args) = service::export_args(
             &book.book_id,
-            &core::output_dir(),
+            &self.output_dir,
             &self.annotation_mode,
             &self.translation_mode,
             self.underline_marks,
@@ -753,6 +794,7 @@ impl App {
                 };
                 self.auth_text = "登录有效".into();
                 self.auth_ok = true;
+                self.auth_recheck_at = Instant::now() + AUTH_RECHECK_INTERVAL;
                 self.set_status(format!("登录成功{who}。现在可以搜索书籍了。"));
             }
             LoginEvent::Failed(msg) => {
@@ -766,7 +808,8 @@ impl App {
     fn handle_line(&mut self, job: u64, line: &str, ctx: &egui::Context) {
         let action = self.jobs.get(&job).map(|m| m.action);
         if let Some(artifact) = line.strip_prefix("DONE ") {
-            if let Some(safe) = contained_export_path(Path::new(artifact.trim())) {
+            if let Some(safe) = contained_export_path(Path::new(artifact.trim()), &self.output_dir)
+            {
                 self.last_artifact = Some(safe);
             }
         }
@@ -911,6 +954,7 @@ impl App {
                     }
                 }
                 self.silent_auth_pending = false;
+                self.auth_recheck_at = Instant::now() + AUTH_RECHECK_INTERVAL;
             }
             JobAction::Search => {
                 self.search_done = true;
@@ -971,9 +1015,9 @@ impl App {
                         if let Some(path) = self
                             .last_artifact
                             .clone()
-                            .and_then(|p| contained_export_path(&p))
+                            .and_then(|p| contained_export_path(&p, &self.output_dir))
                         {
-                            reveal_in_explorer(Some(&path));
+                            reveal_in_explorer(Some(&path), &self.output_dir);
                         }
                     }
                 } else if self.queue_pause_requested && self.queue_running {
@@ -1013,6 +1057,9 @@ impl App {
                                 }
                             })
                         };
+                        if !success {
+                            self.queue_failed.push(current.clone());
+                        }
                         self.queue_results
                             .push((current.title.clone(), success, reason));
                         if self.queue.is_empty() {
@@ -1036,10 +1083,10 @@ impl App {
                                     self.queue_results.len() - failed.len(),
                                     failed.len()
                                 ));
-                                self.modal = Modal::Notice {
-                                    title: "队列结束（部分未完成）".into(),
+                                self.queue = std::mem::take(&mut self.queue_failed);
+                                self.modal = Modal::QueueFailed {
                                     message: format!(
-                                        "成功 {} 本，未完成 {} 本。\n\n{}",
+                                        "成功 {} 本，未完成 {} 本。\n\n{}\n\n未完成的书已放回队列，点「重试失败项」会复用已有章节继续。",
                                         self.queue_results.len() - failed.len(),
                                         failed.len(),
                                         details
@@ -1053,9 +1100,9 @@ impl App {
                                     if let Some(path) = self
                                         .last_artifact
                                         .clone()
-                                        .and_then(|p| contained_export_path(&p))
+                                        .and_then(|p| contained_export_path(&p, &self.output_dir))
                                     {
-                                        reveal_in_explorer(Some(&path));
+                                        reveal_in_explorer(Some(&path), &self.output_dir);
                                     }
                                 }
                             }
@@ -1225,7 +1272,7 @@ impl App {
             self.exports_dirty = true;
         }
         if self.exports_dirty && matches!(page, Page::Shelf | Page::Storage) {
-            self.exports = scan_exports();
+            self.exports = scan_exports(&self.output_dir);
             self.exports_dirty = false;
         }
     }
@@ -1795,7 +1842,7 @@ impl App {
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.add(quiet_button("打开下载目录", 128.0, 32.0)).clicked() {
-                    reveal_in_explorer(None);
+                    reveal_in_explorer(None, &self.output_dir);
                 }
                 ui.add_space(8.0);
                 if ui.add(quiet_button("查看技术日志", 118.0, 32.0)).clicked() {
@@ -1899,7 +1946,7 @@ impl App {
     fn shelf_page(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
         page_header(ui, "我的书架");
         if self.exports_dirty {
-            self.exports = scan_exports();
+            self.exports = scan_exports(&self.output_dir);
             self.exports_dirty = false;
         }
         egui::ScrollArea::vertical()
@@ -2294,7 +2341,7 @@ impl App {
 
     fn storage_page(&mut self, ui: &mut egui::Ui) {
         if self.exports_dirty {
-            self.exports = scan_exports();
+            self.exports = scan_exports(&self.output_dir);
             self.exports_dirty = false;
         }
         page_header(ui, "存储占用");
@@ -2391,7 +2438,30 @@ impl App {
                             reveal_dir(&path);
                         }
                     };
-                    folder_row(ui, "下载目录", core::output_dir(), true);
+                    ui.label(RichText::new("下载目录").color(INK).size(13.0).strong());
+                    ui.label(
+                        RichText::new(self.output_dir.to_string_lossy().to_string())
+                            .color(FAINT)
+                            .size(11.0)
+                            .monospace(),
+                    );
+                    ui.label(
+                        RichText::new("只影响之后的新下载；已有文件留在原处。")
+                            .color(FAINT)
+                            .size(11.0),
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui.add(quiet_button("打开文件夹", 110.0, 34.0)).clicked() {
+                            reveal_dir(&self.output_dir);
+                        }
+                        ui.add_space(8.0);
+                        if ui.add(quiet_button("更改目录", 110.0, 34.0)).clicked() {
+                            self.output_dir_input = self.output_dir.to_string_lossy().to_string();
+                            self.output_dir_error.clear();
+                            self.modal = Modal::OutputDir;
+                        }
+                    });
                     ui.add_space(12.0);
                     folder_row(ui, "技术日志", core::log_dir(), true);
                     ui.add_space(14.0);
@@ -2915,6 +2985,7 @@ impl App {
                         self.queue.clear();
                         self.queue_paused = false;
                         self.queue_results.clear();
+                        self.queue_failed.clear();
                         self.set_status("队列已清空。");
                         self.modal = Modal::None;
                     }
@@ -2956,6 +3027,179 @@ impl App {
                     self.modal = Modal::None;
                 } else {
                     self.modal = Modal::Queue;
+                }
+            }
+            Modal::QueueFailed { message } => {
+                let mut close = false;
+                let mut retry = false;
+                let title = "队列结束（部分未完成）";
+                let (accent, tint, icon) = notice_theme(title, &message);
+                egui::Window::new(title)
+                    .title_bar(false)
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                    .default_width(520.0)
+                    .frame(dialog_frame())
+                    .order(egui::Order::Foreground)
+                    .show(ctx, |ui| {
+                        ui.set_max_width(480.0);
+                        ui.horizontal(|ui| {
+                            let (rect, _) =
+                                ui.allocate_exact_size(Vec2::new(42.0, 42.0), egui::Sense::hover());
+                            ui.painter().circle_filled(rect.center(), 20.0, tint);
+                            ui.painter().circle_stroke(
+                                rect.center(),
+                                20.0,
+                                Stroke::new(1.0, accent),
+                            );
+                            ui.painter().text(
+                                rect.center(),
+                                Align2::CENTER_CENTER,
+                                icon,
+                                FontId::proportional(20.0),
+                                accent,
+                            );
+                            ui.add_space(8.0);
+                            ui.vertical(|ui| {
+                                ui.add_space(3.0);
+                                ui.label(RichText::new(title).color(INK).size(18.0).strong());
+                            });
+                        });
+                        ui.add_space(12.0);
+                        ui.label(RichText::new(&message).color(MUTED).size(13.0));
+                        ui.add_space(14.0);
+                        hairline(ui, HAIRLINE_SOFT);
+                        ui.add_space(10.0);
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(ui.available_width(), 36.0),
+                            Layout::right_to_left(Align::Center),
+                            |ui| {
+                                if primary_button(
+                                    ui,
+                                    "重试失败项",
+                                    124.0,
+                                    36.0,
+                                    !self.queue.is_empty(),
+                                )
+                                .clicked()
+                                {
+                                    retry = true;
+                                }
+                                ui.add_space(8.0);
+                                if ui.add(quiet_button("关闭", 80.0, 34.0)).clicked() {
+                                    close = true;
+                                }
+                            },
+                        );
+                    });
+                if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    close = true;
+                }
+                if retry {
+                    if self.queue.is_empty() {
+                        self.set_status("队列是空的，没有可以重试的书。");
+                        self.modal = Modal::None;
+                    } else if self.jobs.values().any(|j| j.action == JobAction::Export) {
+                        self.set_status("当前有下载任务正在运行，请稍后再试。");
+                        self.modal = Modal::QueueFailed { message };
+                    } else {
+                        self.start_queue(ctx);
+                        self.modal = Modal::None;
+                    }
+                } else if !close {
+                    self.modal = Modal::QueueFailed { message };
+                }
+            }
+            Modal::OutputDir => {
+                let mut close = false;
+                let mut save = false;
+                let mut reset = false;
+                egui::Window::new("下载目录")
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                    .default_width(560.0)
+                    .frame(dialog_frame())
+                    .order(egui::Order::Foreground)
+                    .show(ctx, |ui| {
+                        ui.label(
+                            RichText::new("新下载的 EPUB 会保存到这个目录；已有文件不会移动。")
+                                .color(MUTED)
+                                .size(12.0),
+                        );
+                        ui.add_space(8.0);
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.output_dir_input)
+                                .hint_text("例如 D:\\WeReadExport")
+                                .desired_width(ui.available_width().min(520.0)),
+                        );
+                        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            save = true;
+                        }
+                        if !self.output_dir_error.is_empty() {
+                            ui.add_space(6.0);
+                            ui.label(RichText::new(&self.output_dir_error).color(RED).size(12.0));
+                        }
+                        ui.add_space(14.0);
+                        hairline(ui, HAIRLINE_SOFT);
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            if ui.add(quiet_button("恢复默认", 96.0, 34.0)).clicked() {
+                                reset = true;
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if primary_button(ui, "保存", 84.0, 34.0, true).clicked() {
+                                    save = true;
+                                }
+                                ui.add_space(8.0);
+                                if ui.add(quiet_button("取消", 80.0, 34.0)).clicked() {
+                                    close = true;
+                                }
+                            });
+                        });
+                    });
+                if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    close = true;
+                }
+                if save {
+                    let result = core::normalize_output_dir_input(&self.output_dir_input)
+                        .and_then(|path| prepare_output_dir(&path).map(|_| path));
+                    match result {
+                        Ok(path) => {
+                            self.save_pref(
+                                "output_dir",
+                                Value::String(path.to_string_lossy().to_string()),
+                            );
+                            self.output_dir = path;
+                            self.exports.clear();
+                            self.exports_dirty = true;
+                            self.output_dir_error.clear();
+                            self.set_status(format!(
+                                "下载目录已改为：{}（只影响之后的新下载）",
+                                self.output_dir.display()
+                            ));
+                            self.modal = Modal::None;
+                        }
+                        Err(e) => {
+                            self.output_dir_error = e;
+                            self.modal = Modal::OutputDir;
+                        }
+                    }
+                } else if reset {
+                    self.prefs.remove("output_dir");
+                    core::save_ui_prefs(&self.prefs);
+                    self.output_dir = core::default_output_dir();
+                    self.exports.clear();
+                    self.exports_dirty = true;
+                    self.output_dir_input = self.output_dir.to_string_lossy().to_string();
+                    self.output_dir_error.clear();
+                    self.set_status(format!("下载目录已恢复默认：{}", self.output_dir.display()));
+                    self.modal = Modal::None;
+                } else if close {
+                    self.modal = Modal::None;
+                } else {
+                    self.modal = Modal::OutputDir;
                 }
             }
             Modal::Notice { title, message } => {
@@ -3080,7 +3324,8 @@ impl App {
                     let mut removed: Vec<String> = Vec::new();
                     let mut failed = 0usize;
                     for row in &rows {
-                        let Some(target) = contained_export_path(&row.path) else {
+                        let Some(target) = contained_export_path(&row.path, &self.output_dir)
+                        else {
                             failed += 1;
                             self.persist_line(
                                 0,
@@ -3110,7 +3355,7 @@ impl App {
                         );
                     }
                     self.exports_dirty = true;
-                    self.exports = scan_exports();
+                    self.exports = scan_exports(&self.output_dir);
                     if failed > 0 {
                         self.set_status(format!(
                             "已删除 {} 项，{} 项删除失败（可能仍被占用），详见技术日志。",
@@ -3181,7 +3426,7 @@ impl App {
                 if confirm {
                     let mut removed = 0usize;
                     let mut total = 0u64;
-                    let Some(safe_dir) = contained_export_path(&path) else {
+                    let Some(safe_dir) = contained_export_path(&path, &self.output_dir) else {
                         self.persist_line(0, "[DELETE_FAILED] thoughts path outside exports");
                         self.modal = Modal::None;
                         return;
@@ -3219,7 +3464,7 @@ impl App {
                         total as f64 / 1_048_576.0
                     ));
                     self.exports_dirty = true;
-                    self.exports = scan_exports();
+                    self.exports = scan_exports(&self.output_dir);
                     self.modal = Modal::None;
                 } else if !close {
                     self.modal = Modal::DeleteThoughts { name, path };
@@ -3395,6 +3640,7 @@ impl App {
         self.queue_paused = false;
         self.queue_pause_requested = false;
         self.queue_results.clear();
+        self.queue_failed.clear();
         self.continue_queue(ctx);
     }
 
@@ -3466,6 +3712,7 @@ impl App {
             ),
         );
         let root = PathBuf::from(r"C:\Users\Public\WeReadDemo");
+        let output_dir = root.join("exports");
         let cover = |title: &str, rgb: [u8; 3]| {
             let img = egui::ColorImage::new(
                 [72, 96],
@@ -3507,6 +3754,7 @@ impl App {
             auth_text: "登录有效".to_string(),
             auth_ok: true,
             silent_auth_pending: false,
+            auth_recheck_at: Instant::now() + AUTH_RECHECK_INTERVAL,
             search_query: "示例关键词".to_string(),
             results: books.clone(),
             search_done: true,
@@ -3523,6 +3771,7 @@ impl App {
             queue_current: None,
             queue_pause_requested: false,
             queue_results: Vec::new(),
+            queue_failed: Vec::new(),
             next_job: 1,
             jobs: HashMap::new(),
             current_export_job: None,
@@ -3553,6 +3802,9 @@ impl App {
             creds_error: String::new(),
             exports,
             exports_dirty: false,
+            output_dir,
+            output_dir_input: String::new(),
+            output_dir_error: String::new(),
             modal: Modal::None,
             login_qr: None,
             login_status: String::new(),
@@ -3572,6 +3824,7 @@ impl App {
     pub fn paint(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         self.drain_events(&ctx);
+        self.maybe_periodic_auth_check(&ctx);
         egui::Panel::left("sidebar")
             .exact_size(216.0)
             .show_separator_line(false)
@@ -4216,8 +4469,8 @@ fn fmt_time(t: SystemTime) -> String {
     dt.format("%Y-%m-%d %H:%M").to_string()
 }
 
-fn contained_export_path(path: &Path) -> Option<PathBuf> {
-    let root = fs::canonicalize(core::output_dir()).ok()?;
+fn contained_export_path(path: &Path, output_root: &Path) -> Option<PathBuf> {
+    let root = fs::canonicalize(output_root).ok()?;
     let meta = fs::symlink_metadata(path).ok()?;
     if meta.file_type().is_symlink() {
         return None;
@@ -4228,6 +4481,17 @@ fn contained_export_path(path: &Path) -> Option<PathBuf> {
     } else {
         None
     }
+}
+
+fn prepare_output_dir(path: &Path) -> Result<(), String> {
+    if path.exists() && !path.is_dir() {
+        return Err("这个路径不是文件夹，请换一个目录。".into());
+    }
+    fs::create_dir_all(path).map_err(|e| format!("无法创建或访问该目录：{e}"))?;
+    if !path.is_dir() {
+        return Err("这个路径不是文件夹，请换一个目录。".into());
+    }
+    Ok(())
 }
 
 fn contained_qr_path(path: &Path) -> Option<PathBuf> {
@@ -4302,10 +4566,10 @@ fn dir_size_walk(path: &Path, depth: u8, budget: &mut u32) -> u64 {
     total
 }
 
-fn scan_exports() -> Vec<ExportRow> {
-    let root = core::output_dir();
+fn scan_exports(output_root: &Path) -> Vec<ExportRow> {
+    let root = output_root;
     let mut rows = Vec::new();
-    let Ok(entries) = fs::read_dir(&root) else {
+    let Ok(entries) = fs::read_dir(root) else {
         return rows;
     };
     for entry in entries.flatten() {
@@ -4697,7 +4961,7 @@ fn clean_worker_text(raw: &str, max_chars: usize) -> String {
     out.trim().to_string()
 }
 
-pub fn reveal_in_explorer(file: Option<&Path>) {
+pub fn reveal_in_explorer(file: Option<&Path>, fallback_dir: &Path) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -4718,12 +4982,12 @@ pub fn reveal_in_explorer(file: Option<&Path>) {
                 }
             }
         }
-        reveal_dir(&core::output_dir());
+        reveal_dir(fallback_dir);
     }
     #[cfg(not(windows))]
     {
         let _ = file;
-        reveal_dir(&core::output_dir());
+        reveal_dir(fallback_dir);
     }
 }
 
@@ -4928,5 +5192,98 @@ mod tests {
                 "raw markdown {marker:?} leaked: {text}"
             );
         }
+    }
+
+    fn render_app_frames(app: &mut App, ctx: &egui::Context) -> String {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1120.0, 720.0),
+            )),
+            ..Default::default()
+        };
+        let mut first = ctx.run_ui(raw.clone(), |ui| app.paint(ui));
+        first.textures_delta.clear();
+        let mut full = ctx.run_ui(raw, |ui| app.paint(ui));
+        full.textures_delta.clear();
+        let mut text = String::new();
+        for cs in &full.shapes {
+            collect_shape_text(&cs.shape, &mut text);
+        }
+        text
+    }
+
+    #[test]
+    fn queue_failed_dialog_renders_retry_and_close() {
+        let ctx = egui::Context::default();
+        let mut app = App::demo_app(&ctx, Page::Workshop);
+        app.modal = Modal::QueueFailed {
+            message: "成功 1 本，未完成 1 本。\n\n长夜行记：网络超时\n\n未完成的书已放回队列，点「重试失败项」会复用已有章节继续。".into(),
+        };
+        let text = render_app_frames(&mut app, &ctx);
+        assert!(text.contains("队列结束（部分未完成）"), "{text}");
+        assert!(text.contains("重试失败项"), "{text}");
+        assert!(text.contains("关闭"), "{text}");
+        assert!(
+            text.contains("长夜行记") && text.contains("网络超时"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn output_dir_dialog_renders_path_actions() {
+        let ctx = egui::Context::default();
+        let mut app = App::demo_app(&ctx, Page::Settings);
+        app.output_dir_input = r"D:\WeReadExport".into();
+        app.modal = Modal::OutputDir;
+        let text = render_app_frames(&mut app, &ctx);
+        assert!(text.contains("新下载的 EPUB 会保存到这个目录"), "{text}");
+        assert!(text.contains("恢复默认"), "{text}");
+        assert!(text.contains("保存") && text.contains("取消"), "{text}");
+    }
+
+    #[test]
+    fn periodic_auth_check_runs_silently_only_when_idle() {
+        let ctx = egui::Context::default();
+        let mut app = App::demo_app(&ctx, Page::Workshop);
+        let status_before = app.status.clone();
+        app.auth_recheck_at = Instant::now() - Duration::from_secs(1);
+        app.maybe_periodic_auth_check(&ctx);
+        assert!(app.silent_auth_pending);
+        assert_eq!(app.auth_text, "检查中…");
+        assert_eq!(app.status, status_before);
+        assert!(app.jobs.values().any(|j| j.action == JobAction::Auth));
+        assert!(app.auth_recheck_at > Instant::now());
+
+        let mut busy = App::demo_app(&ctx, Page::Workshop);
+        busy.queue_running = true;
+        busy.auth_recheck_at = Instant::now() - Duration::from_secs(1);
+        busy.maybe_periodic_auth_check(&ctx);
+        assert!(!busy.jobs.values().any(|j| j.action == JobAction::Auth));
+        assert!(busy.auth_recheck_at > Instant::now());
+    }
+
+    #[test]
+    fn settings_page_offers_output_dir_change() {
+        let ctx = egui::Context::default();
+        let mut app = App::demo_app(&ctx, Page::Settings);
+        let text = render_app_frames(&mut app, &ctx);
+        assert!(text.contains("下载目录"), "{text}");
+        assert!(text.contains("更改目录"), "{text}");
+        assert!(text.contains("只影响之后的新下载"), "{text}");
+    }
+
+    #[test]
+    fn prepare_output_dir_creates_nested_and_rejects_file() {
+        let root =
+            std::env::temp_dir().join(format!("weread-output-dir-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let nested = root.join("nested").join("exports");
+        assert!(prepare_output_dir(&nested).is_ok());
+        assert!(nested.is_dir());
+        let file = root.join("not-a-dir");
+        fs::write(&file, b"x").unwrap();
+        assert!(prepare_output_dir(&file).is_err());
+        let _ = fs::remove_dir_all(&root);
     }
 }
