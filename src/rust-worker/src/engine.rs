@@ -1233,7 +1233,8 @@ fn process_started_at(pid: i64) -> Option<f64> {
         return None;
     }
     let mut buf = [0u8; 1024];
-    // PROC_PIDTBSDINFO = 3; struct proc_bsdinfo::pbi_start_tvsec is at offset 40.
+    // PROC_PIDTBSDINFO = 3; struct proc_bsdinfo::pbi_start_tvsec is at offset 120,
+    // followed by pbi_start_tvusec at offset 124.
     let rc = unsafe {
         proc_pidinfo(
             pid as i32,
@@ -1246,8 +1247,8 @@ fn process_started_at(pid: i64) -> Option<f64> {
     if rc <= 0 {
         return None;
     }
-    let sec = u64::from_le_bytes(buf[40..48].try_into().ok()?);
-    let usec = u32::from_le_bytes(buf[48..52].try_into().ok()?);
+    let sec = u64::from_le_bytes(buf[120..128].try_into().ok()?);
+    let usec = u32::from_le_bytes(buf[124..128].try_into().ok()?);
     Some(sec as f64 + usec as f64 / 1_000_000.0)
 }
 
