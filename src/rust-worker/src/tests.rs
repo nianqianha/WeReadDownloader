@@ -1,4 +1,4 @@
-use crate::appendix::{epub_escape, html_unescape};
+use crate::appendix::{embedded_subheadings, epub_escape, html_unescape};
 use crate::images::{drop_unresolved_images, normalize_like_lxml, rewrite_images};
 use crate::util::{body_fragment, safe_name};
 use std::collections::HashMap;
@@ -48,6 +48,39 @@ fn lxml_normalization_matches_observed_python_output() {
     );
     assert_eq!(normalize_like_lxml("<p>a\r\nb</p>"), "<p>a&#13;\nb</p>");
     assert_eq!(normalize_like_lxml("<div> </div>"), "<div> </div>");
+    assert_eq!(
+        normalize_like_lxml(
+            "<img src=\"a.png\" data-w=\"720px\" data-ratio=\"0.606\" data-w-new=\"436px\" data-w=\"720px\" data-ratio=\"0.606\" data-w-new=\"436px\"/>"
+        ),
+        "<img src=\"a.png\" data-w=\"720px\" data-ratio=\"0.606\" data-w-new=\"436px\"/>"
+    );
+    assert_eq!(
+        normalize_like_lxml("<p>a\u{0002}b\u{000c}c</p>"),
+        "<p>abc</p>"
+    );
+}
+
+#[test]
+fn embedded_subheadings_extracts_anchored_titles_only() {
+    let path = std::env::temp_dir().join("weread-embedded-subheadings-test.xhtml");
+    std::fs::write(
+        &path,
+        "<h2 class=\"secondTitle\">第一部 汉中十一天</h2>\
+         <h3 id=\"bw1\" class=\"thirdTitle\">第一章 潜伏与忠诚</h3>\
+         <h3 data-id=\"bw0\" class=\"thirdTitle\">data-id 不应误命中</h3>\
+         <h3 id=\"bw2\" class=\"thirdTitle\">第二章 &#8217; 尾声 &amp; 后记</h3>\
+         <h3 class=\"thirdTitle\">重复标题不应入目录</h3>",
+    )
+    .unwrap();
+    let got = embedded_subheadings(&path);
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(
+        got,
+        vec![
+            ("bw1".into(), "第一章 潜伏与忠诚".into()),
+            ("bw2".into(), "第二章 ’ 尾声 & 后记".into()),
+        ]
+    );
 }
 
 #[test]

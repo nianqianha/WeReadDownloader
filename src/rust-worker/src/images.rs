@@ -707,7 +707,18 @@ fn encode_text_norm(value: &str) -> String {
 /// lowercased, double-quoted attrs, non-ASCII attr chars as &#xHEX;, void tags
 /// self-closed, text & < > escaped.
 pub fn normalize_like_lxml(fragment: &str) -> String {
-    let s = fragment.trim_start_matches(|c: char| c.is_whitespace());
+    // XML 1.0 只允许 TAB/LF/CR 与 >= 0x20 的字符；上游正文偶发混入 0x02/0x0C 等
+    // 控制字符，会让整章 XHTML 解析失败，先剔除再规范化。
+    let s: String = fragment
+        .trim_start_matches(|c: char| c.is_whitespace())
+        .chars()
+        .filter(|c| {
+            *c == '\t'
+                || *c == '\n'
+                || *c == '\r'
+                || (*c >= ' ' && *c != '\u{FFFE}' && *c != '\u{FFFF}')
+        })
+        .collect();
     let _bytes = s.as_bytes();
     let mut out = String::with_capacity(s.len());
     let mut i = 0usize;
@@ -827,7 +838,14 @@ pub fn normalize_like_lxml(fragment: &str) -> String {
                         b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':' | b'.')
                     });
                 if valid_attr {
-                    attrs.push((aname, aval));
+                    // WeRead occasionally returns duplicate attributes on <img> tags
+                    // (e.g. data-w/data-ratio/data-w-new repeated twice). XML/XHTML
+                    // readers reject duplicate attributes, so keep only the last value.
+                    if let Some(existing) = attrs.iter_mut().find(|(k, _)| *k == aname) {
+                        existing.1 = aval;
+                    } else {
+                        attrs.push((aname, aval));
+                    }
                 }
                 if k == start {
                     k += 1;
