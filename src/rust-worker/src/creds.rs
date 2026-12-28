@@ -573,7 +573,9 @@ mod security_tests {
     fn settings_literal_rejects_lua_code() {
         let ok = r#"{ api_key = "wrk-fake-0000000000000000", cookies = { ["wr_skey"] = "v" } }"#;
         let parsed = parse_settings_literal(ok).unwrap();
-        assert!(matches!(parsed.get("api_key"), Some(SettingValue::Str(s)) if s == "wrk-fake-0000000000000000"));
+        assert!(
+            matches!(parsed.get("api_key"), Some(SettingValue::Str(s)) if s == "wrk-fake-0000000000000000")
+        );
         assert!(parse_settings_literal(r#"{ os.execute("calc") }"#).is_err());
         assert!(parse_settings_literal(r#"{ api_key = "x" .. "y" }"#).is_err());
     }

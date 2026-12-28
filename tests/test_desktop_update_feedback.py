@@ -8,6 +8,8 @@ from unittest.mock import Mock
 import pytest
 from test_updater import updater
 
+SETUP_SHA = "a" * 64
+
 
 class _InlineThread:
     """Thread stub that runs the target immediately and records the spawn."""
@@ -112,7 +114,7 @@ def test_update_failure_reaches_ui_and_restores_button(gui, failure):
         service.apply_update.return_value = False
     else:
         service.apply_update.side_effect = OSError("launch failed")
-    methods["_download_and_apply"](instance, {"version": "1.0.6", "setup_url": "https://example.invalid/setup"})
+    methods["_download_and_apply"](instance, {"version": "1.0.6", "setup_url": "https://example.invalid/setup", "setup_sha256": SETUP_SHA})
     instance.check_update_button.configure.assert_called_with(state="disabled")
     kind, args = instance.events.get_nowait()
     assert kind == "update-failed" and instance.events.empty()
@@ -122,11 +124,11 @@ def test_update_failure_reaches_ui_and_restores_button(gui, failure):
     if failure.startswith("download"):
         service.apply_update.assert_not_called()
     else:
-        service.apply_update.assert_called_once_with(Path("synthetic.exe"))
+        service.apply_update.assert_called_once_with(Path("synthetic.exe"), SETUP_SHA)
 
 
 def test_successful_installer_launch_does_not_emit_failure(gui):
     instance, service, methods = gui
-    methods["_download_and_apply"](instance, {"version": "1.0.6", "setup_url": "https://example.invalid/setup"})
-    service.apply_update.assert_called_once_with(Path("synthetic.exe"))
+    methods["_download_and_apply"](instance, {"version": "1.0.6", "setup_url": "https://example.invalid/setup", "setup_sha256": SETUP_SHA})
+    service.apply_update.assert_called_once_with(Path("synthetic.exe"), SETUP_SHA)
     assert instance.events.empty()
