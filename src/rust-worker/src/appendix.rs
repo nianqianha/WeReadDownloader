@@ -1052,6 +1052,159 @@ pub fn translate_body_bytes(data: &[u8], mode: &str) -> (usize, Vec<u8>) {
     }
 }
 
+/// 提取章节正文中带 id 的 <h3> 子标题（如「第一部」内嵌的「第一章 潜伏与忠诚」），
+/// 供目录生成锚点条目，与微信读书 App 的分层目录保持一致。
+pub(crate) fn embedded_subheadings(path: &Path) -> Vec<(String, String)> {
+    let Ok(bytes) = fs::read(path) else {
+        return Vec::new();
+    };
+    let Ok(s) = std::str::from_utf8(&bytes) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+    let id_attr = Regex::new(r"\sid\s*=").ok();
+    while let Some(rel) = s[cursor..].find("<h3") {
+        let start = cursor + rel;
+        let after = start + 3;
+        if !s[after..].starts_with(|c: char| c.is_ascii_whitespace() || c == '>') {
+            cursor = after;
+            continue;
+        }
+        let Some(gt_rel) = s[after..].find('>') else {
+            break;
+        };
+        let open_tag = &s[after..after + gt_rel];
+        let body_start = after + gt_rel + 1;
+        let Some(end_rel) = s[body_start..].find("</h3>") else {
+            break;
+        };
+        cursor = body_start + end_rel + 5;
+        // 只取带独立 id 属性的标题（避免误命中 data-id=），避免把普通章节自身的重复标题再加入目录
+        let Some(id_attr) = id_attr.as_ref().and_then(|re| re.find(open_tag)) else {
+            continue;
+        };
+        let val = open_tag[id_attr.end()..].trim_start();
+        let quote = val.chars().next();
+        let id = match quote {
+            Some(q @ ('"' | '\'')) => {
+                let rest = &val[1..];
+                match rest.find(q) {
+                    Some(end) => rest[..end].to_string(),
+                    None => continue,
+                }
+            }
+            _ => val.split_whitespace().next().unwrap_or("").to_string(),
+        };
+        if id.is_empty() {
+            continue;
+        }
+        let raw = &s[body_start..body_start + end_rel];
+        let mut plain = String::new();
+        let mut in_tag = false;
+        for ch in raw.chars() {
+            match ch {
+                '<' => in_tag = true,
+                '>' => in_tag = false,
+                _ if !in_tag => plain.push(ch),
+                _ => {}
+            }
+        }
+        let plain = html_unescape(&plain)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !plain.is_empty() {
+            out.push((id, plain));
+        }
+    }
+    out
+}
+
+struct NavNode {
+    href: String,
+    label: String,
+    children: Vec<NavNode>,
+}
+
+fn build_nav_tree(items: &[(String, String, i64)]) -> Vec<NavNode> {
+    let mut roots: Vec<NavNode> = Vec::new();
+    let mut path: Vec<usize> = Vec::new();
+    for (href, label, level) in items {
+        let mut lv = (*level).clamp(1, 6);
+        if lv > path.len() as i64 + 1 {
+            lv = path.len() as i64 + 1;
+        }
+        path.truncate((lv - 1) as usize);
+        let node = NavNode {
+            href: href.clone(),
+            label: label.clone(),
+            children: Vec::new(),
+        };
+        let mut cursor = &mut roots;
+        for &idx in &path {
+            cursor = &mut cursor[idx].children;
+        }
+        cursor.push(node);
+        path.push(cursor.len() - 1);
+    }
+    roots
+}
+
+fn render_nav_html(nodes: &[NavNode]) -> String {
+    fn inner(nodes: &[NavNode], out: &mut String) {
+        out.push_str("<ol>");
+        for n in nodes {
+            out.push_str(&format!(
+                "<li><a href=\"{}\">{}</a>",
+                xml_escape_attr(&n.href),
+                xml_escape_text(&n.label)
+            ));
+            if !n.children.is_empty() {
+                inner(&n.children, out);
+            }
+            out.push_str("</li>");
+        }
+        out.push_str("</ol>");
+    }
+    let mut s = String::new();
+    inner(nodes, &mut s);
+    s
+}
+
+fn nav_depth(nodes: &[NavNode]) -> i64 {
+    nodes
+        .iter()
+        .map(|n| 1 + nav_depth(&n.children))
+        .max()
+        .unwrap_or(0)
+}
+
+fn render_ncx(nodes: &[NavNode], book_id: &str, title: &str) -> String {
+    fn inner(nodes: &[NavNode], order: &mut usize, out: &mut String) {
+        for n in nodes {
+            *order += 1;
+            out.push_str(&format!(
+                "<navPoint id=\"navPoint-{order}\" playOrder=\"{order}\"><navLabel><text>{}</text></navLabel><content src=\"{}\"/>",
+                xml_escape_text(&n.label),
+                xml_escape_attr(&n.href)
+            ));
+            inner(&n.children, order, out);
+            out.push_str("</navPoint>");
+        }
+    }
+    let mut nav_map = String::new();
+    let mut order = 0usize;
+    inner(nodes, &mut order, &mut nav_map);
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ncx xmlns=\"http://www.daisy.org/z3986/2005/ncx/\" version=\"2005-1\"><head><meta name=\"dtb:uid\" content=\"{}\"/><meta name=\"dtb:depth\" content=\"{}\"/><meta name=\"dtb:totalPageCount\" content=\"0\"/><meta name=\"dtb:maxPageNumber\" content=\"0\"/></head><docTitle><text>{}</text></docTitle><navMap>{}</navMap></ncx>",
+        xml_escape_attr(&format!("weread-{book_id}")),
+        nav_depth(nodes),
+        xml_escape_text(title),
+        nav_map
+    )
+}
+
 pub fn write_repacked_epub(
     out_path: &Path,
     book: &Value,
@@ -1069,6 +1222,7 @@ pub fn write_repacked_epub(
 
     let mut manifest_items: Vec<String> = vec![
         "<item id=\"nav\" href=\"nav.xhtml\" media-type=\"application/xhtml+xml\" properties=\"nav\"/>".to_string(),
+        "<item id=\"ncx\" href=\"toc.ncx\" media-type=\"application/x-dtbncx+xml\"/>".to_string(),
         "<item id=\"style\" href=\"style.css\" media-type=\"text/css\"/>".to_string(),
     ];
     let mut spine: Vec<String> = Vec::new();
@@ -1198,18 +1352,30 @@ pub fn write_repacked_epub(
         }
     }
 
-    let mut nav_items = String::new();
+    // Keep unescaped titles here: render_nav_html / render_ncx apply xml_escape_text
+    // uniformly (otherwise "&" would become "&amp;amp;").
+    let mut nav_items: Vec<(String, String, i64)> = Vec::new();
     for (index, ch) in chapters.iter().enumerate() {
         let t = field(ch, "title");
         let label = match t.as_str() {
-            Some(s) if !s.trim().is_empty() => epub_escape(&clean_metadata_text(s, 512)),
-            _ => epub_escape(&(index + 1).to_string()),
+            Some(s) if !s.trim().is_empty() => clean_metadata_text(s, 512),
+            _ => (index + 1).to_string(),
         };
-        nav_items.push_str(&format!(
-            "<li><a href=\"text/chapter-{:04}.xhtml\">{}</a></li>",
-            index + 1,
-            label
-        ));
+        let level = field(ch, "level").as_i64().unwrap_or(1);
+        let href = format!("text/chapter-{:04}.xhtml", index + 1);
+        nav_items.push((href.clone(), label.clone(), level));
+        if let Some(path) = chapter_paths.get(index) {
+            for (anchor, sub_title) in embedded_subheadings(path) {
+                // 与本章目录标题相同的 <h3 id> 只是重复标题，不重复入目录
+                if sub_title != label {
+                    nav_items.push((
+                        format!("{}#{}", href, anchor),
+                        sub_title,
+                        (level + 1).min(6),
+                    ));
+                }
+            }
+        }
     }
     if let Some((files, _)) = appendix {
         for (fname, _) in files {
@@ -1222,17 +1388,18 @@ pub fn write_repacked_epub(
             } else if fname.contains("thoughts") {
                 label.push_str(" · 想法");
             }
-            nav_items.push_str(&format!(
-                "<li><a href=\"text/{}\">{}</a></li>",
-                xml_escape_attr(fname),
-                label
-            ));
+            nav_items.push((format!("text/{}", fname), label, 1));
         }
     }
+    let tree = build_nav_tree(&nav_items);
     let nav = format!(
-        "<html xmlns=\"http://www.w3.org/1999/xhtml\"><head><title>Contents</title></head><body><nav epub:type=\"toc\" xmlns:epub=\"http://www.idpf.org/2007/ops\"><ol>{}</ol></nav></body></html>",
-        nav_items);
+        "<html xmlns=\"http://www.w3.org/1999/xhtml\"><head><title>Contents</title></head><body><nav epub:type=\"toc\" xmlns:epub=\"http://www.idpf.org/2007/ops\">{}</nav></body></html>",
+        render_nav_html(&tree));
     metadata_entries.push(("OEBPS/nav.xhtml".into(), nav.into_bytes()));
+    metadata_entries.push((
+        "OEBPS/toc.ncx".into(),
+        render_ncx(&tree, &book_id, &title).into_bytes(),
+    ));
     let style_css = if translation == "original" {
         css.to_string()
     } else {
@@ -1245,7 +1412,7 @@ pub fn write_repacked_epub(
     let safe_title = clean_metadata_text(&title, 512);
     let safe_author = clean_metadata_text(&author, 256);
     let opf = format!(
-        "<?xml version=\"1.0\" encoding=\"utf-8\"?><package xmlns=\"http://www.idpf.org/2007/opf\" unique-identifier=\"bookid\" version=\"3.0\"><metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><dc:identifier id=\"bookid\">weread-{}</dc:identifier><dc:title>{}</dc:title><dc:creator>{}</dc:creator><dc:publisher>WeRead</dc:publisher><dc:language>zh-CN</dc:language><meta property=\"dcterms:modified\">{}</meta>{}</metadata><manifest>{}</manifest><spine>{}</spine></package>",
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?><package xmlns=\"http://www.idpf.org/2007/opf\" unique-identifier=\"bookid\" version=\"3.0\"><metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><dc:identifier id=\"bookid\">weread-{}</dc:identifier><dc:title>{}</dc:title><dc:creator>{}</dc:creator><dc:publisher>WeRead</dc:publisher><dc:language>zh-CN</dc:language><meta property=\"dcterms:modified\">{}</meta>{}</metadata><manifest>{}</manifest><spine toc=\"ncx\">{}</spine></package>",
         epub_escape(&safe_book_id), epub_escape(&safe_title), epub_escape(&safe_author), modified, cover_meta,
         manifest_items.join(""), spine.join(""));
     metadata_entries.push(("OEBPS/content.opf".into(), opf.into_bytes()));
@@ -1346,4 +1513,41 @@ pub fn write_repacked_epub(
     }
     zw.finish()?;
     Ok((translated_paragraphs, chapters_with_translation))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nav_tree_preserves_chapter_levels_and_emits_ncx() {
+        let items = vec![
+            ("text/chapter-0001.xhtml".into(), "封面".into(), 1),
+            (
+                "text/chapter-0002.xhtml".into(),
+                "大医·破晓篇：全两册".into(),
+                1,
+            ),
+            ("text/chapter-0003.xhtml".into(), "上册".into(), 2),
+            ("text/chapter-0004.xhtml".into(), "第一章".into(), 3),
+            ("text/chapter-0005.xhtml".into(), "下册".into(), 2),
+            ("text/chapter-0006.xhtml".into(), "第二章".into(), 3),
+            (
+                "text/appendix-notes-01.xhtml".into(),
+                "注释和想法 · 注释".into(),
+                1,
+            ),
+        ];
+        let tree = build_nav_tree(&items);
+        let nav = render_nav_html(&tree);
+        assert!(nav.contains("<li><a href=\"text/chapter-0001.xhtml\">封面</a></li><li><a href=\"text/chapter-0002.xhtml\">大医·破晓篇：全两册</a><ol><li><a href=\"text/chapter-0003.xhtml\">上册</a><ol><li><a href=\"text/chapter-0004.xhtml\">第一章</a></li></ol></li>"));
+        assert!(nav.contains("<a href=\"text/appendix-notes-01.xhtml\">注释和想法 · 注释</a>"));
+        assert_eq!(nav.matches("<ol>").count(), nav.matches("</ol>").count());
+        assert_eq!(nav.matches("<li>").count(), nav.matches("</li>").count());
+        let ncx = render_ncx(&tree, "42", "示例书");
+        assert!(ncx.contains("name=\"dtb:depth\" content=\"3\""));
+        assert_eq!(ncx.matches("<navPoint ").count(), 7);
+        assert_eq!(ncx.matches("</navPoint>").count(), 7);
+        assert!(ncx.contains("<content src=\"text/chapter-0004.xhtml\"/>"));
+    }
 }

@@ -3,6 +3,7 @@ use crate::appendix::read_text_py;
 use std::fs;
 use std::io::Write;
 use std::path::Path;
+#[cfg(windows)]
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 

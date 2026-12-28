@@ -835,6 +835,32 @@ impl WeRead {
             }
             normalized.push(Value::Object(row));
         }
+        // 目录层级：web /book/chapterInfos 不带 level，官方 gateway /book/chapterinfo 带（1/2/3）。
+        // 合并后 EPUB 目录可还原「卷/册 → 章」的嵌套结构；失败则降级为单层目录。
+        if let Ok(gateway_catalog) =
+            self.gateway_timeout("/book/chapterinfo", &json!({"bookId": bid}), 20)
+        {
+            let mut levels: HashMap<String, i64> = HashMap::new();
+            if let Some(arr) = gateway_catalog.get("chapters").and_then(|v| v.as_array()) {
+                for ch in arr {
+                    let uid = str_of(ch.get("chapterUid").unwrap_or(&Value::Null));
+                    let level = int_val(ch.get("level").unwrap_or(&Value::Null));
+                    if !uid.is_empty() && level > 0 {
+                        levels.insert(uid, level);
+                    }
+                }
+            }
+            if !levels.is_empty() {
+                for ch in &mut normalized {
+                    if let Some(o) = ch.as_object_mut() {
+                        let uid = str_of(o.get("chapterUid").unwrap_or(&Value::Null));
+                        if let Some(&level) = levels.get(&uid) {
+                            o.insert("level".into(), json!(level));
+                        }
+                    }
+                }
+            }
+        }
         Ok((book_val, normalized))
     }
 }
@@ -1122,6 +1148,14 @@ pub fn validate_chapter_body(xhtml: &str, chapter: &Value) -> EResult<()> {
         }
     }
     if visible.trim().is_empty() && !has_images {
+        // 目录里 wordCount<=3 的通常是「上册」「下册」「卷一」这类分隔页，
+        // 微信读书返回的正文本来就是空的；放行，避免整本书因分隔页被拒发。
+        if matched_any && word_count <= 3 {
+            logger::err(&format!(
+                "[CHAPTER] UID {uid} is an empty section divider (wordCount={word_count}); keeping it"
+            ));
+            return Ok(());
+        }
         return Err(EngErr::Msg(format!(
             "Chapter UID {uid} decoded to an empty body despite catalog wordCount={word_count}"
         )));
@@ -1183,7 +1217,41 @@ fn process_started_at(pid: i64) -> Option<f64> {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn process_started_at(pid: i64) -> Option<f64> {
+    use std::ffi::c_void;
+    extern "C" {
+        fn proc_pidinfo(
+            pid: i32,
+            flavor: i32,
+            arg: u64,
+            buffer: *mut c_void,
+            buffersize: i32,
+        ) -> i32;
+    }
+    if pid <= 0 {
+        return None;
+    }
+    let mut buf = [0u8; 1024];
+    // PROC_PIDTBSDINFO = 3; struct proc_bsdinfo::pbi_start_tvsec is at offset 40.
+    let rc = unsafe {
+        proc_pidinfo(
+            pid as i32,
+            3,
+            0,
+            buf.as_mut_ptr() as *mut c_void,
+            buf.len() as i32,
+        )
+    };
+    if rc <= 0 {
+        return None;
+    }
+    let sec = u64::from_le_bytes(buf[40..48].try_into().ok()?);
+    let usec = u32::from_le_bytes(buf[48..52].try_into().ok()?);
+    Some(sec as f64 + usec as f64 / 1_000_000.0)
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 fn process_started_at(_pid: i64) -> Option<f64> {
     None
 }
