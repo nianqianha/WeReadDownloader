@@ -53,8 +53,10 @@ def _pyz_modules(exe: Path):
     # accepted as present
     car_names = {n.split("/")[-1] for n in car.toc}
     data = car.extract(member)
-    tmp = Path(tempfile.gettempdir()) / ("verify_%s.pyz" % os.getpid())
-    tmp.write_bytes(data)
+    fd, tmp_name = tempfile.mkstemp(prefix="verify_", suffix=".pyz")
+    tmp = Path(tmp_name)
+    with os.fdopen(fd, "wb") as stream:
+        stream.write(data)
     try:
         return set(ZlibArchiveReader(str(tmp)).toc), car_names
     finally:
@@ -70,7 +72,7 @@ def _collected_modules(dist: Path):
     for base in (dist, dist / "_internal"):
         if not base.is_dir():
             continue
-        for hit in base.rglob("*.py"):
+        for hit in base.glob("*.py"):
             names.add(hit.stem)
     return names
 
@@ -109,15 +111,19 @@ def main(argv):
         print(__doc__)
         return 2
     failures = 0
+    verified = 0
     for target in argv[1:]:
         dist = Path(target).resolve()
         if not dist.is_dir():
             print("SKIP  %s (not a directory)" % target)
+            failures += 1
             continue
         missing, found = verify(dist)
         if missing is None:
             print("SKIP  %s (no manifest for this bundle name)" % dist.name)
+            failures += 1
             continue
+        verified += 1
         print("=== %s ===" % dist.name)
         for module in REQUIRED[dist.name]:
             print("   %-7s %-18s %s"
@@ -134,6 +140,9 @@ def main(argv):
         print("package, the .spec needs an explicit hiddenimports entry and")
         print("pathex must name that directory.")
         return 1
+    if verified == 0:
+        print("FAIL: no bundle was verified.")
+        return 2
     print("PASS: every required module is present in every bundle checked.")
     return 0
 

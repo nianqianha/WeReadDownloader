@@ -223,10 +223,18 @@ fn secret_patterns() -> &'static Vec<Regex> {
             Regex::new(r"(?i)(authorization\s*[:=]\s*)(?:bearer\s+)?([^\s,;]+)").unwrap(),
             Regex::new(r"(?i)(bearer\s+)([A-Za-z0-9._~+/=-]{6,})").unwrap(),
             Regex::new(
-                r"(?i)\b((?:api[_-]?key|apikey|wr_skey|wr_ticket|wr_wrpa)\s*[:=]\s*)([^\s,;]+)",
+                r#"(?i)((?:"|')?\b(?:api[_-]?key|apikey|wr_skey|skey|wr_ticket|wr_wrpa|vid|sid|access_token|token)(?:"|')?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;}&]+)"#,
             )
             .unwrap(),
-            Regex::new(r"(?i)\b((?:wr_skey|wr_ticket|wr_wrpa|vid|sid)=)([^&;\s]+)").unwrap(),
+            Regex::new(
+                r"(?i)\b((?:wr_skey|skey|wr_ticket|wr_wrpa|vid|sid|access_token|token)=)([^&;\s]+)",
+            )
+            .unwrap(),
+            Regex::new(r"(?i)(cookie\s*:\s*)([^\r\n]+)").unwrap(),
+            Regex::new(
+                r#"(?i)(\[\s*["'](?:api[_-]?key|apikey|wr_skey|skey|wr_ticket|wr_wrpa|vid|sid|access_token|token)["']\s*\]\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;}&]+)"#,
+            )
+            .unwrap(),
         ]
     })
 }
@@ -385,26 +393,58 @@ pub struct BookRow {
     pub category: String,
 }
 
+pub fn is_valid_book_id(book_id: &str) -> bool {
+    !book_id.is_empty()
+        && !book_id.starts_with('-')
+        && book_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+fn clean_field(raw: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut count = 0usize;
+    for ch in raw.chars() {
+        if count >= max_chars {
+            break;
+        }
+        if ch == '\n' || ch == '\r' || ch == '\t' {
+            out.push(' ');
+            count += 1;
+        } else if !ch.is_control() {
+            out.push(ch);
+            count += 1;
+        }
+    }
+    out.trim().to_string()
+}
+
 impl BookRow {
     pub fn from_value(v: &Value) -> Option<Self> {
         let obj = v.as_object()?;
-        let s = |k: &str| {
-            obj.get(k)
+        let s = |k: &str, limit: usize| {
+            let raw = obj
+                .get(k)
                 .map(|x| match x {
                     Value::String(s) => s.clone(),
                     Value::Number(n) => n.to_string(),
                     _ => String::new(),
                 })
-                .unwrap_or_default()
+                .unwrap_or_default();
+            clean_field(&raw, limit)
         };
+        let book_id = s("bookId", 64);
+        if !is_valid_book_id(&book_id) {
+            return None;
+        }
         Some(BookRow {
-            book_id: s("bookId"),
-            title: s("title"),
-            author: s("author"),
-            cover: s("cover"),
-            new_rating: s("newRating"),
-            new_rating_count: s("newRatingCount"),
-            category: s("category"),
+            book_id,
+            title: s("title", 300),
+            author: s("author", 200),
+            cover: s("cover", 2048),
+            new_rating: s("newRating", 32),
+            new_rating_count: s("newRatingCount", 32),
+            category: s("category", 100),
         })
     }
 }
@@ -420,12 +460,12 @@ pub fn parse_search_row(value: &str) -> Option<BookRow> {
     }
     Some(BookRow {
         book_id: book_id.to_string(),
-        title: fields[1].trim().to_string(),
-        author: fields[2].trim().to_string(),
-        cover: fields[3].trim().to_string(),
-        new_rating: fields[4].trim().to_string(),
-        new_rating_count: fields[5].trim().to_string(),
-        category: fields.get(6).map(|s| s.trim()).unwrap_or("").to_string(),
+        title: clean_field(fields[1], 300),
+        author: clean_field(fields[2], 200),
+        cover: clean_field(fields[3], 2048),
+        new_rating: clean_field(fields[4], 32),
+        new_rating_count: clean_field(fields[5], 32),
+        category: clean_field(fields.get(6).copied().unwrap_or(""), 100),
     })
 }
 
@@ -438,7 +478,7 @@ pub fn parse_search_meta(value: &str) -> Option<(String, String)> {
         return None;
     }
     let book_id = fields[1].trim();
-    if book_id.is_empty() {
+    if !is_valid_book_id(book_id) {
         return None;
     }
     Some((
@@ -499,36 +539,57 @@ fn save_ui_prefs_result(path: &Path, prefs: &Map<String, Value>) -> std::io::Res
 pub fn worker_command(args: &[String]) -> Option<Vec<String>> {
     let exe = env::current_exe().ok()?;
     let exe_dir = exe.parent()?;
-    let override_path = env::var("WEREAD_WORKER_EXE")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    worker_command_from(exe_dir, override_path.as_deref(), args)
+    // Never resolve the helper from WEREAD_WORKER_EXE: the environment must not
+    // be able to redirect a process that receives session credentials.
+    worker_command_from(exe_dir, None, args)
+}
+
+fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return true;
+        }
+    }
+    meta.file_type().is_symlink()
 }
 
 pub fn worker_command_from(
     exe_dir: &Path,
-    override_path: Option<&str>,
+    _override_path: Option<&str>,
     args: &[String],
 ) -> Option<Vec<String>> {
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Some(p) = override_path {
-        candidates.push(PathBuf::from(p));
+    // Closed install layouts only: never follow an environment override,
+    // adjacent fallback, symlink/reparse point, or a path escaping its root.
+    let worker_dir = if exe_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(|s| s.eq_ignore_ascii_case("WeReadDesktop"))
+        .unwrap_or(false)
+    {
+        exe_dir
+            .parent()
+            .map(|p| p.join("WeReadWorker"))
+            .unwrap_or_else(|| exe_dir.join("WeReadWorker"))
+    } else {
+        exe_dir.join("WeReadWorker")
+    };
+    let candidate = worker_dir.join(WORKER_NAME);
+    let meta = fs::symlink_metadata(&candidate).ok()?;
+    if !meta.file_type().is_file() || is_reparse_or_symlink(&meta) {
+        return None;
     }
-    candidates.push(exe_dir.join("worker").join(WORKER_NAME));
-    if let Some(parent) = exe_dir.parent() {
-        candidates.push(parent.join("WeReadWorker").join(WORKER_NAME));
+    let real_dir = fs::canonicalize(&worker_dir).ok()?;
+    let real_candidate = fs::canonicalize(&candidate).ok()?;
+    if !real_candidate.starts_with(&real_dir)
+        || real_candidate.file_name().and_then(|s| s.to_str()) != Some(WORKER_NAME)
+    {
+        return None;
     }
-    candidates.push(exe_dir.join("WeReadWorker").join(WORKER_NAME));
-    candidates.push(exe_dir.join(WORKER_NAME));
-    for candidate in candidates {
-        if candidate.is_file() {
-            let mut cmd = vec![candidate.to_string_lossy().to_string()];
-            cmd.extend(args.iter().cloned());
-            return Some(cmd);
-        }
-    }
-    None
+    let mut cmd = vec![candidate.to_string_lossy().to_string()];
+    cmd.extend(args.iter().cloned());
+    Some(cmd)
 }
 
 pub fn worker_path() -> Option<PathBuf> {

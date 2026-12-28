@@ -29,6 +29,7 @@ import ast
 import os
 import re
 import sys
+import tempfile
 from pathlib import Path
 
 # Shown on the first screen; the URL is where both values come from.
@@ -67,7 +68,7 @@ def build_settings_lua(api_key: str,
         "  cookies = {",
     ]
     for key, value in (cookies or {}).items():
-        lines.append('    %s = "%s",' % (key, _lua_quote(str(value))))
+        lines.append('    ["%s"] = "%s",' % (_lua_quote(str(key)), _lua_quote(str(value))))
     lines += [
         "  },",
         '  wr_ticket = "%s",' % _lua_quote(wr_ticket),
@@ -132,12 +133,25 @@ def write_settings(settings_path: Path, api_key: str,
     settings_path = Path(settings_path)
     settings_path.parent.mkdir(parents=True, exist_ok=True)
     text = build_settings_lua(api_key.strip(), cookies=cookies)
-    temp = settings_path.with_suffix(settings_path.suffix + ".tmp")
-    with temp.open("w", encoding="utf-8", newline="\n") as fh:
-        fh.write(text)
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.replace(temp, settings_path)
+    fd, temp_name = tempfile.mkstemp(
+        prefix=settings_path.name + ".", suffix=".tmp", dir=str(settings_path.parent)
+    )
+    temp = Path(temp_name)
+    try:
+        if os.name != "nt":
+            os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if os.name != "nt":
+            os.chmod(temp, 0o600)
+        os.replace(temp, settings_path)
+        if os.name != "nt":
+            os.chmod(settings_path, 0o600)
+    except Exception:
+        temp.unlink(missing_ok=True)
+        raise
     return settings_path
 
 
@@ -238,24 +252,20 @@ def _settings_literal(text: str) -> dict:
     return result
 
 
+MAX_SETTINGS_BYTES = 1024 * 1024
+
+
 def _read_base_settings(settings: Path) -> dict:
     try:
-        raw = settings.read_bytes()
+        with settings.open("rb") as stream:
+            raw = stream.read(MAX_SETTINGS_BYTES + 1)
+        if len(raw) > MAX_SETTINGS_BYTES:
+            return {}
         start = raw.find(b"\nreturn {")
         if start < 0:
             return {}
-        try:
-            from lupa.luajit21 import LuaRuntime
-        except ImportError:
-            # shortcut: GUI fallback accepts data tables, not executable Lua expressions.
-            values = _settings_literal(raw[start + len(b"\nreturn "):].decode("utf-8"))
-        else:
-            lua = LuaRuntime(unpack_returned_tuples=True, encoding=None)
-            table = lua.execute(raw[start + 1:])
-            values = {key.decode(): (table[key] or b"").decode("utf-8")
-                      for key in (b"api_key", b"wr_ticket", b"wr_wrpa")}
-            values["cookies"] = {k.decode("utf-8"): v.decode("utf-8")
-                                 for k, v in table[b"cookies"].items()}
+        # Always parse the data table; never execute credential files as Lua code.
+        values = _settings_literal(raw[start + len(b"\nreturn "):].decode("utf-8"))
         if not isinstance(values.get("api_key"), str) or not isinstance(values.get("cookies"), dict):
             return {}
         if not all(isinstance(k, str) and isinstance(v, str) for k, v in values["cookies"].items()):
@@ -409,7 +419,7 @@ def _ensure_credentials_file(root) -> bool:
 
     ctk.CTkLabel(dialog, text="api_key（以 wrk- 开头）", font=_font(12),
                  anchor="w").pack(fill="x", padx=24)
-    api_key_entry = ctk.CTkEntry(dialog, width=500, height=36,
+    api_key_entry = ctk.CTkEntry(dialog, width=500, height=36, show="•",
                                  placeholder_text="wrk-xxxxxxxxxxxxxxxxxxxx")
     api_key_entry.pack(padx=24, pady=(4, 12))
 
@@ -426,8 +436,15 @@ def _ensure_credentials_file(root) -> bool:
             return
         try:
             write_settings(settings, api_key)
-        except OSError as exc:
-            status.configure(text="无法写入凭证文件：%s" % exc)
+            if os.name == "nt":
+                try:
+                    import weread_login
+                    weread_login._restrict_to_current_user(settings, strict=True)
+                except Exception:
+                    status.configure(text="凭证已保存，但无法限制文件为仅当前用户可读写；请检查目录权限或手动收紧 ACL 后重试。")
+                    return
+        except OSError:
+            status.configure(text="无法写入凭证文件，请检查目录权限后重试。")
             return
         result["ok"] = True
         dialog.grab_release()

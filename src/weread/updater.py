@@ -18,6 +18,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import sys
@@ -47,6 +48,46 @@ _VERSION_RE = re.compile(r"v?(\d+)\.(\d+)\.(\d+)")
 _HEADERS = {"User-Agent": "WeReadDownloader-SelfUpdate"}
 
 
+MAX_SETUP_BYTES = 256 * 1024 * 1024
+
+
+def _setup_url_is_trusted(url: str) -> bool:
+    try:
+        parts = urlparse(url)
+    except Exception:
+        return False
+    prefix = "/%s/%s/releases/download/" % (REPO_OWNER, REPO_NAME)
+    suffix = "/" + SETUP_ASSET_NAME
+    return (
+        parts.scheme == "https"
+        and parts.netloc.lower() == "github.com"
+        and not parts.query
+        and not parts.fragment
+        and parts.path.startswith(prefix)
+        and parts.path.endswith(suffix)
+    )
+
+
+def _parse_sha256_digest(raw) -> str | None:
+    if not isinstance(raw, str) or not raw.startswith("sha256:"):
+        return None
+    hexpart = raw[7:].strip().lower()
+    if len(hexpart) == 64 and all(c in "0123456789abcdef" for c in hexpart):
+        return hexpart
+    return None
+
+
+def _file_sha256(path: Path) -> str | None:
+    digest = hashlib.sha256()
+    try:
+        with open(path, "rb") as stream:
+            for chunk in iter(lambda: stream.read(65536), b""):
+                digest.update(chunk)
+    except OSError:
+        return None
+    return digest.hexdigest()
+
+
 def _setup_url_for(tag: str) -> str:
     """由 tag 拼出固定资产名的直链；资产名是发布契约，改名必须同步改这里。"""
     version = _normalize(tag)
@@ -67,16 +108,6 @@ def _tag_from_url(url: str) -> str | None:
         return tail
     return None
 
-
-def _asset_missing(url: str, timeout: float) -> bool:
-    """HEAD 探一下安装包直链。只有明确的 404 才算缺失；网络层失败宁可放行，
-    让后续真正的下载步骤去报错（那里的提示已经具体）。"""
-    try:
-        resp = requests.head(url, timeout=timeout, allow_redirects=True,
-                             headers=_HEADERS)
-        return resp.status_code == 404
-    except Exception:
-        return False
 
 
 def _normalize(tag: str) -> tuple[int, int, int] | None:
@@ -108,17 +139,25 @@ def parse_release(payload: dict) -> dict | None:
         return None
     assets = payload.get("assets") or []
     setup_url = ""
+    setup_sha256 = ""
     for asset in assets:
+        if not isinstance(asset, dict):
+            continue
         name = str(asset.get("name") or "")
         if name.lower() == SETUP_ASSET_NAME.lower():
-            setup_url = str(asset.get("browser_download_url") or "")
-            break
-    if not setup_url:
+            url = str(asset.get("browser_download_url") or "")
+            digest = _parse_sha256_digest(asset.get("digest"))
+            if digest and _setup_url_is_trusted(url):
+                setup_url = url
+                setup_sha256 = digest
+                break
+    if not setup_url or not setup_sha256:
         return None
     return {
         "version": f"{version[0]}.{version[1]}.{version[2]}",
         "raw_tag": tag,
         "setup_url": setup_url,
+        "setup_sha256": setup_sha256,
         "notes": str(payload.get("body") or "").strip(),
         "prerelease": bool(payload.get("prerelease")),
         "draft": bool(payload.get("draft")),
@@ -146,89 +185,78 @@ def _fetch_via_api(timeout: float) -> dict | None:
         return None
 
 
-def _fetch_via_page(timeout: float) -> dict | None:
-    """github.com 的 /releases/latest 页面：302 到 /tag/vX.Y.Z，不占 API 限额。
-    资产直链按固定资产名拼出，HEAD 探活（404 视为该版本没带安装包）。"""
-    try:
-        resp = requests.get(RELEASES_PAGE, timeout=timeout, allow_redirects=True,
-                            headers=_HEADERS)
-        if resp.status_code != 200:
-            return None
-        tag = _tag_from_url(resp.url)
-        if not tag:
-            return None
-        setup_url = _setup_url_for(tag)
-        if not setup_url or _asset_missing(setup_url, timeout):
-            return None
-        version = _normalize(tag)
-        return {"version": "%d.%d.%d" % version, "raw_tag": tag,
-                "setup_url": setup_url, "notes": "",
-                "prerelease": False, "draft": False, "source": "web"}
-    except Exception:
-        return None
-
-
-def _fetch_via_atom(timeout: float) -> dict | None:
-    """releases.atom feed：同样不限流，最新在前。只认整段 vX.Y.Z 的 tag，
-    预发布后缀（v1.1.0-beta）自然跳过。"""
-    try:
-        resp = requests.get(RELEASES_ATOM, timeout=timeout, headers=_HEADERS)
-        if resp.status_code != 200:
-            return None
-        for raw in re.findall(r"releases/tag/([^<\"'\s]+)", resp.text):
-            tag = _tag_from_url("releases/tag/" + raw)
-            if not tag:
-                continue
-            setup_url = _setup_url_for(tag)
-            if not setup_url or _asset_missing(setup_url, timeout):
-                continue
-            version = _normalize(tag)
-            return {"version": "%d.%d.%d" % version, "raw_tag": tag,
-                    "setup_url": setup_url, "notes": "",
-                    "prerelease": False, "draft": False, "source": "atom"}
-        return None
-    except Exception:
-        return None
-
-
 def fetch_latest(timeout: float = 8.0) -> dict | None:
     """查最新 Release；任何失败都静默返回 None（当"无更新"，不阻断主流程）。
 
-    预发布（prerelease）与草稿（draft）一律过滤掉，不把未正式发布的版本推给用户。
-    三个源按序回退：API（信息最全）→ 网页 302 → atom feed；单源超时各 6 秒封顶，
-    整个检查跑在后台线程里（GUI 侧），最坏 18 秒也不会卡界面。
+    只接受 GitHub Release API 返回、带 sha256 digest 的正式版本；网页/atom
+    回退源拿不到摘要，无法校验安装包，已禁用。
     """
     per_source = max(2.0, min(timeout, 6.0))
-    for fetch in (_fetch_via_api, _fetch_via_page, _fetch_via_atom):
-        try:
-            payload = fetch(per_source)
-        except Exception:
-            payload = None
-        if payload:
-            return payload
-    return None
+    try:
+        payload = _fetch_via_api(per_source)
+    except Exception:
+        payload = None
+    return payload
 
 
-def download_setup(url: str, dest: Path | None = None,
+def download_setup(url: str, expected_sha256: str, dest: Path | None = None,
                    on_progress=None, timeout: float = 120.0) -> Path | None:
-    """把安装包下到临时目录；失败返回 None。on_progress(done, total) 可选。"""
+    """下载安装包并校验 SHA-256；不接受未校验的地址或不匹配的文件。"""
+    expected = (expected_sha256 or "").strip().lower()
+    if len(expected) != 64 or not all(c in "0123456789abcdef" for c in expected):
+        return None
+    if not _setup_url_is_trusted(url):
+        return None
+    target: Path | None = None
+    created = False
     try:
         resp = requests.get(url, stream=True, timeout=timeout,
                             headers={"User-Agent": "WeReadDownloader-SelfUpdate"})
         resp.raise_for_status()
         total = int(resp.headers.get("content-length") or 0)
-        dest = dest or (Path(tempfile.gettempdir()) / SETUP_ASSET_NAME)
+        if total > MAX_SETUP_BYTES:
+            return None
+        if dest is not None:
+            target = Path(dest)
+            fd = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            created = True
+        else:
+            for attempt in range(64):
+                candidate = (Path(tempfile.gettempdir()) /
+                             ("WeReadDownloader-Setup-%d-%s-%d.exe" %
+                              (os.getpid(), os.urandom(8).hex(), attempt)))
+                try:
+                    fd = os.open(str(candidate), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                    target = candidate
+                    created = True
+                    break
+                except FileExistsError:
+                    continue
+            if target is None:
+                return None
+        hasher = hashlib.sha256()
         done = 0
-        with open(dest, "wb") as stream:
+        with os.fdopen(fd, "wb") as stream:
             for chunk in resp.iter_content(chunk_size=1 << 16):
                 if not chunk:
                     continue
-                stream.write(chunk)
                 done += len(chunk)
+                if done > MAX_SETUP_BYTES:
+                    raise ValueError("installer too large")
+                stream.write(chunk)
+                hasher.update(chunk)
                 if on_progress:
                     on_progress(done, total)
-        return dest if dest.exists() and dest.stat().st_size > 0 else None
+        if hasher.hexdigest() != expected:
+            target.unlink(missing_ok=True)
+            return None
+        return target if target.exists() and target.stat().st_size > 0 else None
     except Exception:
+        if target is not None and created:
+            try:
+                target.unlink(missing_ok=True)
+            except OSError:
+                pass
         return None
 
 
@@ -248,13 +276,108 @@ def _is_installed_under_program_files(exe_path: Path) -> bool:
     return any(("/" + t.replace(" ", " ") + "/") in lowered or lowered.endswith(t) for t in triggers)
 
 
-def apply_update(setup_path: Path) -> bool:
-    """拉起官方 Setup.exe 覆盖安装并退出本程序。
-
-    返回 True 表示已成功发起（本程序应随即 sys.exit）；返回 False 表示拉起失败。
-    """
+def _authenticode_valid(path: Path) -> bool:
+    """Require a trusted Windows Authenticode signature before execution."""
+    if os.name != "nt":
+        return False
     import ctypes
     from ctypes import wintypes
+
+    class GUID(ctypes.Structure):
+        _fields_ = [("Data1", wintypes.DWORD), ("Data2", wintypes.WORD),
+                    ("Data3", wintypes.WORD), ("Data4", ctypes.c_ubyte * 8)]
+
+    class WINTRUST_FILE_INFO(ctypes.Structure):
+        _fields_ = [("cbStruct", wintypes.DWORD),
+                    ("pcwszFilePath", wintypes.LPCWSTR),
+                    ("hFile", wintypes.HANDLE),
+                    ("pgKnownSubject", ctypes.c_void_p)]
+
+    class WINTRUST_DATA(ctypes.Structure):
+        _fields_ = [("cbStruct", wintypes.DWORD),
+                    ("pPolicyCallbackData", ctypes.c_void_p),
+                    ("pSIPClientData", ctypes.c_void_p),
+                    ("dwUIChoice", wintypes.DWORD),
+                    ("fdwRevocationChecks", wintypes.DWORD),
+                    ("dwUnionChoice", wintypes.DWORD),
+                    ("pFile", ctypes.POINTER(WINTRUST_FILE_INFO)),
+                    ("dwStateAction", wintypes.DWORD),
+                    ("hWVTStateData", wintypes.HANDLE),
+                    ("pwszURLReference", wintypes.LPCWSTR),
+                    ("dwProvFlags", wintypes.DWORD),
+                    ("dwUIContext", wintypes.DWORD),
+                    ("pSignatureSettings", ctypes.c_void_p)]
+
+    guid = GUID(0x00AAC56B, 0xCD44, 0x11D0,
+                (ctypes.c_ubyte * 8)(0x8C, 0xC2, 0x00, 0xC0,
+                                     0x4F, 0xC2, 0x95, 0xEE))
+    info = WINTRUST_FILE_INFO()
+    info.cbStruct = ctypes.sizeof(WINTRUST_FILE_INFO)
+    info.pcwszFilePath = str(path)
+    info.hFile = None
+    info.pgKnownSubject = None
+    data = WINTRUST_DATA()
+    data.cbStruct = ctypes.sizeof(WINTRUST_DATA)
+    data.dwUIChoice = 2          # WTD_UI_NONE
+    data.fdwRevocationChecks = 0  # WTD_REVOKE_NONE
+    data.dwUnionChoice = 1        # WTD_CHOICE_FILE
+    data.pFile = ctypes.pointer(info)
+    data.dwStateAction = 0        # WTD_STATEACTION_IGNORE
+    data.dwProvFlags = 0
+    data.dwUIContext = 0
+    data.pSignatureSettings = None
+    try:
+        result = ctypes.windll.wintrust.WinVerifyTrust(
+            None, ctypes.byref(guid), ctypes.byref(data))
+    except Exception:
+        return False
+    return result == 0
+
+
+def _locked_installer_hash(path: Path):
+    """Open with FILE_SHARE_READ only (no write/delete) and hash the handle."""
+    if os.name != "nt":
+        return None, _file_sha256(path)
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.windll.kernel32
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+    kernel32.ReadFile.argtypes = [wintypes.HANDLE, ctypes.c_void_p,
+                                  wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p]
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    handle = kernel32.CreateFileW(str(path), 0x80000000, 0x00000001, None, 3, 0x80, None)
+    if handle in (None, ctypes.c_void_p(-1).value, 0xFFFFFFFFFFFFFFFF):
+        return None, None
+    hasher = hashlib.sha256()
+    buf = ctypes.create_string_buffer(65536)
+    read = wintypes.DWORD()
+    try:
+        while True:
+            if not kernel32.ReadFile(handle, buf, 65536, ctypes.byref(read), None):
+                kernel32.CloseHandle(handle)
+                return None, None
+            if read.value == 0:
+                break
+            hasher.update(buf.raw[:read.value])
+    except Exception:
+        kernel32.CloseHandle(handle)
+        return None, None
+    return int(handle), hasher.hexdigest()
+
+
+def apply_update(setup_path: Path, expected_sha256: str) -> bool:
+    """校验安装包散列（持有禁止写/删句柄）后再拉起官方 Setup.exe 覆盖安装。"""
+    expected = (expected_sha256 or "").strip().lower()
+    if len(expected) != 64 or not all(c in "0123456789abcdef" for c in expected):
+        return False
+    import ctypes
+    from ctypes import wintypes
+    handle, digest = _locked_installer_hash(Path(setup_path))
+    if digest != expected or not _authenticode_valid(Path(setup_path)):
+        if handle and os.name == "nt":
+            ctypes.windll.kernel32.CloseHandle(handle)
+        return False
 
     setup = str(setup_path)
     # /SILENT 后台覆盖；Inno 会用同一个 AppMutex 关掉运行中的实例并保留用户数据。
@@ -270,6 +393,12 @@ def apply_update(setup_path: Path) -> bool:
         result = ctypes.windll.shell32.ShellExecuteW(
             None, "open", setup, params, exe_dir, 1)
         launched = result > 32
+    if handle and os.name == "nt":
+        if launched:
+            # Keep the lock held until process exit; sys.exit runs below.
+            pass
+        else:
+            ctypes.windll.kernel32.CloseHandle(handle)
     if launched:
         # 让 Inno 的 CloseApplications 干净接管；本程序主动退出。
         sys.exit(0)

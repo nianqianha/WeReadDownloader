@@ -28,8 +28,8 @@ fn py_str(v: &Value) -> String {
             }
         }
         Value::Number(n) => n.to_string(),
-        Value::String(s) => s.clone(),
-        other => other.to_string(),
+        Value::String(s) => s.replace(['\t', '\r', '\n'], " "),
+        other => other.to_string().replace(['\t', '\r', '\n'], " "),
     }
 }
 

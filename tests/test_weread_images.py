@@ -102,7 +102,7 @@ def test_a_403_or_410_image_is_also_tolerated():
             root = Path(tmp)
             (root / "incoming").mkdir(parents=True, exist_ok=True)
             xhtml = ('<html><body><p>正文</p>'
-                     '<img src="https://x/gone-%d.png"/></body></html>' % status)
+                     '<img src="https://weread.qq.com/gone-%d.png"/></body></html>' % status)
             out, _, _dropped = wd.download_remote_images(
                 xhtml, _Session(status), "https://weread.qq.com/reader/x",
                 root, set(), "7")
@@ -116,7 +116,7 @@ def test_a_server_error_is_still_raised_not_swallowed():
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         (root / "incoming").mkdir(parents=True, exist_ok=True)
-        xhtml = '<html><body><img src="https://x/boom.png"/></body></html>'
+        xhtml = '<html><body><img src="https://weread.qq.com/boom.png"/></body></html>'
         try:
             wd.download_remote_images(
                 xhtml, _Session(500), "https://weread.qq.com/reader/x",
@@ -132,7 +132,7 @@ def test_a_good_image_is_still_fetched_and_rewritten():
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         (root / "incoming").mkdir(parents=True, exist_ok=True)
-        xhtml = '<html><body><p>t</p><img src="https://x/ok.png"/></body></html>'
+        xhtml = '<html><body><p>t</p><img src="https://weread.qq.com/ok.png"/></body></html>'
         out, mapping, dropped = wd.download_remote_images(
             xhtml, _Session(200, PNG), "https://weread.qq.com/reader/x",
             root, set(), "7")
@@ -149,7 +149,7 @@ def test_a_non_image_response_is_dropped_rather_than_raising():
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         (root / "incoming").mkdir(parents=True, exist_ok=True)
-        xhtml = '<html><body><p>正文</p><img src="https://x/err.png"/></body></html>'
+        xhtml = '<html><body><p>正文</p><img src="https://weread.qq.com/err.png"/></body></html>'
         out, _, _dropped = wd.download_remote_images(
             xhtml, _Session(200, b"<html>error</html>"),
             "https://weread.qq.com/reader/x", root, set(), "7")

@@ -22,6 +22,7 @@ import ctypes
 import json
 import os
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -297,7 +298,7 @@ def _unseal(blob: bytes) -> bytes:
         kernel32.LocalFree(blob_out.pbData)
 
 
-def _restrict_to_current_user(path: Path) -> None:
+def _restrict_to_current_user(path: Path, strict: bool = False) -> None:
     """Actually lock the file down to this user.
 
     Same approach the download engine already uses for its export lock
@@ -306,23 +307,36 @@ def _restrict_to_current_user(path: Path) -> None:
     """
     try:
         if os.name == "nt":
+            try:
+                import ctypes
+                buf = ctypes.create_unicode_buffer(260)
+                n = ctypes.windll.kernel32.GetSystemDirectoryW(buf, len(buf))
+                system32 = buf.value if n and 0 < n < len(buf) else r"C:\Windows\System32"
+            except Exception:
+                system32 = r"C:\Windows\System32"
+            if not os.path.isdir(system32):
+                raise OSError("Windows system directory is unavailable")
+            whoami_exe = os.path.join(system32, "whoami.exe")
+            icacls_exe = os.path.join(system32, "icacls.exe")
             # Use explicit encoding to avoid UnicodeDecodeError on Chinese Windows
-            user = subprocess.check_output(["whoami"], encoding="utf-8", errors="replace").strip()
+            user = subprocess.check_output(
+                [whoami_exe], encoding="utf-8", errors="replace", timeout=2).strip()
+            if not user:
+                raise OSError("whoami returned an empty account name")
             # AV software can stall icacls on the freshly written session file
             # (observed 6.7s, blocking the Tk thread during login). The payload
             # is DPAPI-sealed, so the ACL is defense-in-depth only: bound each
-            # call and treat a timeout like any other non-fatal ACL failure.
-            subprocess.run(["whoami"], capture_output=True, timeout=2,
-                           encoding="utf-8", errors="replace")
-            subprocess.run(["icacls", str(path), "/inheritance:r", "/grant:r", user + ":F"],
+            # call and treat a timeout like any other non-ACL failure.
+            subprocess.run([icacls_exe, str(path), "/inheritance:r", "/grant:r", user + ":F"],
                            check=True, timeout=2,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         else:
             os.chmod(path, 0o600)
-    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
-        # The payload is DPAPI-sealed regardless, so a failed ACL is not a
-        # plaintext exposure; it only widens who can delete the file.
-        pass
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+        # Sealed payloads keep working with best-effort ACLs; plaintext
+        # callers opt into strict=True so they can surface the failure.
+        if strict:
+            raise OSError("cannot restrict credential file ACL") from exc
 
 
 def save_credentials(credentials: dict, path: Path | None = None) -> Path:
@@ -352,14 +366,22 @@ def save_credentials(credentials: dict, path: Path | None = None) -> Path:
     else:
         # Off Windows there is no DPAPI; the 0600 mode is the only guard there is.
         stored = raw
-    temp = target.with_suffix(target.suffix + ".tmp")
-    with temp.open("wb") as stream:
-        stream.write(stored)
-        stream.flush()
-        os.fsync(stream.fileno())
-    _restrict_to_current_user(temp)
-    os.replace(temp, target)
-    _restrict_to_current_user(target)
+    fd, temp_name = tempfile.mkstemp(
+        prefix=target.name + ".", suffix=".tmp", dir=str(target.parent))
+    temp = Path(temp_name)
+    try:
+        if os.name != "nt":
+            os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(stored)
+            stream.flush()
+            os.fsync(stream.fileno())
+        _restrict_to_current_user(temp)
+        os.replace(temp, target)
+        _restrict_to_current_user(target)
+    except Exception:
+        temp.unlink(missing_ok=True)
+        raise
     return target
 
 
@@ -427,7 +449,7 @@ def credentials_status(path: Path | None = None) -> dict[str, Any]:
         missing.append("api_key")
     if not stored.get("cookies", {}).get("wr_skey"):
         missing.append("wr_skey")
-    return {"ready": not missing, "missing": missing, "stored": stored}
+    return {"ready": not missing, "missing": missing}
 
 
 def clear_credentials(path: Path | None = None) -> bool:

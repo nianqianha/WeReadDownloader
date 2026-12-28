@@ -2,7 +2,7 @@
 // dedupe, dead-URL cache, and src rewriting. Mirrors weread_desktop.py.
 use crate::appendix::{image_extension, sha256_hex};
 use crate::error::{EResult, EngErr};
-use crate::http_client::HttpClient;
+use crate::http_client::{is_allowed_asset_url, HttpClient};
 use crate::logger;
 use crate::util::{join_url, safe_name};
 use regex::Regex;
@@ -14,6 +14,43 @@ use std::path::{Path, PathBuf};
 pub const IMAGE_LIMIT: usize = 64 * 1024 * 1024;
 pub const ARCHIVE_ENTRY_LIMIT: usize = 128 * 1024 * 1024;
 pub const ARCHIVE_LIMIT: usize = 512 * 1024 * 1024;
+pub const ARCHIVE_TOTAL_LIMIT: usize = 512 * 1024 * 1024;
+pub const ARCHIVE_MAX_ENTRIES: usize = 4096;
+const ARCHIVE_TAR_OVERHEAD_LIMIT: usize = 4 * 1024 * 1024;
+
+/// Caps total bytes pulled through a decompressor, including tar headers and
+/// skipped/non-file payloads that never reach the entry extraction budget.
+struct BoundedReader<R> {
+    inner: R,
+    read: usize,
+    limit: usize,
+}
+
+impl<R: Read> BoundedReader<R> {
+    fn new(inner: R, limit: usize) -> Self {
+        Self {
+            inner,
+            read: 0,
+            limit,
+        }
+    }
+}
+
+impl<R: Read> Read for BoundedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            self.read = self.read.saturating_add(n);
+            if self.read > self.limit {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "archive decompression exceeds limit",
+                ));
+            }
+        }
+        Ok(n)
+    }
+}
 
 pub struct ImageState {
     pub root: PathBuf,
@@ -180,14 +217,23 @@ pub fn extract_images(
         return Ok((HashMap::new(), Vec::new()));
     }
     let tar_url = join_url(&format!("{web_base}/"), tar_raw);
+    if !is_allowed_asset_url(&tar_url, web_base) {
+        logger::err(&format!(
+            "[IMAGE] refusing an untrusted chapter image archive URL: {tar_url}"
+        ));
+        return Ok((HashMap::new(), vec![format!("blocked-archive:{tar_url}")]));
+    }
     let uid = crate::util::clean_field(chapter.get("chapterUid"));
     let incoming = state.root.join("incoming");
     let _ = fs::create_dir_all(&incoming);
-    let resp = http.get(
+    let archive_guard = |u: &str| is_allowed_asset_url(u, web_base);
+    let resp = http.get_guarded_limited(
         &tar_url,
         &[("Referer".into(), referer.to_string())],
         90,
         true,
+        &archive_guard,
+        ARCHIVE_LIMIT,
     )?;
     if (400..500).contains(&resp.status) {
         logger::err(&format!(
@@ -233,9 +279,16 @@ pub fn extract_images(
     };
 
     let mut zip_ok = false;
+    let mut total_uncompressed = 0usize;
+    let mut entry_count = 0usize;
     if let Ok(mut archive) = zip::ZipArchive::new(std::io::Cursor::new(&body[..])) {
         zip_ok = true;
         for i in 0..archive.len() {
+            entry_count += 1;
+            if entry_count > ARCHIVE_MAX_ENTRIES {
+                dropped.push("archive-entry-limit".into());
+                break;
+            }
             let size;
             let entry_name;
             let mut data = Vec::new();
@@ -249,7 +302,9 @@ pub fn extract_images(
                 }
                 entry_name = basename(entry.name());
                 size = entry.size();
-                if size as usize > ARCHIVE_ENTRY_LIMIT {
+                if size as usize > ARCHIVE_ENTRY_LIMIT
+                    || total_uncompressed.saturating_add(size as usize) > ARCHIVE_TOTAL_LIMIT
+                {
                     dropped.push(format!("oversize {entry_name}"));
                     mapped.insert(entry_name, String::new());
                     continue;
@@ -259,80 +314,143 @@ pub fn extract_images(
                     continue;
                 }
             }
-            if data.len() > ARCHIVE_ENTRY_LIMIT {
+            if data.len() > ARCHIVE_ENTRY_LIMIT
+                || total_uncompressed.saturating_add(data.len()) > ARCHIVE_TOTAL_LIMIT
+            {
                 dropped.push(format!("oversize {entry_name}"));
                 mapped.insert(entry_name, String::new());
                 continue;
             }
+            total_uncompressed = total_uncompressed.saturating_add(data.len());
             handle_entry(entry_name, &data, state, &mut mapped, &mut dropped);
         }
     }
     if !zip_ok {
         let gz = body.len() >= 2 && body[0] == 0x1f && body[1] == 0x8b;
         let mut tar_err: Option<String> = None;
+        let tar_limit = ARCHIVE_TOTAL_LIMIT.saturating_add(ARCHIVE_TAR_OVERHEAD_LIMIT);
         if gz {
-            let decoder = flate2::read::GzDecoder::new(std::io::Cursor::new(&body[..]));
+            let decoder = BoundedReader::new(
+                flate2::read::GzDecoder::new(std::io::Cursor::new(&body[..])),
+                tar_limit,
+            );
             let mut archive = tar::Archive::new(decoder);
-            if let Ok(entries) = archive.entries() {
-                for entry in entries.flatten() {
-                    let path = entry
-                        .path()
-                        .map(|p| p.to_string_lossy().to_string())
-                        .unwrap_or_default();
-                    if !entry.header().entry_type().is_file() {
-                        continue;
-                    }
-                    let entry_name = basename(&path);
-                    let size = entry.size();
-                    let mut data = Vec::new();
-                    let mut entry = entry;
-                    if size as usize > ARCHIVE_ENTRY_LIMIT {
-                        dropped.push(format!("oversize {entry_name}"));
-                        mapped.insert(entry_name, String::new());
-                        continue;
-                    }
-                    let mut limited = (&mut entry).take((ARCHIVE_ENTRY_LIMIT as u64) + 1);
-                    if limited.read_to_end(&mut data).is_err() {
-                        continue;
-                    }
-                    if data.len() > ARCHIVE_ENTRY_LIMIT {
-                        dropped.push(format!("oversize {entry_name}"));
-                        mapped.insert(entry_name, String::new());
-                        continue;
-                    }
-                    handle_entry(entry_name, &data, state, &mut mapped, &mut dropped);
-                }
-            }
-        } else {
-            let mut archive = tar::Archive::new(std::io::Cursor::new(&body[..]));
             match archive.entries() {
                 Ok(entries) => {
-                    for entry in entries.flatten() {
+                    for entry in entries {
+                        let mut entry = match entry {
+                            Ok(e) => e,
+                            Err(e) => {
+                                tar_err = Some(e.to_string());
+                                break;
+                            }
+                        };
+                        entry_count += 1;
+                        if entry_count > ARCHIVE_MAX_ENTRIES {
+                            dropped.push("archive-entry-limit".into());
+                            break;
+                        }
                         let path = entry
                             .path()
                             .map(|p| p.to_string_lossy().to_string())
                             .unwrap_or_default();
+                        let size = entry.size();
                         if !entry.header().entry_type().is_file() {
+                            if size as usize > ARCHIVE_ENTRY_LIMIT
+                                || total_uncompressed.saturating_add(size as usize)
+                                    > ARCHIVE_TOTAL_LIMIT
+                            {
+                                dropped.push("archive-nonfile-oversize".into());
+                                break;
+                            }
+                            total_uncompressed = total_uncompressed.saturating_add(size as usize);
                             continue;
                         }
                         let entry_name = basename(&path);
-                        let size = entry.size();
                         let mut data = Vec::new();
-                        let mut entry = entry;
-                        if size as usize > ARCHIVE_ENTRY_LIMIT {
+                        if size as usize > ARCHIVE_ENTRY_LIMIT
+                            || total_uncompressed.saturating_add(size as usize)
+                                > ARCHIVE_TOTAL_LIMIT
+                        {
                             dropped.push(format!("oversize {entry_name}"));
                             mapped.insert(entry_name, String::new());
-                            continue;
+                            break;
                         }
                         let mut limited = (&mut entry).take((ARCHIVE_ENTRY_LIMIT as u64) + 1);
                         if limited.read_to_end(&mut data).is_err() {
-                            continue;
+                            tar_err = Some("tar entry read failed".into());
+                            break;
                         }
-                        if data.len() > ARCHIVE_ENTRY_LIMIT {
+                        if data.len() > ARCHIVE_ENTRY_LIMIT
+                            || total_uncompressed.saturating_add(data.len()) > ARCHIVE_TOTAL_LIMIT
+                        {
                             dropped.push(format!("oversize {entry_name}"));
                             mapped.insert(entry_name, String::new());
                             continue;
                         }
+                        total_uncompressed = total_uncompressed.saturating_add(data.len());
+                        handle_entry(entry_name, &data, state, &mut mapped, &mut dropped);
+                    }
+                }
+                Err(e) => tar_err = Some(e.to_string()),
+            }
+        } else {
+            let decoder = BoundedReader::new(std::io::Cursor::new(&body[..]), tar_limit);
+            let mut archive = tar::Archive::new(decoder);
+            match archive.entries() {
+                Ok(entries) => {
+                    for entry in entries {
+                        let mut entry = match entry {
+                            Ok(e) => e,
+                            Err(e) => {
+                                tar_err = Some(e.to_string());
+                                break;
+                            }
+                        };
+                        entry_count += 1;
+                        if entry_count > ARCHIVE_MAX_ENTRIES {
+                            dropped.push("archive-entry-limit".into());
+                            break;
+                        }
+                        let path = entry
+                            .path()
+                            .map(|p| p.to_string_lossy().to_string())
+                            .unwrap_or_default();
+                        let size = entry.size();
+                        if !entry.header().entry_type().is_file() {
+                            if size as usize > ARCHIVE_ENTRY_LIMIT
+                                || total_uncompressed.saturating_add(size as usize)
+                                    > ARCHIVE_TOTAL_LIMIT
+                            {
+                                dropped.push("archive-nonfile-oversize".into());
+                                break;
+                            }
+                            total_uncompressed = total_uncompressed.saturating_add(size as usize);
+                            continue;
+                        }
+                        let entry_name = basename(&path);
+                        let mut data = Vec::new();
+                        if size as usize > ARCHIVE_ENTRY_LIMIT
+                            || total_uncompressed.saturating_add(size as usize)
+                                > ARCHIVE_TOTAL_LIMIT
+                        {
+                            dropped.push(format!("oversize {entry_name}"));
+                            mapped.insert(entry_name, String::new());
+                            break;
+                        }
+                        let mut limited = (&mut entry).take((ARCHIVE_ENTRY_LIMIT as u64) + 1);
+                        if limited.read_to_end(&mut data).is_err() {
+                            tar_err = Some("tar entry read failed".into());
+                            break;
+                        }
+                        if data.len() > ARCHIVE_ENTRY_LIMIT
+                            || total_uncompressed.saturating_add(data.len()) > ARCHIVE_TOTAL_LIMIT
+                        {
+                            dropped.push(format!("oversize {entry_name}"));
+                            mapped.insert(entry_name, String::new());
+                            continue;
+                        }
+                        total_uncompressed = total_uncompressed.saturating_add(data.len());
                         handle_entry(entry_name, &data, state, &mut mapped, &mut dropped);
                     }
                 }
@@ -395,6 +513,7 @@ pub fn download_remote_images(
     let mut dropped: Vec<String> = Vec::new();
     let mut reported_dead: HashSet<String> = HashSet::new();
     let re = Regex::new(r#"(?i)(\bsrc\s*=\s*)(?:"([^"]*)"|'([^']*)')"#).unwrap();
+    let url_guard = |u: &str| is_allowed_asset_url(u, web_base);
     let mut result = String::with_capacity(xhtml.len());
     let mut last = 0usize;
     let mut errors: Option<EngErr> = None;
@@ -425,6 +544,12 @@ pub fn download_remote_images(
             continue;
         }
         let note_img = is_note_img_tag(xhtml, matched_start, m.end());
+        if !url_guard(&url) {
+            dropped.push(format!("blocked-url {url}"));
+            logger::err(&format!("[IMAGE] refusing an untrusted image URL: {url}"));
+            result.push_str(if note_img { "src=\"\"" } else { "" });
+            continue;
+        }
 
         if let Some(href) = url_to_href.get(&url).cloned() {
             if href.is_empty() {
@@ -443,7 +568,14 @@ pub fn download_remote_images(
             result.push_str(if note_img { "src=\"\"" } else { "" });
             continue;
         }
-        let resp = match http.get(&url, &[("Referer".into(), referer.to_string())], 45, true) {
+        let resp = match http.get_guarded_limited(
+            &url,
+            &[("Referer".into(), referer.to_string())],
+            45,
+            true,
+            &url_guard,
+            IMAGE_LIMIT,
+        ) {
             Ok(r) => r,
             Err(e) => {
                 errors = Some(e);
@@ -490,7 +622,8 @@ pub fn download_remote_images(
         if let Some(reused) = state.digests.get(&digest).cloned() {
             let href = format!("../images/{reused}");
             url_to_href.insert(url.clone(), href.clone());
-            mapping.insert(url_basename(&url), href.clone());
+            let base_key = url_basename(&url);
+            mapping.entry(base_key).or_insert_with(|| href.clone());
             result.push_str(&format!("{prefix}{quote}{href}{quote}"));
             continue;
         }
@@ -517,7 +650,8 @@ pub fn download_remote_images(
         state.digests.insert(digest, base.clone());
         let href = format!("../images/{base}");
         url_to_href.insert(url.clone(), href.clone());
-        mapping.insert(url_basename(&url), href.clone());
+        let base_key = url_basename(&url);
+        mapping.entry(base_key).or_insert_with(|| href.clone());
         if quote == '"' {
             result.push_str(&format!("{prefix}\"{href}\""));
         } else {
@@ -688,7 +822,11 @@ pub fn normalize_like_lxml(fragment: &str) -> String {
                         aval = body[vs..k].to_string();
                     }
                 }
-                if !aname.is_empty() {
+                let valid_attr = !aname.is_empty()
+                    && aname.bytes().all(|b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':' | b'.')
+                    });
+                if valid_attr {
                     attrs.push((aname, aval));
                 }
                 if k == start {
@@ -799,31 +937,159 @@ pub fn rewrite_images(xhtml: &str, mapping: &HashMap<String, String>) -> String 
     normalize_like_lxml(&out)
 }
 
+fn img_src_attr(tag: &str) -> Option<String> {
+    let bytes = tag.as_bytes();
+    let mut i = 1usize;
+    while i < bytes.len() {
+        while i < bytes.len()
+            && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/' || bytes[i] == b'>')
+        {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let ns = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'>'
+            && bytes[i] != b'/'
+        {
+            i += 1;
+        }
+        let name = &tag[ns..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let mut val = String::new();
+        if i < bytes.len() && bytes[i] == b'=' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                let q = bytes[i];
+                i += 1;
+                let vs = i;
+                while i < bytes.len() && bytes[i] != q {
+                    i += 1;
+                }
+                val = tag[vs..i].to_string();
+                if i < bytes.len() {
+                    i += 1;
+                }
+            } else {
+                let vs = i;
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                    i += 1;
+                }
+                val = tag[vs..i].to_string();
+            }
+        }
+        if name.eq_ignore_ascii_case("src") {
+            return Some(val);
+        }
+    }
+    None
+}
+
+fn img_tag_ranges(xhtml: &str) -> Vec<(usize, usize)> {
+    // Quote-aware tag boundary scan: regex [^>]* truncates on '>' inside attributes.
+    let b = xhtml.as_bytes();
+    let mut ranges = Vec::new();
+    let mut i = 0usize;
+    while i + 4 <= b.len() {
+        let is_open = b[i] == b'<'
+            && b[i + 1].eq_ignore_ascii_case(&b'i')
+            && b[i + 2].eq_ignore_ascii_case(&b'm')
+            && b[i + 3].eq_ignore_ascii_case(&b'g')
+            && (i + 4 == b.len()
+                || b[i + 4].is_ascii_whitespace()
+                || b[i + 4] == b'/'
+                || b[i + 4] == b'>');
+        if !is_open {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut j = i + 4;
+        let mut quote = 0u8;
+        let mut closed = false;
+        while j < b.len() {
+            let c = b[j];
+            if quote != 0 {
+                if c == quote {
+                    quote = 0;
+                }
+            } else if c == b'"' || c == b'\'' {
+                quote = c;
+            } else if c == b'>' {
+                j += 1;
+                closed = true;
+                break;
+            }
+            j += 1;
+        }
+        if closed {
+            ranges.push((start, j));
+            i = j;
+        } else {
+            ranges.push((start, b.len()));
+            break;
+        }
+    }
+    ranges
+}
+
 pub fn drop_unresolved_images(xhtml: &str, mapping: &HashMap<String, String>) -> (String, usize) {
-    let tag_re = Regex::new(r"(?i)<img\b[^>]*>").unwrap();
-    let src_re = Regex::new(r#"(?i)\bsrc\s*=\s*["']([^"']*)["']"#).unwrap();
     let mut out = String::with_capacity(xhtml.len());
     let mut last = 0usize;
     let mut removed = 0usize;
-    for m in tag_re.find_iter(xhtml) {
-        out.push_str(&xhtml[last..m.start()]);
-        last = m.end();
-        let tag = m.as_str();
-        let src = src_re
-            .captures(tag)
-            .map(|c| c.get(1).unwrap().as_str().to_string())
-            .unwrap_or_default();
-        if src.is_empty() || src.starts_with("http://") || src.starts_with("https://") {
+    for (start, end) in img_tag_ranges(xhtml) {
+        if start < last || end <= start || end > xhtml.len() {
+            continue;
+        }
+        out.push_str(&xhtml[last..start]);
+        last = end;
+        let tag = &xhtml[start..end];
+        let raw_src = match img_src_attr(tag) {
+            Some(s) => s.trim().to_string(),
+            None => {
+                removed += 1;
+                continue;
+            }
+        };
+        if raw_src.is_empty() {
+            removed += 1;
+            continue;
+        }
+        let lower = raw_src.to_ascii_lowercase();
+        let protocol_relative = raw_src.starts_with("//");
+        let remote =
+            lower.starts_with("http://") || lower.starts_with("https://") || protocol_relative;
+        let allowed_remote = if protocol_relative {
+            crate::http_client::is_allowed_asset_url(
+                &format!("https:{raw_src}"),
+                "https://weread.qq.com",
+            )
+        } else {
+            crate::http_client::is_allowed_asset_url(&raw_src, "https://weread.qq.com")
+        };
+        if remote && allowed_remote {
             out.push_str(tag);
             continue;
         }
-        let base = url_basename(&src);
+        if remote {
+            removed += 1;
+            continue;
+        }
+        let base = url_basename(&raw_src);
         if mapping.contains_key(&base) {
             out.push_str(tag);
             continue;
         }
         removed += 1;
-        // drop tag
     }
     out.push_str(&xhtml[last..]);
     (out, removed)
@@ -842,6 +1108,33 @@ pub fn hd_cover_url(url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn asset_urls_are_restricted_to_weread_hosts() {
+        let base = "https://weread.qq.com";
+        assert!(is_allowed_asset_url(
+            "https://weread.qq.com/Images/a.png",
+            base
+        ));
+        assert!(is_allowed_asset_url(
+            "https://cdn.weread.qq.com/Images/a.png",
+            base
+        ));
+        assert!(is_allowed_asset_url(
+            "https://wfqqreader-1.image.myqcloud.com/a.png",
+            base
+        ));
+        assert!(!is_allowed_asset_url(
+            "http://cdn.weread.qq.com/a.png",
+            base
+        ));
+        assert!(!is_allowed_asset_url("https://127.0.0.1/a.png", base));
+        assert!(!is_allowed_asset_url("https://evil.example/a.png", base));
+        assert!(!is_allowed_asset_url(
+            "https://weread.qq.com.evil.example/a.png",
+            base
+        ));
+    }
 
     #[test]
     fn basename_strips_traversal() {

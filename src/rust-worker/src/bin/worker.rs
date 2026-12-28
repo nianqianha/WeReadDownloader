@@ -223,6 +223,7 @@ fn run_main_args(args: &[String], warm_lua: Option<&Lua>) -> i32 {
 }
 
 fn serve_forever() -> i32 {
+    logger::set_serve_mode(true);
     let warm_lua = match Env::from_env(None).and_then(|env| lua_rt::load_lua(&env.plugin_dir)) {
         Ok(l) => l,
         Err(e) => {

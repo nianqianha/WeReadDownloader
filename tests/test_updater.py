@@ -5,6 +5,7 @@ requests；apply_update 只测"是否装在非管理员目录"的判定（真实
 本进程，不能跑）。
 """
 import importlib.util
+import os
 import sys
 import tempfile
 from pathlib import Path
@@ -35,7 +36,9 @@ def _release(tag="v1.0.5", prerelease=False, draft=False, asset="WeReadDownloade
         "draft": draft,
         "body": "修复了排队下载与自更新。",
         "assets": [{"name": asset,
-                    "browser_download_url": "https://example.com/" + asset}],
+                    "browser_download_url": ("https://github.com/nianqianha/WeReadDownloader/"
+                                             "releases/download/v1.0.5/" + asset),
+                    "digest": "sha256:" + "a" * 64}],
     }
 
 
@@ -102,11 +105,14 @@ class _FakeStreamResp:
 
 
 def test_download_setup_writes_file(monkeypatch):
+    import hashlib
     data = b"MZ" + b"\x00" * 1024  # 假 exe 头
+    expected = hashlib.sha256(data).hexdigest()
     monkeypatch.setattr(updater.requests, "get",
                         lambda *a, **k: _FakeStreamResp(data))
-    dest = Path(tempfile.gettempdir()) / "weread-test-setup.exe"
-    out = updater.download_setup("https://example.com/x.exe", dest=dest)
+    dest = Path(tempfile.gettempdir()) / ("weread-test-setup-%d.exe" % os.getpid())
+    url = updater._setup_url_for("v1.0.5")
+    out = updater.download_setup(url, expected, dest=dest)
     assert out is not None and out.exists()
     assert out.read_bytes() == data
     out.unlink(missing_ok=True)
@@ -116,7 +122,25 @@ def test_download_setup_returns_none_on_error(monkeypatch):
     def _boom(*a, **k):
         raise RuntimeError("download failed")
     monkeypatch.setattr(updater.requests, "get", _boom)
-    assert updater.download_setup("https://example.com/x.exe") is None
+    assert updater.download_setup(updater._setup_url_for("v1.0.5"), "a" * 64) is None
+
+
+def test_download_setup_rejects_untrusted_url_and_bad_hash(monkeypatch):
+    data = b"MZtest"
+    monkeypatch.setattr(updater.requests, "get",
+                        lambda *a, **k: _FakeStreamResp(data))
+    assert updater.download_setup("https://example.com/x.exe", "a" * 64) is None
+    assert updater.download_setup(updater._setup_url_for("v1.0.5"), "b" * 64) is None
+    assert updater.download_setup(updater._setup_url_for("v1.0.5"), "") is None
+
+
+def test_parse_release_rejects_untrusted_asset_or_missing_digest():
+    bad_url = _release()
+    bad_url["assets"][0]["browser_download_url"] = "https://evil.example/WeReadDownloader-Setup.exe"
+    assert updater.parse_release(bad_url) is None
+    no_digest = _release()
+    no_digest["assets"][0].pop("digest")
+    assert updater.parse_release(no_digest) is None
 
 
 # ---------------------------------------------------------------- 安装位置判定
@@ -159,39 +183,20 @@ def test_tag_from_url_accepts_only_plain_stable_tags():
     assert updater._tag_from_url("https://github.com/o/r/releases") is None
 
 
-def test_page_fallback_used_when_api_rate_limited(monkeypatch):
-    """api.github.com 403（本机实测的限流形态）时，网页 302 源要顶上。"""
+def test_fallback_sources_are_not_trusted_without_digest(monkeypatch):
+    """API 被限流时不再退回网页/atom（它们拿不到安装包摘要）。"""
+    called = []
+
     def router(url, **kw):
+        called.append(url)
         if url.startswith("https://api.github.com"):
             return _FakeResp(403, {})
-        if url == updater.RELEASES_PAGE:
-            return _FakeUrlResp(200, url="https://github.com/nianqianha/WeReadDownloader/releases/tag/v1.0.6")
-        if url.endswith("/WeReadDownloader-Setup.exe"):
-            return _FakeUrlResp(200)          # HEAD 探活
-        raise AssertionError("unexpected url " + str(url))
+        raise AssertionError("fallback source must not be requested: " + str(url))
+
     monkeypatch.setattr(updater.requests, "get", router)
     monkeypatch.setattr(updater.requests, "head", lambda *a, **k: _FakeUrlResp(200))
-    latest = updater.fetch_latest()
-    assert latest and latest["source"] == "web" and latest["version"] == "1.0.6", latest
-    assert latest["setup_url"].endswith("/download/v1.0.6/WeReadDownloader-Setup.exe")
-
-
-def test_atom_fallback_skips_prerelease_tags(monkeypatch):
-    atom = ('<feed><entry><id>https://github.com/o/r/releases/tag/v1.1.0-beta</id></entry>'
-            '<entry><id>https://github.com/o/r/releases/tag/v1.0.6</id></entry></feed>')
-
-    def router(url, **kw):
-        if url.startswith("https://api.github.com") or url == updater.RELEASES_PAGE:
-            return _FakeResp(503, {})
-        if url == updater.RELEASES_ATOM:
-            return _FakeUrlResp(200, text=atom)
-        if url.endswith("/WeReadDownloader-Setup.exe"):
-            return _FakeUrlResp(200)
-        raise AssertionError("unexpected url " + str(url))
-    monkeypatch.setattr(updater.requests, "get", router)
-    monkeypatch.setattr(updater.requests, "head", lambda *a, **k: _FakeUrlResp(200))
-    latest = updater.fetch_latest()
-    assert latest and latest["source"] == "atom" and latest["version"] == "1.0.6", latest
+    assert updater.fetch_latest() is None
+    assert all(u.startswith("https://api.github.com") for u in called)
 
 
 def test_all_sources_down_stays_silent(monkeypatch):

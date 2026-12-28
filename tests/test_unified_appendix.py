@@ -226,6 +226,28 @@ class TestBuildAppendix(unittest.TestCase):
         self.assertIn("若：指示代词，你；尔。", xhtml.decode("utf-8"))
         self.assertEqual(manifest["appendix"]["notes"], 1)
 
+    def test_crafted_thought_ids_are_sanitized(self):
+        entry = ua.ThoughtEntry(
+            chapter_uid='22" onload="x', range_key='0-10', quote="q",
+            items=[ua.ThoughtItem("作者", "内容")])
+        data = ua.build_thoughts_part(
+            [("章", "chapter-0001.xhtml", [], [entry])], set())
+        text = data.decode("utf-8")
+        self.assertNotIn('onload="x', text)
+        self.assertIn('id="wrfn-22__onload__x-0-10"', text)
+        self.assertIn('#wrbadge-22__onload__x-0-10', text)
+
+    def test_load_reviews_rejects_malformed_range(self):
+        self._write_reviews([
+            {"chapter_uid": "1", "reviews": [
+                {"range": '0-1" onclick="x', "pageReviews": [
+                    {"likesCount": 1, "review": {"content": "坏"}}]},
+                {"range": "0-1", "pageReviews": [
+                    {"likesCount": 1, "review": {"content": "好"}}]}]},
+        ])
+        rows = ua.load_reviews(self.reviews)
+        self.assertEqual(list(rows["1"].keys()), ["0-1"])
+
     def test_empty_note_alt_is_dropped(self):
         # alt 缺失/空：整段死图删掉，不留空角标
         self._write_reviews([])

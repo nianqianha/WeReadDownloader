@@ -33,6 +33,29 @@ from html import unescape
 from pathlib import Path
 from typing import Any
 
+import posixpath
+
+
+def _safe_id_fragment(value: Any) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_-]", "_", str(value))
+    return cleaned or "x"
+
+
+def _attr_escape(value: Any) -> str:
+    return (str(value).replace("&", "&amp;").replace('"', "&quot;")
+            .replace("<", "&lt;").replace(">", "&gt;"))
+
+
+def _clean_xhtml_text(value: Any, limit: int = 8000) -> str:
+    # Bound untrusted note text and strip XML-invalid controls; escaping is lxml's job.
+    text = str(value).replace("\r", " ").replace("\n", " ").replace("\t", " ")
+    def _xml_ok(ch: str) -> bool:
+        cp = ord(ch)
+        return (cp == 0x20 or 0x20 <= cp <= 0xD7FF
+                or 0xE000 <= cp <= 0xFFFD or 0x10000 <= cp <= 0x10FFFF)
+    text = "".join(ch for ch in text if _xml_ok(ch))
+    return text[:limit]
+
 from lxml import etree
 
 XHTML = "http://www.w3.org/1999/xhtml"
@@ -253,6 +276,13 @@ def q(tag: str) -> str:
     return "{%s}%s" % (XHTML, tag)
 
 
+def _safe_likes(value: Any) -> int:
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
 def load_reviews(path: Path) -> dict[str, dict[str, ThoughtEntry]]:
     """读 reviews.jsonl，按 (chapter_uid, range) 组织想法。
 
@@ -276,7 +306,7 @@ def load_reviews(path: Path) -> dict[str, dict[str, ThoughtEntry]]:
             bucket = rows.setdefault(uid, {})
             for rv in row.get("reviews") or []:
                 range_key = str(rv.get("range") or "")
-                if not range_key:
+                if not re.fullmatch(r"[0-9]+-[0-9]+", range_key):
                     continue
                 items: list[ThoughtItem] = []
                 for pr in rv.get("pageReviews") or []:
@@ -288,7 +318,7 @@ def load_reviews(path: Path) -> dict[str, dict[str, ThoughtEntry]]:
                     items.append(ThoughtItem(
                         author=str(author.get("nick") or author.get("name") or "匿名"),
                         content=content,
-                        likes=int(pr.get("likesCount") or 0),
+                        likes=_safe_likes(pr.get("likesCount")),
                     ))
                 if not items:
                     continue
@@ -343,9 +373,12 @@ def rewrite_badges(xhtml: str, chapter_uid: str,
         r'(?=[^>]*\bhref="#wrthought-\d+-(?P<uid>\d+)-(?P<range>\d+-\d+)")'
         r'[^>]*>.*?</a>', re.S)
 
+    safe_chapter_uid = _safe_id_fragment(chapter_uid)
+    safe_thoughts_file = _attr_escape(thoughts_file)
+
     def _sub(m: re.Match[str]) -> str:
         uid, range_key = m.group("uid"), m.group("range")
-        if uid != chapter_uid:
+        if _safe_id_fragment(uid) != safe_chapter_uid:
             return m.group(0)
         entry = known.get(range_key)
         if entry is None:
@@ -359,9 +392,10 @@ def rewrite_badges(xhtml: str, chapter_uid: str,
             if um:
                 entry.quote = re.sub(r"<[^>]+>", "", um.group(1)).strip()
         placed.add(range_key)
+        safe_uid = _safe_id_fragment(uid)
         badge = ('<span class="wr-fn-ref"><a epub:type="noteref" role="doc-noteref" '
                  'href="%s#wrfn-%s-%s" id="wrbadge-%s-%s">[%d]</a></span>'
-                 % (thoughts_file, uid, range_key, uid, range_key,
+                 % (safe_thoughts_file, safe_uid, range_key, safe_uid, range_key,
                     max(1, len(entry.items))))
         return anchor + badge
 
@@ -391,26 +425,28 @@ def rewrite_notes(xhtml: str, chapter_uid: str,
     """
     notes: list[tuple[str, str, str]] = []
     seq = [0]
+    safe_chapter_uid = _safe_id_fragment(chapter_uid)
+    safe_notes_file = _attr_escape(notes_file)
 
     def _sub(m: re.Match[str]) -> str:
         tag = m.group(0)
         alt = re.search(r'\balt="([^"]*)"', tag, re.I)
         title = re.search(r'\btitle="([^"]*)"', tag, re.I)
         raw = (alt.group(1) if alt else "") or (title.group(1) if title else "")
-        text = unescape(raw).replace("\r", " ").replace("\n", " ").strip()
+        text = _clean_xhtml_text(unescape(raw)).strip()
         if not text:
             # 没注文的空角标（alt 缺失）：整段删掉，不留死图
             return ""
         seq[0] += 1
         n = seq[0]
-        target = "note-%s-%d" % (chapter_uid, n)
-        badge = "notebadge-%s-%d" % (chapter_uid, n)
+        target = "note-%s-%d" % (safe_chapter_uid, n)
+        badge = "notebadge-%s-%d" % (safe_chapter_uid, n)
         notes.append((target, badge, text))
         # 角标贴位图（issue #96）；alt 保留「注」，阅读器丢图时仍是可读文字。
         return ('<a class="wr-fn-mark" epub:type="noteref" role="doc-noteref" '
                 'href="%s#%s" id="%s">'
                 '<img src="../images/note-badge.png" alt="注"/></a>'
-                % (notes_file, target, badge))
+                % (safe_notes_file, target, badge))
 
     rewritten = _FOOTNOTE_IMG_RE.sub(_sub, xhtml)
     return rewritten, notes
@@ -464,8 +500,10 @@ def _add_note(body, target_id: str, badge_id: str, text: str,
 
 def _add_thought(body, entry, is_orphan: bool, chapter_file: str,
                  chapter_title: str | None = None) -> None:
-    target_id = "wrfn-%s-%s" % (entry.chapter_uid, entry.range_key)
-    ref_id = "wrbadge-%s-%s" % (entry.chapter_uid, entry.range_key)
+    safe_uid = _safe_id_fragment(entry.chapter_uid)
+    safe_range = _safe_id_fragment(entry.range_key)
+    target_id = "wrfn-%s-%s" % (safe_uid, safe_range)
+    ref_id = "wrbadge-%s-%s" % (safe_uid, safe_range)
     aside = etree.SubElement(body, q("aside"))
     aside.set("{%s}type" % EPUBNS, "footnote")
     aside.set("id", target_id)
@@ -490,16 +528,16 @@ def _add_thought(body, entry, is_orphan: bool, chapter_file: str,
     if entry.quote:
         quote = etree.SubElement(p, q("span"))
         quote.set("class", "wr-ap-quote")
-        quote.text = " 「%s」" % entry.quote
+        quote.text = " 「%s」" % _clean_xhtml_text(entry.quote)
     for item in entry.items:
         ip = etree.SubElement(aside, q("p"))
         ip.set("class", "wr-ap-item")
         au = etree.SubElement(ip, q("b"))
         au.set("class", "wr-ap-author")
-        au.text = item.author
+        au.text = _clean_xhtml_text(item.author, 512)
         tx = etree.SubElement(ip, q("span"))
         tx.set("class", "wr-ap-text")
-        tx.text = " " + item.content
+        tx.text = " " + _clean_xhtml_text(item.content)
         if item.likes:
             lk = etree.SubElement(ip, q("span"))
             lk.set("class", "wr-ap-likes")
@@ -655,7 +693,8 @@ def build_appendix(chapter_paths: list[tuple[str, str, Path]],
     # 注与想法同一套规则。
     file_ids: dict[str, set[str]] = {}
     for name, data in files:
-        file_ids[name] = set(re.findall(r'<aside[^>]*id="([^"]+)"', data.decode("utf-8")))
+        file_ids[name] = set(re.findall(r'<aside[^>]*id="([^"]+)"',
+                                        data.decode("utf-8", "replace")))
     broken = []
     for uid, body in rewritten_bodies:
         for target, anchor in re.findall(r'href="([^"]+\.xhtml)#([^"]+)"', body):

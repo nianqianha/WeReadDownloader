@@ -102,6 +102,7 @@ fn first_string(v: Value) -> Option<String> {
 pub fn load_lua(plugin_dir: &Path) -> Result<Lua, String> {
     let lib_dir = plugin_dir.join("weread").join("lib");
     let lua = Lua::new();
+    let _ = lua.set_memory_limit(256 * 1024 * 1024);
     let decode = lua
         .create_function(|lua, raw: mlua::String| -> mlua::Result<Value> {
             let bytes = raw.as_bytes().to_vec();

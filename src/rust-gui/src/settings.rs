@@ -46,7 +46,11 @@ pub fn build_settings_lua(
         "  cookies = {".to_string(),
     ];
     for (key, value) in cookies {
-        lines.push(format!("    {key} = \"{}\",", lua_quote(value)));
+        lines.push(format!(
+            "    [\"{}\"] = \"{}\",",
+            lua_quote(key),
+            lua_quote(value)
+        ));
     }
     lines.push("  },".to_string());
     lines.push(format!("  wr_ticket = \"{}\",", lua_quote(wr_ticket)));
@@ -70,7 +74,7 @@ pub fn validate(api_key: &str) -> String {
     String::new()
 }
 
-pub fn validate_creds(api_key: &str, _skey: &str) -> String {
+pub fn validate_creds(api_key: &str, skey: &str) -> String {
     let api_key = api_key.trim();
     if api_key.is_empty() {
         return "请填写 API Key。".to_string();
@@ -81,29 +85,45 @@ pub fn validate_creds(api_key: &str, _skey: &str) -> String {
     if api_key.len() < 12 {
         return "API Key 看起来太短了，请确认复制完整。".to_string();
     }
+    if skey.trim().is_empty() {
+        return "请填写 wr_skey。".to_string();
+    }
     String::new()
 }
 
-pub fn write_settings(
-    path: &Path,
-    api_key: &str,
-    cookies: &[(String, String)],
-) -> std::io::Result<PathBuf> {
+/// Write only the long-lived api_key into the Lua base file. Session cookies
+/// live exclusively in the DPAPI-sealed overlay (save_session_overlay).
+pub fn write_settings(path: &Path, api_key: &str) -> std::io::Result<PathBuf> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let text = build_settings_lua(api_key.trim(), cookies, "", "");
-    let temp = path.with_extension(format!(
-        "{}.tmp",
-        path.extension().and_then(|e| e.to_str()).unwrap_or("lua")
-    ));
+    let text = build_settings_lua(api_key.trim(), &[], "", "");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("settings");
+    let temp = path.with_file_name(format!(".{name}.tmp-{}-{nanos}", std::process::id()));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
     {
-        let mut fh = fs::File::create(&temp)?;
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    {
+        let mut fh = options.open(&temp)?;
         fh.write_all(text.as_bytes())?;
         fh.flush()?;
         fh.sync_all()?;
     }
-    fs::rename(&temp, path)?;
+    if let Err(e) = fs::rename(&temp, path) {
+        let _ = fs::remove_file(&temp);
+        return Err(e);
+    }
     Ok(path.to_path_buf())
 }
 
@@ -486,9 +506,39 @@ pub fn save_session_overlay(
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let temp = path.with_extension("json.tmp");
-    fs::write(&temp, stored).map_err(|e| e.to_string())?;
-    fs::rename(&temp, &path).map_err(|e| e.to_string())?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let temp = path.with_file_name(format!(
+        ".{}.tmp-{}-{nanos}",
+        path.file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("session"),
+        std::process::id()
+    ));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    {
+        use std::io::Write;
+        let mut fh = options.open(&temp).map_err(|e| e.to_string())?;
+        fh.write_all(&stored).map_err(|e| e.to_string())?;
+        fh.flush().map_err(|e| e.to_string())?;
+    }
+    if let Err(e) = fs::rename(&temp, &path) {
+        let _ = fs::remove_file(&temp);
+        return Err(format!("save session overlay: {e}"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+    }
     Ok(())
 }
 
@@ -497,13 +547,13 @@ pub fn load_saved_session_from(path: &Path) -> Map<String, Value> {
         Ok(b) => b,
         Err(_) => return Map::new(),
     };
-    let plain = if blob.starts_with(PROTECTED_MAGIC) {
-        match unprotect(&blob[PROTECTED_MAGIC.len()..]) {
-            Ok(p) => p,
-            Err(_) => return Map::new(),
-        }
-    } else {
-        blob
+    if !blob.starts_with(PROTECTED_MAGIC) {
+        // Windows 下只接受 DPAPI 密封的 overlay；明文 JSON 不再当作会话。
+        return Map::new();
+    }
+    let plain = match unprotect(&blob[PROTECTED_MAGIC.len()..]) {
+        Ok(p) => p,
+        Err(_) => return Map::new(),
     };
     match serde_json::from_slice::<Value>(&plain) {
         Ok(Value::Object(m)) => m,
@@ -585,18 +635,75 @@ pub fn base_file_shape_ok(settings: &Path) -> bool {
         .unwrap_or(false)
 }
 
+pub fn write_manual_credentials(api_key: &str, skey: &str) -> Result<(), String> {
+    let base = settings_path();
+    let old_base = fs::read(&base).ok();
+    write_settings(&base, api_key).map_err(|e| e.to_string())?;
+    let cookies = vec![("wr_skey".to_string(), skey.to_string())];
+    if let Err(e) = save_session_overlay(api_key, &cookies, "") {
+        let rollback = match old_base {
+            Some(bytes) => fs::write(&base, bytes),
+            None => match fs::remove_file(&base) {
+                Ok(()) => Ok(()),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(err) => Err(err),
+            },
+        };
+        if let Err(rb) = rollback {
+            return Err(format!("{e}; rollback failed: {rb}"));
+        }
+        return Err(e);
+    }
+    Ok(())
+}
+
 pub fn clear_session() -> bool {
-    fs::remove_file(session_path()).is_ok()
+    let session = session_path();
+    let mut removed = false;
+    if fs::symlink_metadata(&session).is_ok() {
+        if fs::remove_file(&session).is_err() || fs::symlink_metadata(&session).is_ok() {
+            return false;
+        }
+        removed = true;
+    }
+    // Legacy base files may still carry session cookies; scrub them while
+    // keeping the api_key that the "仅退出会话" choice promises to retain.
+    let settings = settings_path();
+    if fs::symlink_metadata(&settings).is_ok() {
+        let Some(base) = read_base_settings(&settings) else {
+            if fs::remove_file(&settings).is_err() || fs::symlink_metadata(&settings).is_ok() {
+                return false;
+            }
+            removed = true;
+            return removed;
+        };
+        if !base.cookies.is_empty() || !base.wr_ticket.is_empty() || !base.wr_wrpa.is_empty() {
+            if write_settings(&settings, &base.api_key).is_err() {
+                return false;
+            }
+            match read_base_settings(&settings) {
+                Some(after)
+                    if after.cookies.is_empty()
+                        && after.wr_ticket.is_empty()
+                        && after.wr_wrpa.is_empty() => {}
+                _ => return false,
+            }
+            removed = true;
+        }
+    }
+    removed
 }
 
 pub fn clear_all_credentials() -> bool {
     let mut removed = false;
     for p in [session_path(), settings_path()] {
-        if fs::remove_file(&p).is_ok() {
+        if fs::symlink_metadata(&p).is_ok() && fs::remove_file(&p).is_ok() {
             removed = true;
         }
     }
     removed
+        && fs::symlink_metadata(session_path()).is_err()
+        && fs::symlink_metadata(settings_path()).is_err()
 }
 
 #[cfg(test)]
@@ -616,7 +723,11 @@ mod tests {
         );
         assert_eq!(validate("wrk-testkey123456"), "");
         assert_eq!(validate_creds("", ""), "请填写 API Key。");
-        assert_eq!(validate_creds("wrk-testkey123456", ""), "");
+        assert_eq!(
+            validate_creds("wrk-fake-0000000000000000", ""),
+            "请填写 wr_skey。"
+        );
+        assert_eq!(validate_creds("wrk-fake-0000000000000000", "skey"), "");
     }
 
     #[test]
@@ -624,13 +735,37 @@ mod tests {
         let root = std::env::temp_dir().join(format!("weread-gui-settings-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let path = root.join("weread-live-settings.lua");
-        let cookies = vec![("wr_skey".to_string(), "a\"b\\c".to_string())];
-        write_settings(&path, "wrk-testkey123456", &cookies).unwrap();
+        write_settings(&path, "wrk-testkey123456").unwrap();
         let base = read_base_settings(&path).unwrap();
         assert_eq!(base.api_key, "wrk-testkey123456");
-        assert_eq!(base.cookies.get("wr_skey").unwrap(), "a\"b\\c");
-        assert!(!root.join("weread-live-settings.lua.tmp").exists());
+        assert!(base.cookies.is_empty());
+        let leftovers: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name() != "weread-live-settings.lua")
+            .collect();
+        assert!(leftovers.is_empty());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cookie_names_are_quoted_and_cannot_escape_lua_table() {
+        let key = "wr\"] = \"x\"; os.execute(\"calc\") --\nnext".to_string();
+        let text = build_settings_lua("wrk-test", &[(key.clone(), "v".into())], "", "");
+        let start = text.find("return ").unwrap();
+        let table = parse_settings_literal(&text[start + 7..]).unwrap();
+        match table.get("cookies") {
+            Some(SettingValue::Table(c)) => {
+                assert_eq!(
+                    c.get(&key).map(|v| match v {
+                        SettingValue::Str(s) => s.as_str(),
+                        _ => "",
+                    }),
+                    Some("v")
+                );
+            }
+            other => panic!("cookies table missing: {:?}", other),
+        }
     }
 
     #[test]
@@ -660,21 +795,22 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         let settings = root.join("weread-live-settings.lua");
         let session = root.join("session-cookies.json");
-        write_settings(&settings, "wrk-testkey123456", &[]).unwrap();
+        write_settings(&settings, "wrk-testkey123456").unwrap();
         assert!(has_api_key(&settings));
         assert!(!credentials_usable_with(&settings, &session));
-        fs::write(
-            &session,
-            r#"{"cookies":{"wr_skey":"abc"},"api_key":"fake"}"#,
-        )
-        .unwrap();
-        assert!(credentials_usable_with(&settings, &session));
-        assert_eq!(
-            saved_session_cookies(&load_saved_session_from(&session))
-                .get("wr_skey")
-                .unwrap(),
-            "abc"
-        );
+        let raw = r#"{"cookies":{"wr_skey":"abc"},"api_key":"fake"}"#;
+        fs::write(&session, raw).unwrap();
+        assert!(!credentials_usable_with(&settings, &session));
+        if let Ok(blob) = protect(raw.as_bytes()) {
+            fs::write(&session, blob).unwrap();
+            assert!(credentials_usable_with(&settings, &session));
+            assert_eq!(
+                saved_session_cookies(&load_saved_session_from(&session))
+                    .get("wr_skey")
+                    .unwrap(),
+                "abc"
+            );
+        }
         let _ = fs::remove_dir_all(&root);
     }
 }

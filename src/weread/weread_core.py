@@ -82,8 +82,16 @@ WORKER_NAME = "WeReadWorker.exe"
 _SECRET_PATTERNS = (
     re.compile(r"(?i)(authorization\s*[:=]\s*)(?:bearer\s+)?([^\s,;]+)"),
     re.compile(r"(?i)(bearer\s+)([A-Za-z0-9._~+/=-]{6,})"),
-    re.compile(r"(?i)\b((?:api[_-]?key|apikey|wr_skey|wr_ticket|wr_wrpa)\s*[:=]\s*)([^\s,;]+)"),
-    re.compile(r"(?i)\b((?:wr_skey|wr_ticket|wr_wrpa|vid|sid)=)([^&;\s]+)"),
+    re.compile(
+        r"(?i)((?:\"|')?\b(?:api[_-]?key|apikey|wr_skey|skey|wr_ticket|wr_wrpa|vid|sid|access_token|token)(?:\"|')?\s*[:=]\s*)"
+        r"(?:\"[^\"]*\"|'[^']*'|[^\s,;}&]+)"
+    ),
+    re.compile(r"(?i)\b((?:wr_skey|skey|wr_ticket|wr_wrpa|vid|sid|access_token|token)=)([^&;\s]+)"),
+    re.compile(r"(?i)(cookie\s*:\s*)([^\r\n]+)"),
+    re.compile(
+        r"(?i)(\[\s*[\"'](?:api[_-]?key|apikey|wr_skey|skey|wr_ticket|wr_wrpa|vid|sid|access_token|token)[\"']\s*\]\s*[:=]\s*)"
+        r"(?:\"[^\"]*\"|'[^']*'|[^\s,;}&]+)"
+    ),
 )
 
 ERRORS_ZH = (
@@ -293,10 +301,8 @@ def worker_command(args: list[str]) -> list[str] | None:
     """Resolve the hidden worker process; None means the bundle is incomplete."""
     if not FROZEN:
         return [sys.executable, str(Path(__file__).with_name("weread_worker.py")), *args]
-    override = os.environ.get("WEREAD_WORKER_EXE", "").strip()
     exe_dir = Path(sys.executable).resolve().parent
-    candidates = [Path(override)] if override else []
-    candidates += [
+    candidates = [
         exe_dir / "worker" / WORKER_NAME,
         exe_dir.parent / "WeReadWorker" / WORKER_NAME,
         exe_dir / "WeReadWorker" / WORKER_NAME,
