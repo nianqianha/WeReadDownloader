@@ -276,64 +276,6 @@ def _is_installed_under_program_files(exe_path: Path) -> bool:
     return any(("/" + t.replace(" ", " ") + "/") in lowered or lowered.endswith(t) for t in triggers)
 
 
-def _authenticode_valid(path: Path) -> bool:
-    """Require a trusted Windows Authenticode signature before execution."""
-    if os.name != "nt":
-        return False
-    import ctypes
-    from ctypes import wintypes
-
-    class GUID(ctypes.Structure):
-        _fields_ = [("Data1", wintypes.DWORD), ("Data2", wintypes.WORD),
-                    ("Data3", wintypes.WORD), ("Data4", ctypes.c_ubyte * 8)]
-
-    class WINTRUST_FILE_INFO(ctypes.Structure):
-        _fields_ = [("cbStruct", wintypes.DWORD),
-                    ("pcwszFilePath", wintypes.LPCWSTR),
-                    ("hFile", wintypes.HANDLE),
-                    ("pgKnownSubject", ctypes.c_void_p)]
-
-    class WINTRUST_DATA(ctypes.Structure):
-        _fields_ = [("cbStruct", wintypes.DWORD),
-                    ("pPolicyCallbackData", ctypes.c_void_p),
-                    ("pSIPClientData", ctypes.c_void_p),
-                    ("dwUIChoice", wintypes.DWORD),
-                    ("fdwRevocationChecks", wintypes.DWORD),
-                    ("dwUnionChoice", wintypes.DWORD),
-                    ("pFile", ctypes.POINTER(WINTRUST_FILE_INFO)),
-                    ("dwStateAction", wintypes.DWORD),
-                    ("hWVTStateData", wintypes.HANDLE),
-                    ("pwszURLReference", wintypes.LPCWSTR),
-                    ("dwProvFlags", wintypes.DWORD),
-                    ("dwUIContext", wintypes.DWORD),
-                    ("pSignatureSettings", ctypes.c_void_p)]
-
-    guid = GUID(0x00AAC56B, 0xCD44, 0x11D0,
-                (ctypes.c_ubyte * 8)(0x8C, 0xC2, 0x00, 0xC0,
-                                     0x4F, 0xC2, 0x95, 0xEE))
-    info = WINTRUST_FILE_INFO()
-    info.cbStruct = ctypes.sizeof(WINTRUST_FILE_INFO)
-    info.pcwszFilePath = str(path)
-    info.hFile = None
-    info.pgKnownSubject = None
-    data = WINTRUST_DATA()
-    data.cbStruct = ctypes.sizeof(WINTRUST_DATA)
-    data.dwUIChoice = 2          # WTD_UI_NONE
-    data.fdwRevocationChecks = 0  # WTD_REVOKE_NONE
-    data.dwUnionChoice = 1        # WTD_CHOICE_FILE
-    data.pFile = ctypes.pointer(info)
-    data.dwStateAction = 0        # WTD_STATEACTION_IGNORE
-    data.dwProvFlags = 0
-    data.dwUIContext = 0
-    data.pSignatureSettings = None
-    try:
-        result = ctypes.windll.wintrust.WinVerifyTrust(
-            None, ctypes.byref(guid), ctypes.byref(data))
-    except Exception:
-        return False
-    return result == 0
-
-
 def _locked_installer_hash(path: Path):
     """Open with FILE_SHARE_READ only (no write/delete) and hash the handle."""
     if os.name != "nt":
@@ -374,7 +316,9 @@ def apply_update(setup_path: Path, expected_sha256: str) -> bool:
     import ctypes
     from ctypes import wintypes
     handle, digest = _locked_installer_hash(Path(setup_path))
-    if digest != expected or not _authenticode_valid(Path(setup_path)):
+    # 安装包本身未签名（发版流程没有代码签名证书），不能把 Authenticode
+    # 当硬性前置条件；来源由 GitHub API 的 sha256 digest + HTTPS 保证。
+    if digest != expected:
         if handle and os.name == "nt":
             ctypes.windll.kernel32.CloseHandle(handle)
         return False
