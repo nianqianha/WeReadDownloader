@@ -116,8 +116,8 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
             "book_id is required unless --check-auth, --search, or --probe-book is used".into(),
         );
     }
-    if !(1..=4).contains(&o.jobs) {
-        return Err("--jobs must be between 1 and 4".into());
+    if o.jobs != 1 {
+        return Err("--jobs 只支持 1：本软件只支持排队串行下载，不支持并发；并发请求容易触发微信读书风控甚至封号".into());
     }
     Ok(o)
 }
@@ -315,10 +315,13 @@ fn serve_forever() -> i32 {
 fn print_help() {
     println!("usage: weread-worker [-h] [--check-auth] [--search SEARCH] [--book-info BOOK_INFO]");
     println!("                     [--probe-book PROBE_BOOK] [--probe-chapter PROBE_CHAPTER]");
-    println!("                     [--shelf] [--serve] [--login] [--output OUTPUT] [--jobs JOBS]");
+    println!("                     [--shelf] [--serve] [--login] [--output OUTPUT] [--jobs 1]");
     println!("                     [--no-thoughts] [--no-annotations] [--no-underline-marks]");
     println!("                     [--unified-appendix] [--appendix-scope both|notes|thoughts]");
     println!("                     [--translation bilingual|translation|original] [book_id]");
+    println!(
+        "下载只支持排队串行（--jobs 固定为 1），不支持并发；并发请求容易触发微信读书风控甚至封号。"
+    );
 }
 
 fn main() {

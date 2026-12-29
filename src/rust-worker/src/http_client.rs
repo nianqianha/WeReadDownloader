@@ -109,7 +109,7 @@ impl HttpClient {
         let Ok(base) = url::Url::parse(&self.web_base) else {
             return false;
         };
-        same_origin(&url, &base)
+        same_origin_or_subdomain(&url, &base)
     }
 
     fn absorb_cookies(&mut self, headers: &HeaderMap, response_url: &str) {
@@ -402,6 +402,26 @@ pub fn same_origin(a: &url::Url, b: &url::Url) -> bool {
         && a.port_or_known_default() == b.port_or_known_default()
 }
 
+pub fn same_origin_or_subdomain(a: &url::Url, b: &url::Url) -> bool {
+    if !a.scheme().eq_ignore_ascii_case(b.scheme())
+        || a.port_or_known_default() != b.port_or_known_default()
+    {
+        return false;
+    }
+    let Some(base_host) = b.host_str() else {
+        return false;
+    };
+    let Some(host) = a.host_str() else {
+        return false;
+    };
+    let base_host = base_host.trim_end_matches('.').to_ascii_lowercase();
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if base_host.is_empty() {
+        return false;
+    }
+    host == base_host || host.ends_with(&format!(".{base_host}"))
+}
+
 fn origin_of(raw: &str) -> Option<(String, String, Option<u16>)> {
     let u = url::Url::parse(raw).ok()?;
     Some((
@@ -457,6 +477,7 @@ pub fn is_allowed_asset_url(raw: &str, web_base: &str) -> bool {
         "myqcloud.com",
         "qcloud.com",
         "gtimg.cn",
+        "gfp.tencent-cloud.com",
     ];
     ALLOWED
         .iter()
@@ -480,4 +501,36 @@ pub fn json_at(path: &Value, keys: &[&str]) -> Value {
         }
     }
     Value::Null
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cookies_are_sent_to_weread_subdomains_only() {
+        let client = HttpClient::new("https://weread.qq.com", BTreeMap::new()).unwrap();
+        assert!(client.should_send_cookies("https://weread.qq.com/web/a"));
+        assert!(client.should_send_cookies("https://res.weread.qq.com/wrco/tar_CB_1_0"));
+        assert!(!client.should_send_cookies("http://res.weread.qq.com/wrco/tar_CB_1_0"));
+        assert!(!client.should_send_cookies("https://evil.example/wrco/tar_CB_1_0"));
+        assert!(!client.should_send_cookies("https://weread.qq.com.evil.example/wrco/tar_CB_1_0"));
+    }
+
+    #[test]
+    fn asset_allowlist_covers_tencent_cloud_cdn_only() {
+        let base = "https://weread.qq.com";
+        assert!(is_allowed_asset_url(
+            "https://wrco-40036.sh.gfp.tencent-cloud.com/a.png",
+            base
+        ));
+        assert!(!is_allowed_asset_url(
+            "https://gfp.tencent-cloud.com.evil.example/a.png",
+            base
+        ));
+        assert!(!is_allowed_asset_url(
+            "https://evil.tencent-cloud.com/a.png",
+            base
+        ));
+    }
 }

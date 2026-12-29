@@ -287,7 +287,7 @@ fn download_one(
 pub fn export_book(
     book_id: &str,
     output: &Path,
-    jobs: usize,
+    _jobs: usize,
     want_thoughts: bool,
     want_underlines: bool,
     unified_appendix: bool,
@@ -295,6 +295,8 @@ pub fn export_book(
     translation: &str,
     underline_marks: bool,
 ) -> EResult<PathBuf> {
+    // 只支持排队串行：并发章节请求容易触发微信读书风控甚至封号；CLI 也拒绝 --jobs != 1。
+    let jobs = 1usize;
     if !matches!(translation, "bilingual" | "translation" | "original") {
         return Err(EngErr::Msg(format!(
             "Unknown translation mode: {translation}"
