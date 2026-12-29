@@ -352,3 +352,12 @@ def test_unresolved_image_references_are_stripped_and_counted():
     assert "kept.png" in out and 'src="https://weread.qq.com/kept.png"' in out, out
     # 空 src 留给 _strip_blank_images，不计数
     assert 'src=""' in out, out
+
+
+@test
+def test_asset_url_allowlist_covers_weread_subdomains_and_tencent_cdn():
+    assert wd._is_allowed_asset_url("https://res.weread.qq.com/wrco/tar_CB_1_0")
+    assert wd._is_allowed_asset_url("https://wrco-40036.sh.gfp.tencent-cloud.com/a.png")
+    assert not wd._is_allowed_asset_url("https://gfp.tencent-cloud.com.evil.example/a.png")
+    assert not wd._is_allowed_asset_url("https://evil.tencent-cloud.com/a.png")
+

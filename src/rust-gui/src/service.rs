@@ -640,7 +640,7 @@ pub fn export_args(
     annotation_mode: &str,
     translation_mode: &str,
     underline_marks: bool,
-    jobs: i64,
+    _jobs: i64,
 ) -> Option<Vec<String>> {
     if !crate::core::is_valid_book_id(book_id) {
         return None;
@@ -650,7 +650,7 @@ pub fn export_args(
         "--output".into(),
         output.to_string_lossy().to_string(),
         "--jobs".into(),
-        jobs.clamp(1, 4).to_string(),
+        "1".into(),
     ];
     match annotation_mode {
         "注释" => {

@@ -1373,6 +1373,7 @@ _ASSET_HOST_SUFFIXES = (
     "myqcloud.com",
     "qcloud.com",
     "gtimg.cn",
+    "gfp.tencent-cloud.com",
 )
 
 
@@ -3220,7 +3221,7 @@ def main() -> int:
                         help="Persistent mode for the GUI: read JSON requests from "
                              "stdin and answer them one at a time on one warm Lua runtime")
     parser.add_argument("--output", type=Path, default=OUTPUT)
-    parser.add_argument("--jobs", type=int, default=1, help="Concurrent chapter workers (1-4; default 1 for LuaJIT stability)")
+    parser.add_argument("--jobs", type=int, default=1, help="Serial-only download: must be 1 (concurrency is disabled because it can trigger WeRead risk control/account bans)")
     parser.add_argument("--no-thoughts", action="store_true",
                         help="Skip idea/review fetching. Underlines are still placed; "
                              "only the idea text and [n] badges are omitted. Much "
@@ -3285,8 +3286,8 @@ def main() -> int:
               "thoughts but thoughts are disabled", flush=True)
     if not args.check_auth and not args.search and not args.book_info and not args.probe_book and not args.shelf and not args.book_id:
         parser.error("book_id is required unless --check-auth, --search, or --probe-book is used")
-    if args.jobs < 1 or args.jobs > 4:
-        parser.error("--jobs must be between 1 and 4")
+    if args.jobs != 1:
+        parser.error("--jobs only supports 1: this tool is serial-only (queued downloads); concurrent requests can trigger WeRead risk control or account bans")
     try:
         settings = load_credentials()
         lua = lua_runtime()

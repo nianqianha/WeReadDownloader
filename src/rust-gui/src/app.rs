@@ -220,11 +220,8 @@ impl App {
             .get("open_output_when_done")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        let jobs_pref = prefs
-            .get("jobs")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(1)
-            .clamp(1, 4);
+        // 只支持排队串行：并发请求容易触发微信读书风控甚至封号，旧的 jobs 偏好不再生效。
+        let jobs_pref = 1;
         let show_star_card = prefs
             .get("show_star_card")
             .and_then(|v| v.as_bool())

@@ -1,7 +1,9 @@
 // Rust port of weread_desktop.py (engine CLI commands, download pipeline,
 // checkpoint/resume, annotations/audit, images manifest, unified appendix).
 use crate::creds::{self, Credentials};
-use crate::error::{error_kind_name, is_rate_limited, is_transient, EResult, EngErr};
+use crate::error::{
+    error_kind_name, is_checksum_fault, is_rate_limited, is_transient, EResult, EngErr,
+};
 use crate::http_client::{json_value, status_error, HttpClient};
 use crate::logger;
 use crate::lua_rt;
@@ -1695,14 +1697,18 @@ where
                     }
                 }
                 let throttled = throttle.lock().unwrap().throttled;
+                let mut final_reason = reason.clone();
+                if is_checksum_fault(&exc) {
+                    final_reason.push_str("（分片校验失败，可能是网络或风控导致；断点已保留，可在界面点「重试失败项」重试）");
+                }
                 unresolved
                     .lock()
                     .unwrap()
-                    .insert(uid.to_string(), reason.clone());
+                    .insert(uid.to_string(), final_reason.clone());
                 let kind = if throttled { "THROTTLED" } else { "UNRESOLVED" };
                 let uid_safe: String = uid.chars().filter(|c| !c.is_control()).take(64).collect();
-                logger::out(&format!("[{kind}] chapter UID {uid_safe} marked INCOMPLETE: {reason}; will continue with other UIDs"));
-                logger::err(&reason);
+                logger::out(&format!("[{kind}] chapter UID {uid_safe} marked INCOMPLETE: {final_reason}; will continue with other UIDs"));
+                logger::err(&final_reason);
                 return false;
             }
         }

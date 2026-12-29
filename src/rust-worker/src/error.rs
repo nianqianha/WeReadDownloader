@@ -65,22 +65,29 @@ pub fn is_rate_limited(err: &EngErr) -> bool {
     }
 }
 
+pub fn is_checksum_fault(err: &EngErr) -> bool {
+    err.to_string()
+        .to_ascii_lowercase()
+        .contains("md5 mismatch")
+}
+
 pub fn is_transient(err: &EngErr) -> bool {
     match err {
         EngErr::Transient(_) => true,
         _ => {
             let text = err.to_string();
-            [
-                "decoded without an XHTML body",
-                "empty body despite catalog wordCount=",
-                "SSLError",
-                "EOF occurred",
-                "timed out",
-                "Timeout",
-                "Connection aborted",
-            ]
-            .iter()
-            .any(|m| text.contains(m))
+            is_checksum_fault(err)
+                || [
+                    "decoded without an XHTML body",
+                    "empty body despite catalog wordCount=",
+                    "SSLError",
+                    "EOF occurred",
+                    "timed out",
+                    "Timeout",
+                    "Connection aborted",
+                ]
+                .iter()
+                .any(|m| text.contains(m))
         }
     }
 }
@@ -125,5 +132,14 @@ mod tests {
         assert!(!is_rate_limited(&EngErr::Transient(
             "ConnectionError: reset".into()
         )));
+    }
+
+    #[test]
+    fn checksum_fault_is_transient_but_not_rate_limited() {
+        let err =
+            EngErr::Msg("Chapter UID 2 shard MD5 mismatch after 4 full fetch attempts".into());
+        assert!(is_checksum_fault(&err));
+        assert!(is_transient(&err));
+        assert!(!is_rate_limited(&err));
     }
 }
