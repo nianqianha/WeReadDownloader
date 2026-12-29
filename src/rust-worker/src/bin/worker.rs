@@ -222,6 +222,102 @@ fn run_main_args(args: &[String], warm_lua: Option<&Lua>) -> i32 {
     }
 }
 
+fn serve_command_argv(command: &str, cmd_args: &Value) -> Result<Vec<String>, String> {
+    let arg_str = |key: &str| -> String {
+        match cmd_args.get(key) {
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Number(n)) => n.to_string(),
+            Some(Value::Null) | None => String::new(),
+            Some(v) => v.to_string(),
+        }
+    };
+    let flag = |key: &str| -> bool {
+        match cmd_args.get(key) {
+            Some(Value::Bool(b)) => *b,
+            Some(Value::String(v)) => v == "1" || v.eq_ignore_ascii_case("true"),
+            Some(Value::Number(n)) => n.as_i64() == Some(1),
+            _ => false,
+        }
+    };
+    match command {
+        "auth" => Ok(vec!["--check-auth".into()]),
+        "shelf" => Ok(vec!["--shelf".into()]),
+        "search" => Ok(vec!["--search".into(), arg_str("keyword")]),
+        "book-info" => Ok(vec!["--book-info".into(), arg_str("bookId")]),
+        "probe" => {
+            let mut v = vec!["--probe-book".into(), arg_str("bookId")];
+            let chapter = arg_str("chapter");
+            if !chapter.is_empty() {
+                v.push("--probe-chapter".into());
+                v.push(chapter);
+            }
+            Ok(v)
+        }
+        "export" => {
+            let book_id = arg_str("bookId");
+            if book_id.is_empty() {
+                return Err("export requires bookId".into());
+            }
+            if let Some(Value::Number(n)) = cmd_args.get("jobs") {
+                if n.as_i64() != Some(1) {
+                    return Err("export only supports serial mode (jobs=1)".into());
+                }
+            }
+            let mut v = vec![book_id];
+            let output = arg_str("output");
+            if !output.is_empty() {
+                v.push("--output".into());
+                v.push(output);
+            }
+            if flag("noThoughts") {
+                v.push("--no-thoughts".into());
+            }
+            if flag("noAnnotations") {
+                v.push("--no-annotations".into());
+            }
+            if flag("noUnderlineMarks") {
+                v.push("--no-underline-marks".into());
+            }
+            if flag("unifiedAppendix") {
+                v.push("--unified-appendix".into());
+            }
+            let scope = arg_str("appendixScope");
+            if !scope.is_empty() {
+                v.push("--appendix-scope".into());
+                v.push(scope);
+            }
+            let translation = arg_str("translation");
+            if !translation.is_empty() {
+                v.push("--translation".into());
+                v.push(translation);
+            }
+            Ok(v)
+        }
+        _ => Err(format!("unknown command '{command}'")),
+    }
+}
+
+fn terminal_event(request_id: &Value, code: i32, book_id: &str, failure: Option<String>) -> Value {
+    let mut out = serde_json::Map::new();
+    out.insert("id".into(), request_id.clone());
+    out.insert(
+        "event".into(),
+        Value::String(if code == 0 { "done" } else { "error" }.into()),
+    );
+    if !book_id.is_empty() {
+        out.insert("bookId".into(), Value::String(book_id.to_string()));
+    }
+    if code != 0 {
+        out.insert(
+            "message".into(),
+            Value::String(
+                failure.unwrap_or_else(|| format!("command failed with exit code {code}")),
+            ),
+        );
+    }
+    Value::Object(out)
+}
+
 fn serve_forever() -> i32 {
     logger::set_serve_mode(true);
     let warm_lua = match Env::from_env(None).and_then(|env| lua_rt::load_lua(&env.plugin_dir)) {
@@ -270,35 +366,24 @@ fn serve_forever() -> i32 {
             .and_then(|v| v.as_object())
             .cloned()
             .unwrap_or_default();
-        let arg_str = |key: &str| -> String {
-            match cmd_args.get(key) {
-                Some(Value::String(s)) => s.clone(),
-                Some(Value::Null) | None => String::new(),
-                Some(v) => v.to_string(),
-            }
-        };
-        let argv: Option<Vec<String>> = match command.as_str() {
-            "auth" => Some(vec!["--check-auth".into()]),
-            "shelf" => Some(vec!["--shelf".into()]),
-            "search" => Some(vec!["--search".into(), arg_str("keyword")]),
-            "book-info" => Some(vec!["--book-info".into(), arg_str("bookId")]),
-            "probe" => {
-                let mut v = vec!["--probe-book".into(), arg_str("bookId")];
-                let chapter = arg_str("chapter");
-                if !chapter.is_empty() {
-                    v.push("--probe-chapter".into());
-                    v.push(chapter);
-                }
-                Some(v)
-            }
-            _ => None,
-        };
-        let argv = match argv {
-            Some(a) => a,
-            None => {
+        let cmd_args_val = Value::Object(cmd_args);
+        let book_id = cmd_args_val
+            .get("bookId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let argv = match serve_command_argv(command.as_str(), &cmd_args_val) {
+            Ok(a) => a,
+            Err(detail) => {
+                logger::emit_json(&terminal_event(
+                    &request_id,
+                    2,
+                    &book_id,
+                    Some(detail.clone()),
+                ));
                 logger::emit_json(&json!({
                     "id": request_id, "event": "end", "code": 2,
-                    "detail": format!("unknown command '{command}'"),
+                    "detail": detail,
                 }));
                 continue;
             }
@@ -306,7 +391,9 @@ fn serve_forever() -> i32 {
         logger::emit_json(&json!({"id": request_id, "event": "begin"}));
         logger::set_capture(Some(request_id.clone()));
         let code = run_main_args(&argv, Some(&warm_lua));
+        let failure = logger::take_capture_failure();
         logger::set_capture(None);
+        logger::emit_json(&terminal_event(&request_id, code, &book_id, failure));
         logger::emit_json(&json!({"id": request_id, "event": "end", "code": code}));
     }
     0
@@ -315,10 +402,13 @@ fn serve_forever() -> i32 {
 fn print_help() {
     println!("usage: weread-worker [-h] [--check-auth] [--search SEARCH] [--book-info BOOK_INFO]");
     println!("                     [--probe-book PROBE_BOOK] [--probe-chapter PROBE_CHAPTER]");
-    println!("                     [--shelf] [--serve] [--login] [--output OUTPUT] [--jobs JOBS]");
+    println!("                     [--shelf] [--serve] [--login] [--output OUTPUT] [--jobs 1]");
     println!("                     [--no-thoughts] [--no-annotations] [--no-underline-marks]");
     println!("                     [--unified-appendix] [--appendix-scope both|notes|thoughts]");
     println!("                     [--translation bilingual|translation|original] [book_id]");
+    println!(
+        "下载只支持排队串行（--jobs 固定为 1），不支持并发；并发请求容易触发微信读书风控甚至封号。"
+    );
 }
 
 fn main() {
@@ -335,4 +425,51 @@ fn main() {
     }
     let code = run_main_args(&args[1..], None);
     std::process::exit(code);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn serve_maps_probe_and_export_commands() {
+        let probe = serve_command_argv("probe", &json!({"bookId": "123", "chapter": "7"})).unwrap();
+        assert_eq!(probe, vec!["--probe-book", "123", "--probe-chapter", "7"]);
+
+        let export = serve_command_argv(
+            "export",
+            &json!({
+                "bookId": "123",
+                "output": "C:/out",
+                "noThoughts": true,
+                "unifiedAppendix": true,
+                "appendixScope": "notes",
+                "translation": "original",
+                "jobs": 1
+            }),
+        )
+        .unwrap();
+        assert_eq!(export[0], "123");
+        assert!(export.contains(&"--output".to_string()));
+        assert!(export.contains(&"--no-thoughts".to_string()));
+        assert!(export.contains(&"--unified-appendix".to_string()));
+        assert!(export.contains(&"--appendix-scope".to_string()));
+        assert!(export.contains(&"--translation".to_string()));
+        assert!(serve_command_argv("export", &json!({"bookId": "123", "jobs": 2})).is_err());
+        assert!(serve_command_argv("export", &json!({})).is_err());
+        assert!(serve_command_argv("nope", &json!({})).is_err());
+    }
+
+    #[test]
+    fn serve_terminal_events_include_book_id_and_message() {
+        let ok = terminal_event(&json!(7), 0, "123", None);
+        assert_eq!(ok["event"], "done");
+        assert_eq!(ok["bookId"], "123");
+        assert!(ok.get("message").is_none());
+
+        let err = terminal_event(&json!(8), 1, "123", Some("FAILED RuntimeError: x".into()));
+        assert_eq!(err["event"], "error");
+        assert_eq!(err["bookId"], "123");
+        assert_eq!(err["message"], "FAILED RuntimeError: x");
+    }
 }

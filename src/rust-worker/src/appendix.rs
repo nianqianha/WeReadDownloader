@@ -1205,6 +1205,108 @@ fn render_ncx(nodes: &[NavNode], book_id: &str, title: &str) -> String {
     )
 }
 
+fn metadata_text(book: &Value, keys: &[&str], max_chars: usize) -> Option<String> {
+    for key in keys {
+        let raw = str_of(field(book, key));
+        let cleaned: String = raw
+            .chars()
+            .filter(|c| xml_safe_char(*c))
+            .take(max_chars)
+            .collect();
+        let trimmed = cleaned.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    None
+}
+
+fn normalize_publish_date(raw: &str) -> Option<String> {
+    let re = Regex::new(r"^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})").ok()?;
+    let caps = re.captures(raw.trim())?;
+    let year = caps.get(1)?.as_str();
+    let month: u32 = caps.get(2)?.as_str().parse().ok()?;
+    let day: u32 = caps.get(3)?.as_str().parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    // WeRead 用 1970-01-01 表示未知出版时间，不写进 OPF。
+    if year == "1970" && month == 1 && day == 1 {
+        return None;
+    }
+    Some(format!("{year}-{month:02}-{day:02}T00:00:00Z"))
+}
+
+fn build_metadata_xml(
+    book: &Value,
+    book_id: &str,
+    title: &str,
+    author: &str,
+    modified: &str,
+    cover_meta: &str,
+) -> String {
+    let safe_book_id = clean_metadata_text(book_id, 128);
+    let safe_title = clean_metadata_text(title, 512);
+    let safe_author = clean_metadata_text(author, 256);
+    let title_esc = epub_escape(&safe_title);
+    let author_esc = epub_escape(&safe_author);
+    let mut out = String::new();
+    out.push_str(&format!(
+        "<dc:identifier id=\"bookid\" opf:scheme=\"weread\">weread-{}</dc:identifier>",
+        epub_escape(&safe_book_id)
+    ));
+    if let Some(isbn) = metadata_text(book, &["isbn"], 64) {
+        out.push_str(&format!(
+            "<dc:identifier id=\"isbn\" opf:scheme=\"ISBN\">{}</dc:identifier>",
+            epub_escape(&isbn)
+        ));
+    }
+    out.push_str(&format!(
+        "<dc:title id=\"title\">{title_esc}</dc:title><meta refines=\"#title\" property=\"file-as\">{title_esc}</meta>"
+    ));
+    out.push_str(&format!(
+        "<dc:creator id=\"creator\">{author_esc}</dc:creator><meta refines=\"#creator\" property=\"file-as\">{author_esc}</meta>"
+    ));
+    out.push_str("<dc:language>zh-CN</dc:language>");
+    let publishers: Vec<String> = ["publisher", "producer"]
+        .iter()
+        .filter_map(|key| metadata_text(book, &[key], 256))
+        .fold(Vec::new(), |mut acc, value| {
+            if !acc.contains(&value) {
+                acc.push(value);
+            }
+            acc
+        });
+    if !publishers.is_empty() {
+        out.push_str(&format!(
+            "<dc:publisher>{}</dc:publisher>",
+            epub_escape(&publishers.join(" / "))
+        ));
+    }
+    if let Some(category) = metadata_text(book, &["category"], 256) {
+        out.push_str(&format!(
+            "<dc:subject>{}</dc:subject>",
+            epub_escape(&category)
+        ));
+    }
+    if let Some(intro) = metadata_text(book, &["intro"], 20000) {
+        out.push_str(&format!(
+            "<dc:description>{}</dc:description>",
+            epub_escape(&intro)
+        ));
+    }
+    if let Some(date) =
+        metadata_text(book, &["publishTime"], 64).and_then(|raw| normalize_publish_date(&raw))
+    {
+        out.push_str(&format!("<dc:date>{date}</dc:date>"));
+    }
+    out.push_str(&format!(
+        "<meta property=\"dcterms:modified\">{modified}</meta>"
+    ));
+    out.push_str(cover_meta);
+    out
+}
+
 pub fn write_repacked_epub(
     out_path: &Path,
     book: &Value,
@@ -1408,13 +1510,10 @@ pub fn write_repacked_epub(
     metadata_entries.push(("OEBPS/style.css".into(), style_css.into_bytes()));
 
     let modified = utc_now_iso();
-    let safe_book_id = clean_metadata_text(&book_id, 128);
-    let safe_title = clean_metadata_text(&title, 512);
-    let safe_author = clean_metadata_text(&author, 256);
+    let metadata = build_metadata_xml(book, &book_id, &title, &author, &modified, &cover_meta);
     let opf = format!(
-        "<?xml version=\"1.0\" encoding=\"utf-8\"?><package xmlns=\"http://www.idpf.org/2007/opf\" unique-identifier=\"bookid\" version=\"3.0\"><metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><dc:identifier id=\"bookid\">weread-{}</dc:identifier><dc:title>{}</dc:title><dc:creator>{}</dc:creator><dc:publisher>WeRead</dc:publisher><dc:language>zh-CN</dc:language><meta property=\"dcterms:modified\">{}</meta>{}</metadata><manifest>{}</manifest><spine toc=\"ncx\">{}</spine></package>",
-        epub_escape(&safe_book_id), epub_escape(&safe_title), epub_escape(&safe_author), modified, cover_meta,
-        manifest_items.join(""), spine.join(""));
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?><package xmlns=\"http://www.idpf.org/2007/opf\" xmlns:opf=\"http://www.idpf.org/2007/opf\" unique-identifier=\"bookid\" version=\"3.0\"><metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\">{}</metadata><manifest>{}</manifest><spine toc=\"ncx\">{}</spine></package>",
+        metadata, manifest_items.join(""), spine.join(""));
     metadata_entries.push(("OEBPS/content.opf".into(), opf.into_bytes()));
 
     // --- zip ---
@@ -1549,5 +1648,49 @@ mod tests {
         assert_eq!(ncx.matches("<navPoint ").count(), 7);
         assert_eq!(ncx.matches("</navPoint>").count(), 7);
         assert!(ncx.contains("<content src=\"text/chapter-0004.xhtml\"/>"));
+    }
+
+    #[test]
+    fn opf_metadata_includes_sort_keys_identifiers_and_optional_fields() {
+        let book = serde_json::json!({
+            "title": "书 & 名",
+            "author": "作者",
+            "publisher": "某出版社",
+            "producer": "某出品方",
+            "isbn": "9787000000000",
+            "publishTime": "2018-04-01 00:00:00",
+            "category": "文学-当代小说",
+            "intro": "第一行\n第二行 & <tag>"
+        });
+        let xml = build_metadata_xml(&book, "123", "书 & 名", "作者", "2026-01-01T00:00:00Z", "");
+        assert!(xml.contains(
+            "<dc:identifier id=\"bookid\" opf:scheme=\"weread\">weread-123</dc:identifier>"
+        ));
+        assert!(xml.contains(
+            "<dc:identifier id=\"isbn\" opf:scheme=\"ISBN\">9787000000000</dc:identifier>"
+        ));
+        assert!(xml.contains(
+            "<dc:title id=\"title\">书 &amp; 名</dc:title><meta refines=\"#title\" property=\"file-as\">书 &amp; 名</meta>"
+        ));
+        assert!(xml.contains(
+            "<dc:creator id=\"creator\">作者</dc:creator><meta refines=\"#creator\" property=\"file-as\">作者</meta>"
+        ));
+        assert!(xml.contains("<dc:publisher>某出版社 / 某出品方</dc:publisher>"));
+        assert!(xml.contains("<dc:subject>文学-当代小说</dc:subject>"));
+        assert!(xml.contains("<dc:description>第一行\n第二行 &amp; &lt;tag&gt;</dc:description>"));
+        assert!(xml.contains("<dc:date>2018-04-01T00:00:00Z</dc:date>"));
+    }
+
+    #[test]
+    fn opf_metadata_omits_missing_optional_fields() {
+        let book = serde_json::json!({});
+        let xml = build_metadata_xml(&book, "123", "书名", "作者", "2026-01-01T00:00:00Z", "");
+        assert!(!xml.contains("dc:publisher"));
+        assert!(!xml.contains("dc:subject"));
+        assert!(!xml.contains("dc:description"));
+        assert!(!xml.contains("dc:date"));
+        assert!(!xml.contains("opf:scheme=\"ISBN\""));
+        assert_eq!(normalize_publish_date("1970-01-01 00:00:00"), None);
+        assert_eq!(normalize_publish_date("not a date"), None);
     }
 }
