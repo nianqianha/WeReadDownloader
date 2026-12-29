@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 static CAPTURE: Mutex<Option<serde_json::Value>> = Mutex::new(None);
+static CAPTURE_FAILURE: Mutex<Option<String>> = Mutex::new(None);
 static EMIT_LOCK: Mutex<()> = Mutex::new(());
 static SERVE_MODE: AtomicBool = AtomicBool::new(false);
 
@@ -15,7 +16,14 @@ pub fn set_serve_mode(on: bool) {
 }
 
 pub fn set_capture(id: Option<serde_json::Value>) {
+    if id.is_some() {
+        *CAPTURE_FAILURE.lock().unwrap() = None;
+    }
     *CAPTURE.lock().unwrap() = id;
+}
+
+pub fn take_capture_failure() -> Option<String> {
+    CAPTURE_FAILURE.lock().unwrap().take()
 }
 
 pub fn emit_json(record: &serde_json::Value) {
@@ -40,6 +48,9 @@ pub fn line(is_err: bool, text: &str) {
             .map(|c| if c.is_control() && c != '\t' { ' ' } else { c })
             .collect();
         if let Some(id) = &cap {
+            if is_err && (clean.starts_with("FAILED ") || clean.starts_with("error: ")) {
+                *CAPTURE_FAILURE.lock().unwrap() = Some(clean.clone());
+            }
             emit_json(&json!({"id": id, "line": clean}));
         } else if is_err || SERVE_MODE.load(Ordering::SeqCst) {
             // Serve mode reserves stdout exclusively for JSON frames.
