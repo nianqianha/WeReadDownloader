@@ -15,6 +15,7 @@ pub mod logger;
 pub mod login;
 pub mod lua_rt;
 pub mod util;
+pub mod verify;
 pub use appendix::*;
 
 #[cfg(test)]
