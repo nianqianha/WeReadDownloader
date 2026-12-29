@@ -13,6 +13,7 @@ use weread_worker::export::export_book;
 use weread_worker::logger;
 use weread_worker::login;
 use weread_worker::lua_rt;
+use weread_worker::verify;
 
 struct Options {
     book_id: Option<String>,
@@ -21,6 +22,7 @@ struct Options {
     book_info: Option<String>,
     probe_book: Option<String>,
     probe_chapter: Option<String>,
+    verify_exports: Option<PathBuf>,
     shelf: bool,
     output: Option<PathBuf>,
     jobs: i64,
@@ -40,6 +42,7 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
         book_info: None,
         probe_book: None,
         probe_chapter: None,
+        verify_exports: None,
         shelf: false,
         output: None,
         jobs: 1,
@@ -71,6 +74,7 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
             "--book-info" => o.book_info = Some(next("--book-info")?),
             "--probe-book" => o.probe_book = Some(next("--probe-book")?),
             "--probe-chapter" => o.probe_chapter = Some(next("--probe-chapter")?),
+            "--verify-exports" => o.verify_exports = Some(PathBuf::from(next("--verify-exports")?)),
             "--output" => o.output = Some(PathBuf::from(next("--output")?)),
             "--jobs" => {
                 let v = next("--jobs")?;
@@ -109,6 +113,7 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
         && o.search.is_none()
         && o.book_info.is_none()
         && o.probe_book.is_none()
+        && o.verify_exports.is_none()
         && !o.shelf
         && o.book_id.is_none()
     {
@@ -156,6 +161,24 @@ fn run_main_args(args: &[String], warm_lua: Option<&Lua>) -> i32 {
         logger::out("[APPENDIX] --unified-appendix ignored: the requested scope was thoughts but thoughts are disabled");
     }
     let run = || -> Result<Option<PathBuf>, EngErr> {
+        if let Some(root) = &o.verify_exports {
+            let summary = verify::verify_export_tree(root);
+            for (name, reason) in &summary.failed {
+                logger::out(&format!("VERIFY_FAIL {name}: {reason}"));
+            }
+            logger::out(&format!(
+                "VERIFY_SUMMARY ok={} fail={}",
+                summary.ok,
+                summary.failed.len()
+            ));
+            if !summary.failed.is_empty() {
+                return Err(EngErr::Msg(format!(
+                    "{} 个 EPUB 校验失败",
+                    summary.failed.len()
+                )));
+            }
+            return Ok(None);
+        }
         let env = Env::from_env(o.output.clone()).map_err(EngErr::Msg)?;
         let credentials = creds::load_credentials().map_err(EngErr::Msg)?;
         let lua = match warm_lua {
@@ -402,7 +425,8 @@ fn serve_forever() -> i32 {
 fn print_help() {
     println!("usage: weread-worker [-h] [--check-auth] [--search SEARCH] [--book-info BOOK_INFO]");
     println!("                     [--probe-book PROBE_BOOK] [--probe-chapter PROBE_CHAPTER]");
-    println!("                     [--shelf] [--serve] [--login] [--output OUTPUT] [--jobs 1]");
+    println!("                     [--verify-exports DIR] [--shelf] [--serve] [--login]");
+    println!("                     [--output OUTPUT] [--jobs 1]");
     println!("                     [--no-thoughts] [--no-annotations] [--no-underline-marks]");
     println!("                     [--unified-appendix] [--appendix-scope both|notes|thoughts]");
     println!("                     [--translation bilingual|translation|original] [book_id]");

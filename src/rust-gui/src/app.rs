@@ -71,6 +71,45 @@ impl Page {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BookState {
+    Missing,
+    Partial,
+    Done,
+}
+
+impl BookState {
+    fn detail_label(self) -> &'static str {
+        match self {
+            BookState::Missing => "未下载",
+            BookState::Partial => "部分下载",
+            BookState::Done => "已下载",
+        }
+    }
+    fn download_label(self) -> &'static str {
+        match self {
+            BookState::Missing => "立即下载",
+            BookState::Partial => "继续下载",
+            BookState::Done => "重新下载",
+        }
+    }
+    fn short_download_label(self) -> &'static str {
+        match self {
+            BookState::Missing => "下载",
+            BookState::Partial => "继续",
+            BookState::Done => "重新下载",
+        }
+    }
+}
+
+#[derive(Clone)]
+struct HistoryEntry {
+    stamp: String,
+    title: String,
+    book_id: String,
+    line: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum JobAction {
     Auth,
     Search,
@@ -78,6 +117,7 @@ enum JobAction {
     Shelf,
     Probe,
     Export,
+    Verify,
 }
 
 struct JobMeta {
@@ -93,6 +133,7 @@ enum Modal {
     QueueFailed { message: String },
     Notice { title: String, message: String },
     OutputDir,
+    History { export: bool },
     DeleteExports { rows: Vec<ExportRow> },
     DeleteThoughts { name: String, path: PathBuf },
     Logout,
@@ -102,6 +143,7 @@ enum Modal {
 #[derive(Clone)]
 struct ExportRow {
     name: String,
+    book_id: String,
     size_mb: f64,
     mtime: SystemTime,
     kind: String,
@@ -137,6 +179,8 @@ pub struct App {
     queue_pause_requested: bool,
     queue_results: Vec<(String, bool, String)>,
     queue_failed: Vec<BookRow>,
+    pending_export_after_probe: Option<BookRow>,
+    verify_report: Vec<String>,
 
     next_job: u64,
     jobs: HashMap<u64, JobMeta>,
@@ -176,6 +220,8 @@ pub struct App {
     output_dir: PathBuf,
     output_dir_input: String,
     output_dir_error: String,
+    history_path_input: String,
+    history_error: String,
 
     modal: Modal,
     login_qr: Option<egui::TextureHandle>,
@@ -252,6 +298,8 @@ impl App {
             queue_pause_requested: false,
             queue_results: Vec::new(),
             queue_failed: Vec::new(),
+            pending_export_after_probe: None,
+            verify_report: Vec::new(),
             next_job: 1,
             jobs: HashMap::new(),
             current_export_job: None,
@@ -285,6 +333,8 @@ impl App {
             output_dir,
             output_dir_input: String::new(),
             output_dir_error: String::new(),
+            history_path_input: String::new(),
+            history_error: String::new(),
             modal: Modal::None,
             login_qr: None,
             login_status: String::new(),
@@ -365,6 +415,33 @@ impl App {
         self.has_session = settings::has_saved_session();
         self.account_name = settings::account_name();
         // Do not copy the stored api_key into UI state on every refresh.
+    }
+
+    fn ensure_exports_loaded(&mut self) {
+        if self.exports_dirty {
+            self.exports = scan_exports(&self.output_dir);
+            self.exports_dirty = false;
+        }
+    }
+
+    fn book_state(&self, book_id: &str) -> BookState {
+        if book_id.is_empty() {
+            return BookState::Missing;
+        }
+        let mut partial = false;
+        for row in &self.exports {
+            if row.book_id == book_id {
+                if row.kind == "done" {
+                    return BookState::Done;
+                }
+                partial = true;
+            }
+        }
+        if partial {
+            BookState::Partial
+        } else {
+            BookState::Missing
+        }
     }
 
     fn save_pref(&mut self, key: &str, value: Value) {
@@ -519,6 +596,7 @@ impl App {
             self.set_status("请先选择一本书。");
             return;
         };
+        self.pending_export_after_probe = None;
         if self.creds_ok {
             self.last_failure = false;
             self.last_failure_status = None;
@@ -588,6 +666,76 @@ impl App {
             return;
         };
         self.start_export_for(&book, ctx);
+    }
+
+    fn start_download_for(&mut self, book: &BookRow, ctx: &egui::Context) {
+        if self
+            .jobs
+            .values()
+            .any(|j| matches!(j.action, JobAction::Export | JobAction::Probe))
+        {
+            self.set_status("当前有任务正在运行，请等待它结束。");
+            return;
+        }
+        if !self.creds_ok {
+            self.set_status("凭证尚未配置完整，请先完成登录或填写凭证。");
+            return;
+        }
+        if book.book_id.is_empty() {
+            self.set_status("请先选择一本书。");
+            return;
+        }
+        self.selected = Some(book.clone());
+        self.pending_export_after_probe = Some(book.clone());
+        self.last_failure = false;
+        self.last_failure_status = None;
+        self.set_status(format!("正在预检《{}》的第一章…", book.title));
+        self.start_service(
+            JobAction::Probe,
+            "probe",
+            serde_json::json!({"bookId": book.book_id}),
+            &book.book_id,
+            &book.title,
+        );
+        ctx.request_repaint();
+    }
+
+    fn start_download_selected(&mut self, ctx: &egui::Context) {
+        let Some(book) = self.selected.clone() else {
+            self.set_status("请先选择一本书。");
+            return;
+        };
+        self.start_download_for(&book, ctx);
+    }
+
+    fn start_verify_exports(&mut self, ctx: &egui::Context) {
+        self.ensure_exports_loaded();
+        if !self.exports.iter().any(|r| r.kind == "done") {
+            self.set_status("还没有已导出的 EPUB 可以校验。");
+            return;
+        }
+        if self.jobs.values().any(|j| {
+            matches!(
+                j.action,
+                JobAction::Export | JobAction::Probe | JobAction::Verify
+            )
+        }) {
+            self.set_status("当前有任务正在运行，请等待它结束。");
+            return;
+        }
+        let args = vec![
+            "--verify-exports".to_string(),
+            self.output_dir.to_string_lossy().to_string(),
+        ];
+        let Some(command) = core::worker_command(&args) else {
+            self.set_status("下载组件未找到：WeReadWorker.exe");
+            return;
+        };
+        self.verify_report.clear();
+        let job = self.alloc_job(JobAction::Verify, "", "EPUB 校验");
+        self.set_status("正在校验已导出 EPUB…");
+        self.backend.spawn_job(job, command);
+        ctx.request_repaint();
     }
 
     fn add_raw(&mut self, line: impl Into<String>) {
@@ -804,6 +952,10 @@ impl App {
 
     fn handle_line(&mut self, job: u64, line: &str, ctx: &egui::Context) {
         let action = self.jobs.get(&job).map(|m| m.action);
+        if action == Some(JobAction::Verify) && line.starts_with("VERIFY_") {
+            self.verify_report.push(clean_worker_text(line, 500));
+            return;
+        }
         if let Some(artifact) = line.strip_prefix("DONE ") {
             if let Some(safe) = contained_export_path(Path::new(artifact.trim()), &self.output_dir)
             {
@@ -978,10 +1130,51 @@ impl App {
                 }
             }
             JobAction::Probe => {
-                if code != 0 {
+                let pending = self.pending_export_after_probe.take();
+                if code == 0 {
+                    if let Some(book) = pending {
+                        self.start_export_for(&book, ctx);
+                    }
+                } else if pending.is_some() {
+                    self.set_status(
+                        "预检未通过，没有开始下载。请检查登录状态或网络后重试（详见技术日志）。",
+                    );
+                } else {
                     self.set_status(
                         "第一章没能检查通过。详情和技术日志里有具体原因，断点不会丢失。",
                     );
+                }
+            }
+            JobAction::Verify => {
+                let report = self.verify_report.join("\n");
+                let failed = report
+                    .lines()
+                    .filter(|l| l.starts_with("VERIFY_FAIL "))
+                    .count();
+                if code == 0 && failed == 0 {
+                    let ok = report
+                        .lines()
+                        .filter(|l| l.starts_with("VERIFY_OK "))
+                        .count();
+                    self.set_status(format!("EPUB 校验通过：{ok} 本。"));
+                    self.modal = Modal::Notice {
+                        title: "EPUB 校验通过".into(),
+                        message: if report.is_empty() {
+                            "没有发现可校验的成品 EPUB。".into()
+                        } else {
+                            format!("已校验通过：\n\n{report}")
+                        },
+                    };
+                } else {
+                    self.set_status(format!("EPUB 校验发现 {failed} 个问题。"));
+                    self.modal = Modal::Notice {
+                        title: "EPUB 校验发现问题".into(),
+                        message: if report.is_empty() {
+                            "校验没有完成，请查看技术日志。".into()
+                        } else {
+                            report
+                        },
+                    };
                 }
             }
             JobAction::Export => {
@@ -1275,6 +1468,7 @@ impl App {
     }
 
     fn workshop_page(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        self.ensure_exports_loaded();
         ui.horizontal(|ui| {
             ui.label(RichText::new("下载工坊").color(INK).size(18.0).strong());
             ui.add_space(16.0);
@@ -1651,6 +1845,16 @@ impl App {
                 intro = "正在读取简介…".to_string();
             }
         }
+        let state = self
+            .selected
+            .as_ref()
+            .map(|s| self.book_state(&s.book_id))
+            .unwrap_or(BookState::Missing);
+        let state_tint = match state {
+            BookState::Done => ACCENT,
+            BookState::Partial => AMBER,
+            BookState::Missing => FAINT,
+        };
         ui.horizontal_top(|ui| {
             cover_box(ui, cover.as_ref(), Vec2::new(72.0, 88.0));
             ui.add_space(16.0);
@@ -1683,6 +1887,14 @@ impl App {
                 }
                 if !id.is_empty() {
                     ui.label(RichText::new(&id).color(FAINT).size(11.0).monospace());
+                }
+                if self.selected.is_some() {
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new(format!("状态：{}（按书籍 ID 识别）", state.detail_label()))
+                            .color(state_tint)
+                            .size(12.0),
+                    );
                 }
             });
         });
@@ -1762,6 +1974,11 @@ impl App {
         });
         ui.add_space(6.0);
         let has_export_job = self.jobs.values().any(|j| j.action == JobAction::Export);
+        let selected_state = self
+            .selected
+            .as_ref()
+            .map(|b| self.book_state(&b.book_id))
+            .unwrap_or(BookState::Missing);
         if self.creds_ok {
             ui.horizontal(|ui| {
                 if ui
@@ -1771,9 +1988,16 @@ impl App {
                     self.start_probe();
                 }
                 ui.add_space(6.0);
-                if primary_button(ui, "开始下载 / 继续下载", 272.0, 36.0, !has_export_job).clicked()
+                if primary_button(
+                    ui,
+                    selected_state.download_label(),
+                    272.0,
+                    36.0,
+                    !has_export_job,
+                )
+                .clicked()
                 {
-                    self.start_export_selected(ctx);
+                    self.start_download_selected(ctx);
                 }
                 ui.add_space(8.0);
                 // 队列入口放在开始下载右边；有失败项时用琥珀色提示。
@@ -2035,11 +2259,18 @@ impl App {
                                                 row.author.trim().to_string()
                                             };
                                             let cat = row.category.trim();
-                                            let meta = if cat.is_empty() {
+                                            let state = self.book_state(&row.book_id);
+                                            let mut meta = if cat.is_empty() {
                                                 author
                                             } else {
                                                 format!("{} · {}", author, cat)
                                             };
+                                            if state != BookState::Missing {
+                                                meta.push_str(&format!(
+                                                    " · {}",
+                                                    state.detail_label()
+                                                ));
+                                            }
                                             ui.scope_builder(
                                                 egui::UiBuilder::new().max_rect(inner),
                                                 |ui| {
@@ -2068,7 +2299,11 @@ impl App {
                                                             Layout::right_to_left(Align::Center),
                                                             |ui| {
                                                                 if primary_button(
-                                                                    ui, "下载", 64.0, 30.0, true,
+                                                                    ui,
+                                                                    state.short_download_label(),
+                                                                    76.0,
+                                                                    30.0,
+                                                                    true,
                                                                 )
                                                                 .clicked()
                                                                 {
@@ -2082,7 +2317,7 @@ impl App {
                                             if download_clicked || resp.clicked() {
                                                 self.select_book(row.clone());
                                                 self.page = Page::Workshop;
-                                                self.start_export_for(&row, ctx);
+                                                self.start_download_for(&row, ctx);
                                             }
                                         }
                                     });
@@ -2101,6 +2336,15 @@ impl App {
                                     .color(FAINT)
                                     .size(11.0),
                             );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui
+                                    .add(quiet_button("校验 EPUB", 100.0, 30.0))
+                                    .on_hover_text("检查 EPUB 的 ZIP/XML 结构与图片引用")
+                                    .clicked()
+                                {
+                                    self.start_verify_exports(ctx);
+                                }
+                            });
                         });
                         let rows = self.exports.clone();
                         let done: Vec<_> = rows.iter().filter(|r| r.kind == "done").collect();
@@ -2258,9 +2502,32 @@ impl App {
                 let rows = read_history();
                 card_frame().show(ui, |ui| {
                     ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("按书籍 ID 记录下载历史，可导出/导入 JSON")
+                                .color(FAINT)
+                                .size(11.0),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.add(quiet_button("导入记录", 84.0, 30.0)).clicked() {
+                                self.history_path_input =
+                                    default_history_path().to_string_lossy().to_string();
+                                self.history_error.clear();
+                                self.modal = Modal::History { export: false };
+                            }
+                            ui.add_space(6.0);
+                            if ui.add(quiet_button("导出记录", 84.0, 30.0)).clicked() {
+                                self.history_path_input =
+                                    default_history_path().to_string_lossy().to_string();
+                                self.history_error.clear();
+                                self.modal = Modal::History { export: true };
+                            }
+                        });
+                    });
+                    ui.add_space(8.0);
                     if rows.is_empty() {
                         ui.allocate_ui_with_layout(
-                            Vec2::new(ui.available_width(), 260.0),
+                            Vec2::new(ui.available_width(), 220.0),
                             Layout::centered_and_justified(egui::Direction::TopDown),
                             |ui| {
                                 ui.label(
@@ -2273,21 +2540,29 @@ impl App {
                             },
                         );
                     } else {
-                        for (stamp, line) in rows {
+                        for entry in rows {
                             ui.horizontal(|ui| {
                                 ui.allocate_ui_with_layout(
                                     Vec2::new(130.0, 18.0),
                                     Layout::left_to_right(Align::Center),
                                     |ui| {
                                         ui.label(
-                                            RichText::new(stamp)
+                                            RichText::new(&entry.stamp)
                                                 .color(ACCENT)
                                                 .size(11.0)
                                                 .monospace(),
                                         );
                                     },
                                 );
-                                ui.label(RichText::new(line).color(MUTED).size(12.0));
+                                ui.label(RichText::new(&entry.line).color(MUTED).size(12.0));
+                                if !entry.book_id.is_empty() {
+                                    ui.label(
+                                        RichText::new(format!("ID {}", entry.book_id))
+                                            .color(FAINT)
+                                            .size(11.0)
+                                            .monospace(),
+                                    );
+                                }
                             });
                         }
                     }
@@ -3199,6 +3474,96 @@ impl App {
                     self.modal = Modal::OutputDir;
                 }
             }
+            Modal::History { export } => {
+                let mut close = false;
+                let mut submit = false;
+                let title = if export {
+                    "导出下载记录"
+                } else {
+                    "导入下载记录"
+                };
+                egui::Window::new(title)
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                    .default_width(560.0)
+                    .frame(dialog_frame())
+                    .order(egui::Order::Foreground)
+                    .show(ctx, |ui| {
+                        ui.label(
+                            RichText::new(if export {
+                                "把当前下载记录导出为 JSON 文件，换机或重装后可再导入。"
+                            } else {
+                                "从 JSON 文件导入下载记录；导入的条目会合并进本机下载记录。"
+                            })
+                            .color(MUTED)
+                            .size(12.0),
+                        );
+                        ui.add_space(8.0);
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.history_path_input)
+                                .hint_text("例如 D:\\history-export.json")
+                                .desired_width(ui.available_width().min(520.0)),
+                        );
+                        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            submit = true;
+                        }
+                        if !self.history_error.is_empty() {
+                            ui.add_space(6.0);
+                            ui.label(RichText::new(&self.history_error).color(RED).size(12.0));
+                        }
+                        ui.add_space(14.0);
+                        hairline(ui, HAIRLINE_SOFT);
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if primary_button(
+                                    ui,
+                                    if export { "导出" } else { "导入" },
+                                    84.0,
+                                    34.0,
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    submit = true;
+                                }
+                                ui.add_space(8.0);
+                                if ui.add(quiet_button("取消", 80.0, 34.0)).clicked() {
+                                    close = true;
+                                }
+                            });
+                        });
+                    });
+                if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    close = true;
+                }
+                if submit {
+                    let result = normalize_user_path(&self.history_path_input).and_then(|path| {
+                        if export {
+                            export_history_to(&path)
+                                .map(|n| format!("已导出 {n} 条下载记录到：{}", path.display()))
+                        } else {
+                            import_history_from(&path).map(|n| format!("已导入 {n} 条下载记录。"))
+                        }
+                    });
+                    match result {
+                        Ok(message) => {
+                            self.history_error.clear();
+                            self.set_status(message);
+                            self.modal = Modal::None;
+                        }
+                        Err(e) => {
+                            self.history_error = e;
+                            self.modal = Modal::History { export };
+                        }
+                    }
+                } else if close {
+                    self.modal = Modal::None;
+                } else {
+                    self.modal = Modal::History { export };
+                }
+            }
             Modal::Notice { title, message } => {
                 let mut close = false;
                 let (accent, tint, icon) = notice_theme(&title, &message);
@@ -3730,6 +4095,7 @@ impl App {
         let exports = vec![
             ExportRow {
                 name: "山海旧闻-12000001".into(),
+                book_id: "12000001".into(),
                 size_mb: 4.2,
                 mtime: UNIX_EPOCH + std::time::Duration::from_secs(1_770_000_000),
                 kind: "done".into(),
@@ -3737,6 +4103,7 @@ impl App {
             },
             ExportRow {
                 name: "长夜行记-12000002".into(),
+                book_id: "12000002".into(),
                 size_mb: 7.1,
                 mtime: UNIX_EPOCH + std::time::Duration::from_secs(1_769_900_000),
                 kind: "done".into(),
@@ -3769,6 +4136,8 @@ impl App {
             queue_pause_requested: false,
             queue_results: Vec::new(),
             queue_failed: Vec::new(),
+            pending_export_after_probe: None,
+            verify_report: Vec::new(),
             next_job: 1,
             jobs: HashMap::new(),
             current_export_job: None,
@@ -3802,6 +4171,8 @@ impl App {
             output_dir,
             output_dir_input: String::new(),
             output_dir_error: String::new(),
+            history_path_input: String::new(),
+            history_error: String::new(),
             modal: Modal::None,
             login_qr: None,
             login_status: String::new(),
@@ -4603,19 +4974,192 @@ fn scan_exports(output_root: &Path) -> Vec<ExportRow> {
         };
         rows.push(ExportRow {
             name,
+            book_id: String::new(),
             size_mb: size as f64 / 1_048_576.0,
             mtime,
             kind: kind.to_string(),
             path,
         });
+        if let Some(last) = rows.last_mut() {
+            last.book_id = export_book_id(&last.name);
+        }
     }
     rows.sort_by_key(|r| std::cmp::Reverse(r.mtime));
     rows
 }
 
-fn read_history() -> Vec<(String, String)> {
+fn export_book_id(name: &str) -> String {
+    let base = name.strip_suffix(".work").unwrap_or(name);
+    let base = base.strip_prefix("_stale-").unwrap_or(base);
+    let Some((_, tail)) = base.rsplit_once('-') else {
+        return String::new();
+    };
+    if !tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit()) {
+        tail.to_string()
+    } else {
+        String::new()
+    }
+}
+
+fn default_history_path() -> PathBuf {
+    core::private_dir().join("history-export.json")
+}
+
+fn imported_history_path() -> PathBuf {
+    core::private_dir().join("history-imported.json")
+}
+
+fn history_to_value(entries: &[HistoryEntry]) -> Value {
+    let items: Vec<Value> = entries
+        .iter()
+        .map(|e| {
+            serde_json::json!({
+                "time": e.stamp,
+                "bookId": e.book_id,
+                "title": e.title,
+                "line": e.line,
+            })
+        })
+        .collect();
+    serde_json::json!({"version": 1, "entries": items})
+}
+
+fn parse_history_value(value: &Value) -> Vec<HistoryEntry> {
+    let mut out = Vec::new();
+    let Some(items) = value.get("entries").and_then(|v| v.as_array()) else {
+        return out;
+    };
+    for item in items {
+        let stamp = item
+            .get("time")
+            .or_else(|| item.get("stamp"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("完成")
+            .trim()
+            .to_string();
+        let title = item
+            .get("title")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let book_id = item
+            .get("bookId")
+            .or_else(|| item.get("book_id"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let line = item
+            .get("line")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if title.is_empty() && book_id.is_empty() && line.is_empty() {
+            continue;
+        }
+        let line = if line.is_empty() {
+            if title.is_empty() {
+                format!("已下载 · ID {book_id}")
+            } else {
+                format!("{title} · EPUB")
+            }
+        } else {
+            line
+        };
+        let title = if title.is_empty() {
+            line.clone()
+        } else {
+            title
+        };
+        out.push(HistoryEntry {
+            stamp: if stamp.is_empty() {
+                "完成".into()
+            } else {
+                stamp
+            },
+            title,
+            book_id,
+            line,
+        });
+    }
+    out
+}
+
+fn load_imported_history() -> Vec<HistoryEntry> {
+    fs::read_to_string(imported_history_path())
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .map(|v| parse_history_value(&v))
+        .unwrap_or_default()
+}
+
+fn save_imported_history(entries: &[HistoryEntry]) -> Result<(), String> {
+    let path = imported_history_path();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let text =
+        serde_json::to_string_pretty(&history_to_value(entries)).map_err(|e| e.to_string())?;
+    fs::write(&path, text).map_err(|e| e.to_string())
+}
+
+fn export_history_to(path: &Path) -> Result<usize, String> {
+    let entries = read_history();
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+    }
+    let text =
+        serde_json::to_string_pretty(&history_to_value(&entries)).map_err(|e| e.to_string())?;
+    fs::write(path, text).map_err(|e| format!("无法写入 {}：{e}", path.display()))?;
+    Ok(entries.len())
+}
+
+fn import_history_from(path: &Path) -> Result<usize, String> {
+    let text = fs::read_to_string(path).map_err(|e| format!("无法读取 {}：{e}", path.display()))?;
+    let value: Value = serde_json::from_str(&text).map_err(|e| format!("不是有效的 JSON：{e}"))?;
+    let incoming = parse_history_value(&value);
+    if incoming.is_empty() {
+        return Err("文件里没有可导入的下载记录。".into());
+    }
+    let mut merged = load_imported_history();
+    let mut added = 0usize;
+    for entry in incoming {
+        if !merged
+            .iter()
+            .any(|e| e.book_id == entry.book_id && e.title == entry.title && e.line == entry.line)
+        {
+            merged.push(entry);
+            added += 1;
+        }
+    }
+    if added > 0 {
+        save_imported_history(&merged)?;
+    }
+    Ok(added)
+}
+
+fn normalize_user_path(raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        return Err("请填写文件路径。".into());
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err("路径里不能包含换行或控制字符。".into());
+    }
+    let path = PathBuf::from(trimmed);
+    if !path.is_absolute() {
+        return Err("请填写完整路径（例如 D:\\history-export.json）。".into());
+    }
+    Ok(path)
+}
+
+fn read_history() -> Vec<HistoryEntry> {
     let dir = core::log_dir();
-    let mut rows: Vec<(String, String)> = Vec::new();
+    let mut rows: Vec<HistoryEntry> = Vec::new();
     let Ok(entries) = fs::read_dir(&dir) else {
         return rows;
     };
@@ -4647,13 +5191,32 @@ fn read_history() -> Vec<(String, String)> {
                     let title = payload
                         .get("title")
                         .and_then(|v| v.as_str())
-                        .unwrap_or("未知书名");
+                        .unwrap_or("未知书名")
+                        .to_string();
+                    let book_id = payload
+                        .get("bookId")
+                        .or_else(|| payload.get("book_id"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
                     let chapters = payload
                         .get("chapters")
                         .or_else(|| payload.get("total"))
                         .map(|v| v.to_string())
                         .unwrap_or_else(|| "?".into());
-                    rows.push(("完成".into(), format!("{title} · {chapters} 章")));
+                    rows.push(HistoryEntry {
+                        stamp: "完成".into(),
+                        title,
+                        book_id,
+                        line: format!(
+                            "{} · {} 章",
+                            payload
+                                .get("title")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("未知书名"),
+                            chapters
+                        ),
+                    });
                     continue;
                 }
                 let path = PathBuf::from(body.replace('/', "\\"));
@@ -4666,6 +5229,7 @@ fn read_history() -> Vec<(String, String)> {
                 if let Some(stripped) = book.strip_suffix(".work") {
                     book = stripped.to_string();
                 }
+                let book_id = export_book_id(&book);
                 let lower = body.to_lowercase();
                 let artifact = if lower.ends_with(".epub") {
                     "EPUB"
@@ -4676,11 +5240,24 @@ fn read_history() -> Vec<(String, String)> {
                 };
                 let display = suffix_re.replace(&book, "").to_string();
                 let display = if display.is_empty() { book } else { display };
-                rows.push(("完成".into(), format!("{display} · {artifact}")));
+                rows.push(HistoryEntry {
+                    stamp: "完成".into(),
+                    title: display.clone(),
+                    book_id,
+                    line: format!("{display} · {artifact}"),
+                });
             }
         }
     }
     rows.reverse();
+    for entry in load_imported_history() {
+        if !rows
+            .iter()
+            .any(|e| e.book_id == entry.book_id && e.title == entry.title && e.line == entry.line)
+        {
+            rows.push(entry);
+        }
+    }
     rows.truncate(200);
     rows
 }
@@ -5282,5 +5859,82 @@ mod tests {
         fs::write(&file, b"x").unwrap();
         assert!(prepare_output_dir(&file).is_err());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn export_book_id_parses_directory_suffix() {
+        assert_eq!(export_book_id("山海旧闻-12000001"), "12000001");
+        assert_eq!(export_book_id("山海旧闻-12000001.work"), "12000001");
+        assert_eq!(export_book_id("_stale-山海旧闻-12000001"), "12000001");
+        assert_eq!(export_book_id("没有编号的书"), "");
+        assert_eq!(export_book_id("书-abc"), "");
+    }
+
+    #[test]
+    fn book_state_uses_book_id_and_renders_stateful_button() {
+        let ctx = egui::Context::default();
+        let mut app = App::demo_app(&ctx, Page::Workshop);
+        assert_eq!(app.book_state("12000001"), BookState::Done);
+        assert_eq!(app.book_state("99999999"), BookState::Missing);
+        app.exports.push(ExportRow {
+            name: "山海旧闻-12000003.work".into(),
+            book_id: "12000003".into(),
+            size_mb: 1.0,
+            mtime: UNIX_EPOCH + std::time::Duration::from_secs(1),
+            kind: "partial".into(),
+            path: PathBuf::from("C:/Users/Public/WeReadDemo/exports/山海旧闻-12000003.work"),
+        });
+        assert_eq!(app.book_state("12000003"), BookState::Partial);
+        let text = render_app_frames(&mut app, &ctx);
+        assert!(text.contains("状态：已下载"), "{text}");
+        assert!(text.contains("重新下载"), "{text}");
+
+        app.selected = Some(BookRow {
+            book_id: "99999999".into(),
+            title: "新书".into(),
+            ..Default::default()
+        });
+        let text = render_app_frames(&mut app, &ctx);
+        assert!(text.contains("状态：未下载"), "{text}");
+        assert!(text.contains("立即下载"), "{text}");
+    }
+
+    #[test]
+    fn download_runs_preflight_probe_before_export() {
+        let ctx = egui::Context::default();
+        let mut app = App::demo_app(&ctx, Page::Workshop);
+        let book = app.selected.clone().unwrap();
+        app.start_download_for(&book, &ctx);
+        assert!(app.pending_export_after_probe.is_some());
+        assert!(app.jobs.values().any(|j| j.action == JobAction::Probe));
+        assert_eq!(app.status, format!("正在预检《{}》的第一章…", book.title));
+    }
+
+    #[test]
+    fn history_dialog_renders_export_actions() {
+        let ctx = egui::Context::default();
+        let mut app = App::demo_app(&ctx, Page::Downloads);
+        app.modal = Modal::History { export: true };
+        let text = render_app_frames(&mut app, &ctx);
+        assert!(text.contains("导出下载记录"), "{text}");
+        assert!(text.contains("导出") && text.contains("取消"), "{text}");
+        assert!(text.contains("JSON"), "{text}");
+    }
+
+    #[test]
+    fn history_json_roundtrip_keeps_book_id() {
+        let entries = vec![HistoryEntry {
+            stamp: "完成".into(),
+            title: "山海旧闻".into(),
+            book_id: "12000001".into(),
+            line: "山海旧闻 · EPUB".into(),
+        }];
+        let value = history_to_value(&entries);
+        let parsed = parse_history_value(&value);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].book_id, "12000001");
+        assert_eq!(parsed[0].title, "山海旧闻");
+        assert_eq!(parsed[0].line, "山海旧闻 · EPUB");
+        assert!(normalize_user_path("relative.json").is_err());
     }
 }
