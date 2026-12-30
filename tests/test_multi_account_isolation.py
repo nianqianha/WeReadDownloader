@@ -536,34 +536,26 @@ def test_installer_closes_the_running_apps() -> None:
     )
 
 
-def test_installer_purges_stale_bundles_on_upgrade() -> None:
-    """升级清理策略：GUI 目录仍整目录清；worker 目录不再整目录删，改为 ssDone 尽力清旧 _internal。
+def test_installer_leaves_unknown_files_in_place() -> None:
+    """Only recorded payload files may be overwritten or uninstalled.
 
-    2026-12-16：旧版 PyInstaller worker 的 _internal\\VCRUNTIME140.dll 被占用时，
-    [InstallDelete] 的 filesandordirs 删不掉会退化成 MoveFile 改名，二次失败报
-    「错误代码 5 拒绝访问」中断安装。所以 [InstallDelete] 不再整目录删 WeReadWorker，
-    [Files] 覆盖同名文件，旧 _internal 由 CleanupLegacyWorkerPayload 在 ssDone 尽力清理。
+    Locked legacy runtime files must never block a native upgrade.
     """
+    import re
     from pathlib import Path
 
-    iss = Path(__file__).resolve().parent.parent / "packaging" / "installer" / "WeReadDesktop.iss"
-    text = iss.read_text(encoding="utf-8", errors="replace")
-    section = text.split("[InstallDelete]", 1)[1].split("\n[", 1)[0]
-    assert 'Name: "{app}\\WeReadDesktop"' in section, (
-        "InstallDelete must purge {app}\\WeReadDesktop so an upgrade cannot keep "
-        "files the new build no longer ships"
-    )
-    assert 'Name: "{app}\\WeReadWorker"' not in section, (
-        "InstallDelete must not purge {app}\\WeReadWorker as a whole directory: a "
-        "locked old _internal DLL makes MoveFile fail with access denied"
-    )
-    assert "procedure CleanupLegacyWorkerPayload" in text, (
-        "the ssDone cleanup for the old PyInstaller _internal payload is missing"
-    )
-    tail = text.split("procedure CurStepChanged", 1)[1]
-    assert "CleanupLegacyWorkerPayload();" in tail, (
-        "CleanupLegacyWorkerPayload must be called from CurStepChanged(ssDone)"
-    )
+    iss = Path(__file__).resolve().parents[1] / "packaging" / "installer" / "WeReadDesktop.iss"
+    text = iss.read_text(encoding="utf-8-sig")
+    active = "\n".join(line for line in text.splitlines()
+                       if not line.lstrip().startswith((";", "//")))
+    assert not re.search(r"(?i)\bfilesandordirs\b|\bDelTree\s*\(", active)
+    for name in ("WeReadDesktop", "WeReadWorker"):
+        assert rf'DestDir: "{{app}}\{name}"' in active
+    assert r"RemoveDir(ExpandConstant('{app}\WeReadWorker\_internal'))" in active
+    assert r"{autopf}\WeReadDesktop" not in active
+    assert 'Filename: "{uninstallexe}"' in active
+    assert "RegWriteStringValue" not in active and "RenameFile(" not in active
+    assert "GetSHA256OfFile(LegacyDat) = LegacyDatHash" in active
 
 
 # -----------------------------------------------------------------------------
