@@ -29,7 +29,7 @@ def gate(tmp_path, monkeypatch):
                    cwd=root, check=True)
     (root / ".gitignore").write_text(
         "weread-live-settings.lua\nsession-cookies.json\ncredentials.json\n.env\n"
-        ".dev/\n*.ignored\nprivacy-gate.log\n/src/weread/privacy_gate.py\n", encoding="utf-8")
+        ".dev/\n*.ignored\nprivacy-gate.log\n__pycache__/\n/src/weread/privacy_gate.py\n", encoding="utf-8")
     script = root / "src/weread/privacy_gate.py"
     script.parent.mkdir(parents=True)
     shutil.copyfile(SOURCE, script)
