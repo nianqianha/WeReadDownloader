@@ -586,7 +586,15 @@ fn run_command_job(
         let out = scope.spawn(move || drain(Box::new(stdout)));
         let err = scope.spawn(move || drain(Box::new(stderr)));
         let code = loop {
-            if kill.load(Ordering::SeqCst) || broken.load(Ordering::Acquire) {
+            if broken.load(Ordering::Acquire) {
+                let _ = child.0.kill();
+                let _ = child.0.wait();
+                break -1;
+            }
+            if kill.load(Ordering::SeqCst) {
+                if let Ok(Some(status)) = child.0.try_wait() {
+                    break status.code().unwrap_or(-1);
+                }
                 let _ = child.0.kill();
                 let _ = child.0.wait();
                 break -1;
