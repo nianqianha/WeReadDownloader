@@ -1,3 +1,5 @@
+mod geometry;
+
 use super::*;
 
 #[test]
