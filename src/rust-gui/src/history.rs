@@ -199,7 +199,9 @@ fn logs(root: &Path) -> io::Result<Vec<HistoryEntry>> {
     let mut rows = Vec::new();
     let mut counts = HashMap::new();
     for (_, path, id) in files {
-        let bytes = fs::read(path)?;
+        let Ok(bytes) = fs::read(path) else {
+            continue;
+        };
         for line in String::from_utf8_lossy(&bytes).lines() {
             if let Some(mut row) = line
                 .trim_start_matches('\u{feff}')
