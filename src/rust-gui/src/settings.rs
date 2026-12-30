@@ -3,7 +3,6 @@ use crate::core;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 const PROTECTED_MAGIC: &[u8] = b"WRDPA1\x00";
@@ -94,36 +93,8 @@ pub fn validate_creds(api_key: &str, skey: &str) -> String {
 /// Write only the long-lived api_key into the Lua base file. Session cookies
 /// live exclusively in the DPAPI-sealed overlay (save_session_overlay).
 pub fn write_settings(path: &Path, api_key: &str) -> std::io::Result<PathBuf> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
     let text = build_settings_lua(api_key.trim(), &[], "", "");
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("settings");
-    let temp = path.with_file_name(format!(".{name}.tmp-{}-{nanos}", std::process::id()));
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    {
-        let mut fh = options.open(&temp)?;
-        fh.write_all(text.as_bytes())?;
-        fh.flush()?;
-        fh.sync_all()?;
-    }
-    if let Err(e) = fs::rename(&temp, path) {
-        let _ = fs::remove_file(&temp);
-        return Err(e);
-    }
+    core::write_private_atomic(path, text.as_bytes())?;
     Ok(path.to_path_buf())
 }
 
@@ -503,43 +474,7 @@ pub fn save_session_overlay(
     let raw = serde_json::to_vec_pretty(&Value::Object(payload)).map_err(|e| e.to_string())?;
     let stored = protect(&raw)?;
     let path = session_path();
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let temp = path.with_file_name(format!(
-        ".{}.tmp-{}-{nanos}",
-        path.file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("session"),
-        std::process::id()
-    ));
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    {
-        use std::io::Write;
-        let mut fh = options.open(&temp).map_err(|e| e.to_string())?;
-        fh.write_all(&stored).map_err(|e| e.to_string())?;
-        fh.flush().map_err(|e| e.to_string())?;
-    }
-    if let Err(e) = fs::rename(&temp, &path) {
-        let _ = fs::remove_file(&temp);
-        return Err(format!("save session overlay: {e}"));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-    }
-    Ok(())
+    core::write_private_atomic(&path, &stored).map_err(|e| format!("保存会话失败。{e}"))
 }
 
 pub fn load_saved_session_from(path: &Path) -> Map<String, Value> {
@@ -642,7 +577,7 @@ pub fn write_manual_credentials(api_key: &str, skey: &str) -> Result<(), String>
     let cookies = vec![("wr_skey".to_string(), skey.to_string())];
     if let Err(e) = save_session_overlay(api_key, &cookies, "") {
         let rollback = match old_base {
-            Some(bytes) => fs::write(&base, bytes),
+            Some(bytes) => core::write_private_atomic(&base, &bytes),
             None => match fs::remove_file(&base) {
                 Ok(()) => Ok(()),
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
