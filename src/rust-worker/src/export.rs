@@ -1,4 +1,7 @@
 // Full export pipeline (weread_desktop.export_book + download_one).
+pub(crate) use weread_export_layout as layout;
+pub(crate) mod assets;
+pub(crate) mod paths;
 use crate::appendix::{build_appendix, write_repacked_epub};
 use crate::creds;
 use crate::engine::{
@@ -21,7 +24,6 @@ use std::sync::Mutex;
 
 const BASE_CSS: &str = "\nbody{line-height:1.7;margin:5%}img{max-width:100%}.wr-underline{border-bottom:2px dashed #666;padding-bottom:2px}.wr-thought-count{font-size:.8em;color:#000;border:1px solid #777;padding:0 2px;margin-left:3px;vertical-align:super;font-weight:bold}.wr-thought-link{text-decoration:none;color:inherit}";
 const APPENDIX_CSS: &str = include_str!("../data/appendix_css.txt");
-const NOTE_BADGE_B64: &str = include_str!("../data/note_badge.b64");
 
 fn s(v: &Value) -> String {
     crate::engine::str_of(v)
@@ -169,22 +171,29 @@ fn download_one(
         let mut imgs = images_state
             .lock()
             .map_err(|_| EngErr::Msg("image state lock poisoned".into()))?;
-        let ext = images::extract_images(
-            chapter,
-            &mut api.http,
-            &referer,
-            &mut imgs,
-            &api.env.web_base,
-        )?;
-        let rem = images::download_remote_images(
-            &processed,
-            &mut api.http,
-            &referer,
-            &mut imgs,
-            &uid,
-            &api.env.web_base,
-        )?;
-        (ext, rem)
+        let result = (|| -> EResult<_> {
+            let ext = images::extract_images(
+                chapter,
+                &mut api.http,
+                &referer,
+                &mut imgs,
+                &api.env.web_base,
+            )?;
+            let rem = images::download_remote_images(
+                &processed,
+                &mut api.http,
+                &referer,
+                &mut imgs,
+                &uid,
+                &api.env.web_base,
+            )?;
+            Ok((ext, rem))
+        })();
+        let mut st = state
+            .lock()
+            .map_err(|_| EngErr::Msg("state lock poisoned".into()))?;
+        assets::save_downloads(&imgs, &mut st, state_path)?;
+        result?
     };
     image_map.extend(remote_map);
     let mut processed = processed;
@@ -261,9 +270,6 @@ fn download_one(
     let temp_body = body_path.with_extension("body.part");
     let temp_review = review_path.with_extension("json.part");
     let temp_css = css_path.with_extension("css.part");
-    if let Some(parent) = body_path.parent() {
-        crate::util::secure_dir(parent)?;
-    }
     crate::appendix::write_text_py(&temp_body, &body)?;
     crate::appendix::write_text_py(&temp_review, &json_dumps_py(&row_value))?;
     crate::appendix::write_text_py(&temp_css, &final_css)?;
@@ -303,7 +309,7 @@ pub fn export_book(
         )));
     }
     let env = Env::from_env(Some(output.to_path_buf())).map_err(EngErr::Msg)?;
-    crate::util::secure_dir(output)?;
+    crate::util::prepare_output(output)?;
     DROPPED_ANNOTATION_FRAGMENTS.store(0, Ordering::SeqCst);
     let credentials = creds::load_credentials().map_err(EngErr::Msg)?;
     let lua = lua_rt::load_lua(&env.plugin_dir).map_err(EngErr::Msg)?;
@@ -313,22 +319,7 @@ pub fn export_book(
     let stem = safe_name(&format!("{} - full", s(&title_val)));
     let package_name = safe_name(&format!("{}-{}", s(&title_val), book_id));
     let workspace = resolve_export_workspace(output, book_id, &package_name)?;
-    let workspace_str = workspace.to_string_lossy().to_string();
-    let package_dir = PathBuf::from(if workspace_str.ends_with(".work") {
-        workspace_str[..workspace_str.len() - 5].to_string()
-    } else {
-        workspace_str.clone()
-    });
-    crate::util::secure_dir(&workspace)?;
-    let workspace_images = workspace.join("images");
-    fs::create_dir_all(&workspace_images)?;
-    let _lock = crate::engine::acquire_export_lock(&workspace, book_id)?;
-    let state_path = workspace.join("state.json");
-    let dead_path = workspace.join("dead-images.json");
-    let reused_dead = images::load_dead_cache_into(&dead_path).len();
-    if reused_dead > 0 {
-        logger::out(&format!("[IMAGE] reusing {reused_dead} known-dead image URL(s) from the previous run; they will not be requested again"));
-    }
+    let package_dir = workspace.with_extension("");
     let chapter_uids: Vec<Value> = chapters
         .iter()
         .map(|ch| Value::String(s(ch.get("chapterUid").unwrap_or(&Value::Null))))
@@ -344,10 +335,23 @@ pub fn export_book(
         "want_underlines": want_underlines,
         "underline_marks": underline_marks,
     });
-    let old: Value = fs::read_to_string(&state_path)
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_else(|| json!({}));
+
+    let (
+        paths::Checkpoint {
+            state: old,
+            chapters: stale,
+        },
+        _lock,
+    ) = paths::prepare_workspace(&workspace, &package_dir, book_id, &state)?;
+    let workspace_images = workspace.join("images");
+    fs::create_dir_all(&workspace_images)?;
+    let state_path = workspace.join("state.json");
+    let dead_path = workspace.join("dead-images.json");
+    let reused_dead = images::load_dead_cache_into(&dead_path).len();
+    if reused_dead > 0 {
+        logger::out(&format!("[IMAGE] reusing {reused_dead} known-dead image URL(s) from the previous run; they will not be requested again"));
+    }
+    state["image_files"] = old.get("image_files").cloned().unwrap_or_else(|| json!({}));
     let mut compatible = checkpoint_compatible(&old, &state);
     if compatible {
         if let Some(old_obj) = old.as_object() {
@@ -358,27 +362,14 @@ pub fn export_book(
             }
         }
     }
-    if !compatible {
-        let mut stale: Vec<PathBuf> = Vec::new();
-        if let Ok(entries) = fs::read_dir(&workspace) {
-            for e in entries.flatten() {
-                let p = e.path();
-                let name = e.file_name().to_string_lossy().to_string();
-                if name.starts_with("chapter-")
-                    && matches!(
-                        p.extension().and_then(|x| x.to_str()),
-                        Some("body") | Some("json") | Some("css")
-                    )
-                {
-                    stale.push(p);
-                }
-            }
+    if !compatible && !stale.is_empty() {
+        logger::out("[ANNOTATIONS] checkpoint mode differs or is unknown; refreshing staged chapters for the requested mode");
+        // Preserve the legacy image evidence before removing the bodies that reference it.
+        if old["image_files"].is_object() {
+            atomic_text(&state_path, &serde_json::to_string(&old)?)?;
         }
-        if !stale.is_empty() {
-            logger::out("[ANNOTATIONS] checkpoint mode differs or is unknown; refreshing staged chapters for the requested mode");
-            for p in stale {
-                let _ = fs::remove_file(p);
-            }
+        for p in stale {
+            fs::remove_file(p)?;
         }
     }
     let mut cached_by_uid = discover_checkpoint_files(&workspace, &chapters);
@@ -437,7 +428,13 @@ pub fn export_book(
         pending.len()
     ));
 
-    let images_guard = Mutex::new(ImageState::new(&workspace, &dead_path));
+    let mut images_state = ImageState::new(&workspace, &dead_path);
+    let downloads = if pending.is_empty() {
+        None
+    } else {
+        Some(assets::Downloads::begin(&workspace, &mut images_state)?)
+    };
+    let images_guard = Mutex::new(images_state);
     let state_guard = Mutex::new(state);
     let unresolved_guard: Mutex<HashMap<String, String>> = Mutex::new(HashMap::new());
     let throttle_guard = Mutex::new(Throttle::new(jobs.clamp(1, 4)));
@@ -560,6 +557,7 @@ pub fn export_book(
         });
     }
     let images_state = images_guard.into_inner().unwrap();
+    drop(downloads);
     let unresolved = unresolved_guard.into_inner().unwrap();
     let throttle = throttle_guard.into_inner().unwrap();
     let saved_dead = images::save_dead_cache(&images_state);
@@ -983,19 +981,17 @@ pub fn export_book(
         }
     }
 
-    // previous complete export protection
+    // Recheck after the network phase, immediately before publication.
+    let previous = paths::package_manifest(&package_dir, book_id)?;
+    let prev_manifest = previous.as_ref().unwrap_or(&Value::Null);
     if want_thoughts
         && omission_report
             .get("annotation_fetch_failures")
             .and_then(|v| v.as_object())
             .map(|m| m.values().any(truthy))
             .unwrap_or(false)
-        && package_dir.join("manifest.json").is_file()
+        && previous.is_some()
     {
-        let prev_manifest: Value = fs::read_to_string(package_dir.join("manifest.json"))
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or(Value::Null);
         let prev = prev_manifest
             .get("omissions")
             .cloned()
@@ -1018,11 +1014,9 @@ pub fn export_book(
         }
     }
 
-    // 成品目录留到打包阶段再建：以前一启动就建好，下载中断会留下一个空的成品目录。
-    crate::util::secure_dir(&package_dir)?;
-    // reviews.jsonl (LF newlines)
-    let review_file = package_dir.join("reviews.jsonl");
-    let review_temp = review_file.with_extension("jsonl.part");
+    // Keep interrupted packaging inside the checkpoint. An unmarked sibling
+    // cannot be safely reclaimed on the next run.
+    let review_temp = workspace.join("reviews.jsonl.part");
     {
         use std::io::Write;
         let mut out = fs::File::create(&review_temp)?;
@@ -1043,7 +1037,6 @@ pub fn export_book(
         }
         out.flush()?;
     }
-    fs::rename(&review_temp, &review_file)?;
 
     // unified appendix
     let mut appendix_arg: Option<(Vec<(String, Vec<u8>)>, HashMap<String, PathBuf>)> = None;
@@ -1068,7 +1061,7 @@ pub fn export_book(
         let include_notes = matches!(appendix_scope, "both" | "notes");
         let include_thoughts = matches!(appendix_scope, "both" | "thoughts");
         let (files, rewritten, mex) =
-            build_appendix(&entries, &review_file, include_notes, include_thoughts)
+            build_appendix(&entries, &review_temp, include_notes, include_thoughts)
                 .map_err(|e| EngErr::Msg(e.to_string()))?;
         appendix_manifest = mex;
         let bodies_dir = workspace.join("appendix-bodies");
@@ -1086,15 +1079,15 @@ pub fn export_book(
         .map(truthy)
         .unwrap_or(false);
     omission_report.insert("notes_in_appendix".into(), json!(appendix_notes));
-    let badge_asset = workspace_images.join("note-badge.png");
-    if appendix_notes {
-        fs::write(&badge_asset, crate::util::base64_decode(NOTE_BADGE_B64))?;
-    } else if badge_asset.is_file() {
-        let _ = fs::remove_file(&badge_asset);
-    }
-
-    let epub_path = package_dir.join(format!("{stem}.epub"));
-    let temp_epub = epub_path.with_extension("epub.part");
+    let assets = assets::Assets::prepare(
+        &workspace_images,
+        &body_paths,
+        &state_guard.into_inner().unwrap(),
+        appendix_notes,
+    )?;
+    let epub_name = format!("{stem}.epub");
+    let epub_path = package_dir.join(prev_manifest["epub"].as_str().unwrap_or(&epub_name));
+    let temp_epub = workspace.join("book.epub.part");
     let appendix_ref = appendix_arg.as_ref().map(|(f, m)| (f.clone(), m.clone()));
     let (translated_paragraphs, chapters_with_translation) = write_repacked_epub(
         &temp_epub,
@@ -1102,13 +1095,13 @@ pub fn export_book(
         &chapters,
         &body_paths,
         &css,
-        &workspace_images,
+        &assets.dir,
         cover_path.as_deref(),
         appendix_ref.as_ref(),
         translation,
     )
     .map_err(|e| EngErr::Msg(e.to_string()))?;
-    fs::rename(&temp_epub, &epub_path)?;
+    drop(assets);
     omission_report.insert("translation_mode".into(), json!(translation));
     omission_report.insert(
         "translation_paragraphs".into(),
@@ -1156,10 +1149,7 @@ pub fn export_book(
                 .to_string(),
         ),
     );
-    manifest.insert(
-        "epub_size".into(),
-        json!(fs::metadata(&epub_path).map(|m| m.len()).unwrap_or(0)),
-    );
+    manifest.insert("epub_size".into(), json!(fs::metadata(&temp_epub)?.len()));
     manifest.insert("chapters".into(), Value::Array(manifest_chapters));
     manifest.insert("review_file".into(), json!("reviews.jsonl"));
     manifest.insert("embedded".into(), json!(true));
@@ -1174,10 +1164,29 @@ pub fn export_book(
             manifest.insert(k.clone(), v.clone());
         }
     }
-    atomic_text(
-        &package_dir.join("manifest.json"),
-        &serde_json::to_string_pretty(&Value::Object(manifest))?,
-    )?;
+    manifest.insert("epub_sha256".into(), json!(paths::file_digest(&temp_epub)?));
+    let manifest = Value::Object(manifest);
+    let manifest_json = serde_json::to_string_pretty(&manifest)?;
+    if paths::package_manifest(&package_dir, book_id)? != previous {
+        return Err(EngErr::Msg(
+            "Export directory changed during packaging".into(),
+        ));
+    }
+    if let Some(prior) = &previous {
+        crate::util::secure_dir(&package_dir)?;
+        if paths::stage_replacement(&package_dir, prior, &manifest)? {
+            fs::rename(&temp_epub, &epub_path)?;
+        } else {
+            crate::util::publish_new(&temp_epub, &epub_path)?;
+        }
+    } else {
+        paths::publish_manifest(&workspace, &package_dir, &manifest_json)?;
+        crate::util::publish_new(&temp_epub, &epub_path)?;
+    }
+    fs::rename(&review_temp, package_dir.join("reviews.jsonl"))?;
+    if previous.is_some() {
+        atomic_text(&package_dir.join("manifest.json"), &manifest_json)?;
+    }
     let descriptor = json!({
         "version": 1,
         "manifest": "manifest.json",

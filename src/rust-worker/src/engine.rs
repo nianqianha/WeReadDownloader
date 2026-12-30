@@ -56,54 +56,40 @@ impl Env {
 }
 
 pub fn find_plugin_dir() -> Result<PathBuf, String> {
-    if let Ok(p) = std::env::var("WEREAD_PLUGIN_DIR") {
-        let path = PathBuf::from(p);
-        if path.is_dir() {
-            return Ok(path);
+    if let Some(raw) = std::env::var_os("WEREAD_PLUGIN_DIR") {
+        let path = PathBuf::from(raw);
+        if !path.is_absolute() || !path.is_dir() {
+            return Err("WEREAD_PLUGIN_DIR 必须指向有效的插件绝对路径。".into());
         }
+        return Ok(path);
     }
-    let mut candidates: Vec<PathBuf> = Vec::new();
+    let mut candidates = Vec::new();
+    let suffix = Path::new("03_插件源码与解压文件").join("weread.koplugin");
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            for rel in [
-                "kindle_data/03_插件源码与解压文件/weread.koplugin",
-                "_internal/kindle_data/03_插件源码与解压文件/weread.koplugin",
-                "03_插件源码与解压文件/weread.koplugin",
-            ] {
-                candidates.push(dir.join(rel));
-            }
+            // The Windows package owns the adjacent native payload. Legacy
+            // PyInstaller trees may still exist after an in-place upgrade.
+            candidates.push(dir.join("kindle_data").join(&suffix));
+            candidates.push(dir.join(&suffix));
             if let Some(parent) = dir.parent() {
                 candidates.push(
                     parent
                         .join("WeReadWorker")
                         .join("kindle_data")
-                        .join("03_插件源码与解压文件")
-                        .join("weread.koplugin"),
-                );
-                candidates.push(
-                    parent
-                        .join("WeReadWorker")
-                        .join("_internal")
-                        .join("kindle_data")
-                        .join("03_插件源码与解压文件")
-                        .join("weread.koplugin"),
+                        .join(&suffix),
                 );
             }
         }
     }
-    if let Ok(root) = std::env::var("WEREAD_KINDLE_ROOT") {
-        candidates.push(
-            PathBuf::from(root)
-                .join("03_插件源码与解压文件")
-                .join("weread.koplugin"),
-        );
-    }
-    for c in &candidates {
-        if c.is_dir() {
-            return Ok(c.clone());
+    if let Some(root) = std::env::var_os("WEREAD_KINDLE_ROOT") {
+        let root = PathBuf::from(root);
+        if root.is_absolute() {
+            candidates.push(root.join(&suffix));
         }
     }
-    Err("未找到微信读书 Lua 插件目录。它应位于 <各类>/Kindle/03_插件源码与解压文件/weread.koplugin；若你移动过它，请设置环境变量 WEREAD_KINDLE_ROOT 指向 Kindle 目录。".to_string())
+    candidates.into_iter().find(|p| p.is_dir()).ok_or_else(|| {
+        "未找到随包下载组件，请检查安装是否完整。源码调试可显式指定 WEREAD_PLUGIN_DIR。".to_string()
+    })
 }
 
 // ----------------------------------------------------------------- values
@@ -1169,54 +1155,9 @@ pub fn validate_chapter_body(xhtml: &str, chapter: &Value) -> EResult<()> {
 
 #[cfg(windows)]
 fn process_started_at(pid: i64) -> Option<f64> {
-    use std::ffi::c_void;
-    #[repr(C)]
-    struct FileTime {
-        low: u32,
-        high: u32,
-    }
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn OpenProcess(
-            dw_desired_access: u32,
-            b_inherit_handle: i32,
-            dw_process_id: u32,
-        ) -> *mut c_void;
-        fn GetProcessTimes(
-            h_process: *mut c_void,
-            lp_creation_time: *mut FileTime,
-            lp_exit_time: *mut FileTime,
-            lp_kernel_time: *mut FileTime,
-            lp_user_time: *mut FileTime,
-        ) -> i32;
-        fn CloseHandle(h_object: *mut c_void) -> i32;
-    }
-    if pid <= 0 {
-        return None;
-    }
-    unsafe {
-        let handle = OpenProcess(0x1000, 0, pid as u32);
-        if handle.is_null() {
-            return None;
-        }
-        let mut created = FileTime { low: 0, high: 0 };
-        let mut exited = FileTime { low: 0, high: 0 };
-        let mut kernel_time = FileTime { low: 0, high: 0 };
-        let mut user_time = FileTime { low: 0, high: 0 };
-        let ok = GetProcessTimes(
-            handle,
-            &mut created,
-            &mut exited,
-            &mut kernel_time,
-            &mut user_time,
-        );
-        CloseHandle(handle);
-        if ok == 0 {
-            return None;
-        }
-        let ticks = ((created.high as u64) << 32) | created.low as u64;
-        Some(ticks as f64 / 10_000_000.0 - 11_644_473_600.0)
-    }
+    crate::export::layout::process_time(pid as u32)
+        .ok()
+        .flatten()
 }
 
 #[cfg(target_os = "macos")]
@@ -1261,79 +1202,24 @@ fn process_started_at(_pid: i64) -> Option<f64> {
 
 pub struct ExportLock {
     path: PathBuf,
+    payload: Vec<u8>,
     _guard: fs::File,
 }
 impl Drop for ExportLock {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-    }
-}
-
-#[cfg(windows)]
-fn try_lock_guard(file: &fs::File) -> std::io::Result<()> {
-    use std::ffi::c_void;
-    use std::os::windows::io::AsRawHandle;
-    #[repr(C)]
-    struct Overlapped {
-        internal: usize,
-        internal_high: usize,
-        offset: u32,
-        offset_high: u32,
-        h_event: *mut c_void,
-    }
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn LockFileEx(
-            h_file: *mut c_void,
-            dw_flags: u32,
-            dw_reserved: u32,
-            n_low: u32,
-            n_high: u32,
-            lp_overlapped: *mut Overlapped,
-        ) -> i32;
-    }
-    let mut overlapped = Overlapped {
-        internal: 0,
-        internal_high: 0,
-        offset: 0,
-        offset_high: 0,
-        h_event: std::ptr::null_mut(),
-    };
-    let ok = unsafe {
-        LockFileEx(
-            file.as_raw_handle(),
-            0x1 | 0x2, // FAIL_IMMEDIATELY | EXCLUSIVE_LOCK
-            0,
-            1,
-            0,
-            &mut overlapped,
-        )
-    };
-    if ok == 0 {
-        Err(std::io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
-}
-
-#[cfg(not(windows))]
-fn try_lock_guard(file: &fs::File) -> std::io::Result<()> {
-    use std::os::unix::io::AsRawFd;
-    extern "C" {
-        fn flock(fd: i32, operation: i32) -> i32;
-    }
-    // LOCK_EX | LOCK_NB
-    let rc = unsafe { flock(file.as_raw_fd(), 2 | 4) };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
+        if fs::symlink_metadata(&self.path).is_ok_and(|m| {
+            m.is_file() && !crate::util::is_redirect(&m) && m.len() == self.payload.len() as u64
+        }) && crate::export::layout::single_link(&self.path).unwrap_or(false)
+            && fs::read(&self.path).is_ok_and(|bytes| bytes == self.payload)
+        {
+            let _ = fs::remove_file(&self.path);
+        }
     }
 }
 
 pub fn acquire_export_lock(workspace: &Path, book_id: &str) -> EResult<ExportLock> {
-    // The OS guard is held for the whole export, so it is the sole exclusivity
-    // authority. Any pre-existing export.lock is stale metadata once we hold it.
+    use crate::export::layout;
+    layout::check_guard(workspace)?;
     let guard_path = workspace.join(".export-lock-guard");
     let guard = fs::OpenOptions::new()
         .read(true)
@@ -1341,46 +1227,42 @@ pub fn acquire_export_lock(workspace: &Path, book_id: &str) -> EResult<ExportLoc
         .create(true)
         .truncate(false)
         .open(&guard_path)?;
-    if try_lock_guard(&guard).is_err() {
+    if guard.try_lock().is_err() {
         return Err(EngErr::Msg(
             "An export for this book is already running".into(),
         ));
     }
     let lock = workspace.join("export.lock");
-    if lock.exists() {
-        match fs::remove_file(&lock) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(EngErr::Msg(format!("Cannot clear stale export lock: {e}")));
-            }
-        }
-    }
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&lock)?;
-    use std::io::Write;
+    let stale = if layout::stale_lock(workspace, book_id)? {
+        Some(fs::read(&lock)?)
+    } else {
+        None
+    };
     let payload = json!({
         "pid": std::process::id(),
         "book_id": book_id,
         "started": now_unix(),
         "process_started": process_started_at(std::process::id() as i64),
     });
-    let _ = writeln!(
-        file,
-        "{}",
-        serde_json::to_string(&payload).unwrap_or_default()
-    );
-    crate::util::secure_file_acl(&lock)?;
+    let mut payload = serde_json::to_vec(&payload)?;
+    payload.push(b'\n');
+    let temp = crate::util::unique_temp_sibling(&lock);
+    crate::util::write_new_file(&temp, &payload)?;
+    crate::util::secure_file_acl(&temp)?;
+    if let Some(previous) = stale {
+        if layout::stale_lock(workspace, book_id)? && fs::read(&lock)? == previous {
+            fs::remove_file(&lock)?;
+        }
+    }
+    crate::util::publish_new(&temp, &lock)?;
     Ok(ExportLock {
         path: lock,
+        payload,
         _guard: guard,
     })
 }
 
 fn find_book_workspaces(output: &Path, book_id: &str, max_depth: usize) -> Vec<PathBuf> {
-    let suffix = format!("-{book_id}.work");
     let mut found = Vec::new();
     let mut pending = vec![(output.to_path_buf(), 0usize)];
     while let Some((folder, depth)) = pending.pop() {
@@ -1388,8 +1270,8 @@ fn find_book_workspaces(output: &Path, book_id: &str, max_depth: usize) -> Vec<P
             Ok(it) => it
                 .flatten()
                 .filter(|e| {
-                    e.file_type()
-                        .map(|t| t.is_dir() && !t.is_symlink())
+                    e.metadata()
+                        .map(|m| m.is_dir() && !crate::util::is_redirect(&m))
                         .unwrap_or(false)
                 })
                 .map(|e| e.path())
@@ -1402,8 +1284,15 @@ fn find_book_workspaces(output: &Path, book_id: &str, max_depth: usize) -> Vec<P
                 .and_then(|s| s.to_str())
                 .unwrap_or("")
                 .to_string();
-            if name.ends_with(&suffix) && name.len() > suffix.len() {
-                found.push(child);
+            if let Some(base) = name.strip_suffix(".work") {
+                if !base.is_empty()
+                    && !base.ends_with(['.', ' '])
+                    && !name.starts_with("_stale-")
+                    && crate::export::layout::metadata_json(&child.join("state.json"))
+                        .is_some_and(|m| m["book_id"] == book_id)
+                {
+                    found.push(child);
+                }
             } else if depth + 1 < max_depth {
                 pending.push((child, depth + 1));
             }
@@ -1430,16 +1319,16 @@ pub fn resolve_export_workspace(
             && stem.as_bytes()[3].is_ascii_digit()
             && stem.as_bytes()[3] != b'0');
     if package_name.is_empty()
-        || package_name == "."
-        || package_name == ".."
+        || package_name.ends_with(['.', ' '])
         || package_name.contains(['/', '\\', ':'])
         || reserved
         || package_name.chars().any(|c| c.is_control())
     {
         return Err(EngErr::Msg("invalid export package name".into()));
     }
+    crate::util::plain_dir_exists(output)?;
     let exact = output.join(format!("{package_name}.work"));
-    if exact.is_dir() {
+    if crate::util::plain_dir_exists(&exact)? {
         return Ok(exact);
     }
     let candidates = find_book_workspaces(output, book_id, 2);
@@ -1506,7 +1395,7 @@ pub fn discover_checkpoint_files(
             Ok(m) => m,
             Err(_) => return false,
         };
-        if !meta.file_type().is_file() || meta.file_type().is_symlink() {
+        if !meta.is_file() || crate::util::is_redirect(&meta) {
             return false;
         }
         match fs::canonicalize(p) {
