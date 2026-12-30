@@ -64,7 +64,7 @@ jobs:
     name: rust ${{ matrix.component }} (Windows)
     runs-on: windows-latest
     timeout-minutes: 30
-    strategy:
+    strategy: &rust-matrix
       fail-fast: false
       matrix:
         include:
@@ -75,9 +75,12 @@ jobs:
             binary: WeReadDesktop
             product: WeReadDesktop
     env:
-      CARGO_TARGET_DIR: ${{ github.workspace }}\target
       CL: /MD
-    defaults:
+      # 临时 runner 不复用增量编译结果。只精简检查和测试的调试信息。
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    defaults: &rust-defaults
       run:
         working-directory: src/rust-${{ matrix.component }}
     steps:
@@ -85,15 +88,36 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
-      # 只缓存公开依赖下载，避免把构建树、凭据或测试数据写进缓存。
+      # 仅检查作业写入缓存。锁文件变化时可复用同一组件已下载的公开依赖。
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
+        with: &cargo-downloads
           path: ~/.cargo/registry/cache
           key: cargo-${{ runner.os }}-${{ matrix.component }}-${{ hashFiles(format('src/rust-{0}/Cargo.lock', matrix.component)) }}
-      - run: cargo +stable fmt --all --check
-      - run: cargo +stable clippy --locked --package weread-export-layout --all-targets -- -D warnings
-      - run: cargo +stable clippy --locked --all-targets -- -D warnings
-      - run: cargo +stable test --locked
+          restore-keys: cargo-${{ runner.os }}-${{ matrix.component }}-
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: 检查格式、Clippy 和单元测试
+        env:
+          RUSTUP_TOOLCHAIN: stable
+        run: python ../tools/check_rust.py ${{ matrix.component }}
+
+  rust-build:
+    name: rust ${{ matrix.component }} build (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy: *rust-matrix
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}\target
+      CL: /MD
+    defaults: *rust-defaults
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: *cargo-downloads
       - run: cargo +stable build --release --locked --bin ${{ matrix.binary }}
       - name: 仅收集本次编译的原生组件
         run: |
@@ -110,7 +134,7 @@ jobs:
 
   native:
     name: native release checks (Windows)
-    needs: rust
+    needs: [rust, rust-build]
     runs-on: windows-latest
     timeout-minutes: 10
     steps:

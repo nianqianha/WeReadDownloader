@@ -336,6 +336,21 @@ impl Backend {
 struct WorkerChild(Child);
 
 impl WorkerChild {
+    fn wait_for_job(&mut self, kill: &AtomicBool, broken: &AtomicBool) -> i32 {
+        while !broken.load(Ordering::Acquire) {
+            // A pause can arrive after the Worker exited but before the next poll.
+            let stopping = kill.load(Ordering::SeqCst);
+            match self.0.try_wait() {
+                Ok(Some(status)) => return status.code().unwrap_or(-1),
+                Ok(None) if !stopping => thread::sleep(Duration::from_millis(30)),
+                _ => break,
+            }
+        }
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+        -1
+    }
+
     fn wait_for_exit(&mut self, timeout: Duration) -> bool {
         let deadline = std::time::Instant::now() + timeout;
         loop {
@@ -585,30 +600,7 @@ fn run_command_job(
         let stderr = child.0.stderr.take().unwrap();
         let out = scope.spawn(move || drain(Box::new(stdout)));
         let err = scope.spawn(move || drain(Box::new(stderr)));
-        let code = loop {
-            if broken.load(Ordering::Acquire) {
-                let _ = child.0.kill();
-                let _ = child.0.wait();
-                break -1;
-            }
-            if kill.load(Ordering::SeqCst) {
-                if let Ok(Some(status)) = child.0.try_wait() {
-                    break status.code().unwrap_or(-1);
-                }
-                let _ = child.0.kill();
-                let _ = child.0.wait();
-                break -1;
-            }
-            match child.0.try_wait() {
-                Ok(Some(status)) => break status.code().unwrap_or(-1),
-                Ok(None) => thread::sleep(Duration::from_millis(30)),
-                Err(_) => {
-                    let _ = child.0.kill();
-                    let _ = child.0.wait();
-                    break -1;
-                }
-            }
-        };
+        let code = child.wait_for_job(&kill, &broken);
         let joined = out.join().is_ok() & err.join().is_ok();
         if !joined {
             broken.store(true, Ordering::Release);
@@ -1110,6 +1102,25 @@ mod tests {
         let mut oversized = &b"abcdefgh"[..];
         assert!(read_limited_line(&mut oversized, 3).is_err());
         assert_eq!(oversized, b"efgh");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn pause_after_worker_exit_preserves_success_and_failure_codes() {
+        for code in [0, 7] {
+            let command = [
+                std::env::var("ComSpec").unwrap(),
+                "/d".into(),
+                "/c".into(),
+                "exit".into(),
+                code.to_string(),
+            ];
+            let mut child = worker(&command, Stdio::null(), Stdio::null()).unwrap();
+            // Synchronize on the actual exit instead of sleeping through a polling interval.
+            assert_eq!(child.0.wait().unwrap().code(), Some(code));
+            let pause = AtomicBool::new(true);
+            assert_eq!(child.wait_for_job(&pause, &AtomicBool::new(false)), code);
+        }
     }
 
     #[test]

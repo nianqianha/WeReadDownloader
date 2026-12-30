@@ -257,12 +257,12 @@ Worker 启动、登录校验和断点扫描需要几秒；首次安装后系统�
 | [src/rust-worker](src/rust-worker/README.md) | `WeReadWorker.exe`，登录、数据请求、续传、打包和离线校验 |
 | [src/rust-layout](src/rust-layout/) | 两端共享的目录布局、归属检查、文件权限和原子写入 |
 | [src/weread](src/weread/) | 旧 Tk GUI 和 Python Worker 参考实现，供对照与测试使用 |
-| [src/tools](src/tools/) | 版本同步、原生组件打包和分发校验 |
+| [src/tools](src/tools/) | 版本同步、Rust 检查、原生组件打包和分发校验 |
 | [tests](tests/) | Python 回归与打包检查。Rust 测试随各自模块维护。 |
 
 ### Windows 开发
 
-用 x64 MSVC 开发终端运行 PowerShell，准备 Rust stable MSVC、rustfmt、Clippy、Visual Studio C++ Build Tools、Windows SDK 和带 Tk 的 Python。下面的命令从仓库根目录运行，Python 依赖安装在独立虚拟环境中。
+用 x64 MSVC 开发终端运行 PowerShell，准备 Rust stable MSVC（检查脚本需要 Cargo 1.97 或以上）、rustfmt、Clippy、Visual Studio C++ Build Tools、Windows SDK 和带 Tk 的 Python。下面的命令从仓库根目录运行，Python 依赖安装在独立虚拟环境中。
 
 ```powershell
 $env:CL = '/MD'
@@ -272,11 +272,8 @@ $py = '.\.venv\Scripts\python.exe'
 & $py src/tools/sync_version.py --check
 & $py src/weread/privacy_gate.py --include-untracked
 foreach ($part in 'worker', 'gui') {
-    $manifest = "src/rust-$part/Cargo.toml"
-    cargo fmt --manifest-path $manifest --all --check
-    cargo clippy --locked --manifest-path $manifest --package weread-export-layout --all-targets -- -D warnings
-    cargo clippy --locked --manifest-path $manifest --all-targets -- -D warnings
-    cargo test --locked --manifest-path $manifest
+    & $py src/tools/check_rust.py $part
+    if ($LASTEXITCODE) { throw "Rust checks failed ($part)" }
 }
 $files = @(Get-ChildItem tests -Filter 'test_*.py' -File | Sort-Object Name | ForEach-Object FullName)
 for ($i = 0; $i -lt $files.Count; $i += 12) {
@@ -287,7 +284,9 @@ for ($i = 0; $i -lt $files.Count; $i += 12) {
 }
 ```
 
-[CI](.github/workflows/ci.yml) 在 Windows 上用 Python 3.9 和 3.12 分批测试。依赖外部组件、本地样本或特定平台的测试可能跳过。两个 Rust 项目分别构建和测试，再汇总 Release 可执行文件，检查组件身份、版本、敏感信息和离线校验结果。
+[CI](.github/workflows/ci.yml) 在 Windows 上用 Python 3.9 和 3.12 分批测试。依赖外部组件、本地样本或特定平台的测试可能跳过。
+
+[Rust 检查脚本](src/tools/check_rust.py) 分别按 GUI 和 Worker 的 `Cargo.lock` 检查格式、运行 Clippy 和单元测试。共享库单独运行 Clippy，使用对应锁文件的临时副本。CI 并行执行 Rust 检查与 Release 构建，两端都通过后再汇总可执行文件，检查组件身份、版本、敏感信息和离线校验结果。
 
 调试 GUI 时按安装布局放置两个程序，即同一父目录下的 `WeReadDesktop\WeReadDesktop.exe` 与 `WeReadWorker\WeReadWorker.exe`。Cargo 的 Worker 二进制名为 `weread-worker.exe`。用 `WEREAD_PRIVATE` 指向独立的测试目录，避免读写日常数据。完整下载还需要外部 Lua 插件。
 

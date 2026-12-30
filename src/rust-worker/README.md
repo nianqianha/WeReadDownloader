@@ -21,10 +21,7 @@
 ```powershell
 $env:CL = '/MD'
 $manifest = 'src/rust-worker/Cargo.toml'
-cargo fmt --manifest-path $manifest --all --check
-cargo clippy --locked --manifest-path $manifest --package weread-export-layout --all-targets -- -D warnings
-cargo clippy --locked --manifest-path $manifest --all-targets -- -D warnings
-cargo test --locked --manifest-path $manifest
+python src/tools/check_rust.py worker
 cargo build --locked --release --manifest-path $manifest --bin weread-worker
 cargo run --locked --manifest-path $manifest --bin weread-worker -- --help
 ```
