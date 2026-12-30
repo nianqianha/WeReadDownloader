@@ -520,6 +520,33 @@ mod tests {
 
     #[test]
     #[cfg(windows)]
+    fn unreadable_log_does_not_hide_other_downloads() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let sandbox = Sandbox::new();
+        let logs = sandbox.0.join("logs");
+        fs::create_dir(&logs).unwrap();
+        let path = logs.join("desktop-101.log");
+        fs::write(&path, r#"DONE {"title":"甲"}"#).unwrap();
+        fs::write(logs.join("desktop-102.log"), r#"DONE {"title":"乙"}"#).unwrap();
+
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        assert!(fs::read(&path).is_err());
+        let rows = load(&sandbox.0).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].book_id, "102");
+
+        drop(lock);
+        let rows = load(&sandbox.0).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().any(|row| row.book_id == "101"));
+    }
+
+    #[test]
+    #[cfg(windows)]
     fn locked_destination_survives_failed_rename() {
         use std::os::windows::fs::OpenOptionsExt;
         let sandbox = Sandbox::new();
