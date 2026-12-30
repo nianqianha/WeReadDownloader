@@ -20,11 +20,13 @@ commit that was about to be published.
 Usage:
     python privacy_gate.py            # check the working tree + staged changes
     python privacy_gate.py --strict   # also fail on warnings
+    python privacy_gate.py --include-untracked  # also check non-ignored new files
 """
 import fnmatch
 import hashlib
 import os
 import re
+import stat
 import sys
 import json
 import time
@@ -291,6 +293,8 @@ def log(verdict, problems, warnings, strict):
         detail = "clean"
     head = _display_safe(head)
     detail = _display_safe(detail)
+    if os.path.lexists(LOG) and _is_link(os.lstat(LOG)):
+        raise ValueError("refusing to write through a linked privacy log")
     with open(LOG, "a", encoding="utf-8") as fh:
         fh.write("%s  %-6s  %-7s  strict=%-5s  files=%-4s  warn=%-3s  %s\n"
                  % (stamp, verdict, head, strict, _file_count(),
@@ -304,41 +308,111 @@ def _file_count():
     return _COUNT[0]
 
 
-def check(problems, strict=False):
+def _is_link(info):
+    return (stat.S_ISLNK(info.st_mode)
+            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _worktree_stat(path):
+    """Git paths use slash separators. Reject links in every path component."""
+    full = HERE
+    for part in path.split("/"):
+        if (part in ("", ".", "..") or os.path.splitdrive(part)[0]
+                or (os.name == "nt" and "\\" in part)):
+            raise ValueError("invalid repository path")
+        full = os.path.join(full, part)
+        info = os.lstat(full)
+        if _is_link(info):
+            raise ValueError("link or reparse point")
+    return info
+
+
+def _disk_payload(path, problems, *, required, size_only=False):
+    try:
+        info = _worktree_stat(path)
+        if not stat.S_ISREG(info.st_mode):
+            if required:
+                problems.append("UNREADABLE %s (not a regular file)" % path)
+            return None
+        if info.st_size > MAX_BLOB_BYTES:
+            problems.append("OVERSIZE %s (%d bytes)" % (path, info.st_size))
+            return None
+        if size_only:
+            return None
+        with open(os.path.join(HERE, path), "rb") as stream:
+            data = stream.read(MAX_BLOB_BYTES + 1)
+        if len(data) > MAX_BLOB_BYTES:
+            problems.append("OVERSIZE %s (working tree)" % path)
+            return None
+        return data
+    except FileNotFoundError:
+        if not required:
+            return None  # A tracked file may have been deleted locally.
+    except ValueError:
+        problems.append("UNSAFE path (link or reparse point): %s" % path)
+        return None
+    except OSError:
+        pass
+    problems.append("UNREADABLE %s (working tree)" % path)
+    return None
+
+
+def check(problems, strict=False, include_untracked=False):
     """Run every check; returns a list of human-readable problems."""
     # --- what is staged, plus what is already tracked ----------------------
     rc, tracked = git_paths("ls-files", "-z")
     tracked = [f for f in tracked if f.strip()]
-    _COUNT[0] = len(tracked)
+    if include_untracked and rc:
+        problems.append("UNAVAILABLE tracked file list")
 
     rc, staged = git_paths("diff", "--cached", "--name-only", "-z",
                            "--diff-filter=ACMR")
     staged = [f for f in staged if f.strip()]
+    if include_untracked and rc:
+        problems.append("UNAVAILABLE staged file list")
+    untracked = set()
+    if include_untracked:
+        rc, others = git_paths("ls-files", "--others", "--exclude-standard", "-z")
+        if rc:
+            problems.append("UNAVAILABLE untracked file list")
+        else:
+            untracked = set(others).difference(tracked, staged)
+    _COUNT[0] = len(tracked) + len(untracked)
+    candidates = tracked + sorted(untracked)
 
     # 1. the never-publish list. Checked on DISK as well as in git: a file
     #    that .gitignore already excludes will not show up in git at all, so
     #    asking git alone would silently pass while the file sits there one
     #    `git add -f` away from being published.
-    never_set = {n.lower() for n in NEVER_PUBLISH}
     for name in NEVER_PUBLISH:
-        if os.path.isfile(os.path.join(HERE, name)):
+        if os.path.lexists(os.path.join(HERE, name)):
             problems.append("ON DISK (must not exist here): %s" % name)
-    for f in tracked:
+    for f in candidates:
         if any(_is_never_file(part)
                for part in f.replace("\\", "/").split("/")):
-            problems.append("TRACKED credential file: %s" % f)
+            problems.append("%s credential file: %s" % ("UNTRACKED" if f in untracked else "TRACKED", f))
     for f in staged:
         if any(_is_never_file(part)
                for part in f.replace("\\", "/").split("/")):
             problems.append("STAGED credential file: %s" % f)
     # Also catch nested credential files sitting on disk (outside .git).
     for base, dirs, files in os.walk(HERE):
-        dirs[:] = [d for d in dirs if d != ".git"]
+        for dirname in dirs[:]:
+            directory = os.path.join(base, dirname)
+            try:
+                skip = dirname == ".git" or _is_link(os.lstat(directory))
+                if not skip and include_untracked and dirname.lower() == ".dev":
+                    relative = os.path.relpath(directory, HERE).replace(os.sep, "/")
+                    skip = _gitignore_covers(relative + "/", "")
+            except OSError:
+                skip = True
+            if skip:
+                dirs.remove(dirname)
         for name in files:
             if _is_never_file(name, include_keys=False):
                 full = os.path.join(base, name)
                 rel = os.path.relpath(full, HERE).replace("\\", "/")
-                if rel not in tracked and rel not in staged:
+                if rel not in tracked and rel not in staged and rel not in untracked:
                     problems.append("ON DISK nested credential file: %s" % rel)
     for prefix in MUST_NOT_EXIST:
         full = os.path.join(HERE, prefix)
@@ -348,38 +422,54 @@ def check(problems, strict=False):
     # 2. blocked paths: tracked in git is always an error; present on disk is
     #    only an error for MUST_NOT_EXIST, because the MAY_EXIST set is our own
     #    material that .gitignore is supposed to keep out.
-    for f in tracked:
+    for f in candidates:
+        origin = "UNTRACKED" if f in untracked else "TRACKED"
         norm = f.replace("\\", "/")
         for prefix in MAY_EXIST_ON_DISK + MUST_NOT_EXIST:
             if norm.startswith(prefix):
-                problems.append("TRACKED blocked path: %s" % f)
+                problems.append("%s blocked path: %s" % (origin, f))
         if f.lower().endswith(ARTWORK) and not f.lower().startswith(OURS_ARTWORK):
-            problems.append("TRACKED artwork (not ours): %s" % f)
+            problems.append("%s artwork (not ours): %s" % (origin, f))
+    ignore_text = None
+    try:
+        if stat.S_ISREG(_worktree_stat(".gitignore").st_mode):
+            with open(os.path.join(HERE, ".gitignore"), encoding="utf-8", errors="replace") as stream:
+                ignore_text = stream.read()
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError):
+        problems.append("UNREADABLE .gitignore")
     for prefix in MAY_EXIST_ON_DISK:
-        base = os.path.join(HERE, prefix)
-        if os.path.isdir(base):
+        try:
+            present = stat.S_ISDIR(_worktree_stat(prefix.rstrip("/")).st_mode)
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError):
+            problems.append("UNREADABLE %s" % prefix)
+            continue
+        if present:
             # presence is fine, but .gitignore MUST name it
-            gi = os.path.join(HERE, ".gitignore")
-            text = open(gi, encoding="utf-8", errors="replace").read() \
-                if os.path.isfile(gi) else ""
-            if not _gitignore_covers(prefix + "probe", text):
+            if not _gitignore_covers(prefix + "probe", ignore_text or ""):
                 problems.append(".gitignore does not cover %s" % prefix)
 
     # 3. secret scan over scannable, non-vendored sources.
     #    A hit whose value carries a stub marker is a WARNING (the test suite
     #    plants those on purpose); anything else is a blocker.
     warnings = []
-    scan_files = sorted(set(tracked) | set(staged))
+    scan_files = sorted(set(candidates) | set(staged))
     for f in scan_files:
         norm = f.replace("\\", "/")
         if _is_vendored_path(norm):
+            if f in untracked:
+                _disk_payload(f, problems, required=True, size_only=True)
             continue
-        # Scan every tracked/staged state regardless of extension; binary
-        # payloads are skipped only after a NUL-byte check below.
+        # Untracked files only have working tree content. Do not pass their
+        # paths to git show or cat-file, even for unusual file names.
         # Scan every state that could be published: committed HEAD, staged
         # index, and working tree. Check size before reading any payload.
         payloads = []
-        for spec in ("HEAD:" + f, ":" + f):
+        specs = () if f in untracked else ("HEAD:" + f, ":" + f)
+        for spec in specs:
             size = git_size(spec)
             if size is None:
                 continue
@@ -391,20 +481,9 @@ def check(problems, strict=False):
                 problems.append("UNREADABLE %s (%s)" % (f, spec))
                 continue
             payloads.append(data)
-        full = os.path.join(HERE, f)
-        if os.path.isfile(full):
-            try:
-                fsize = os.path.getsize(full)
-            except OSError:
-                fsize = None
-            if fsize is not None and fsize > MAX_BLOB_BYTES:
-                problems.append("OVERSIZE %s (%d bytes)" % (f, fsize))
-            else:
-                try:
-                    with open(full, "rb") as fh:
-                        payloads.append(fh.read(MAX_BLOB_BYTES + 1))
-                except OSError:
-                    problems.append("UNREADABLE %s (working tree)" % f)
+        data = _disk_payload(f, problems, required=f in untracked)
+        if data is not None:
+            payloads.append(data)
         seen_blobs = set()
         for data in payloads:
             digest = hashlib.sha256(data).digest()
@@ -433,8 +512,8 @@ def check(problems, strict=False):
         if rc != 0:
             # maybe not committed yet; check the working file
             try:
-                size = str(os.path.getsize(os.path.join(HERE, f)))
-            except OSError:
+                size = str(_worktree_stat(f).st_size)
+            except (OSError, ValueError):
                 continue
         try:
             if int(size.strip() or 0) > MAX_BLOB_BYTES:
@@ -443,13 +522,11 @@ def check(problems, strict=False):
             pass
 
     # 5. .gitignore must actually cover the credentials
-    gi = os.path.join(HERE, ".gitignore")
-    if not os.path.isfile(gi):
+    if ignore_text is None:
         problems.append(".gitignore is MISSING")
     else:
-        text = open(gi, encoding="utf-8", errors="replace").read()
         for name in NEVER_PUBLISH:
-            if not _gitignore_covers(name, text):
+            if not _gitignore_covers(name, ignore_text):
                 problems.append(".gitignore does not cover %s" % name)
 
     _history_problems(problems, warnings)
@@ -467,7 +544,7 @@ def check(problems, strict=False):
 
 def main():
     strict = "--strict" in sys.argv
-    problems, warnings = check([], strict=strict)
+    problems, warnings = check([], strict=strict, include_untracked="--include-untracked" in sys.argv)
     # --strict turns the stub warnings into blockers, for a release check
     if strict:
         problems = problems + warnings
