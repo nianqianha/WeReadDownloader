@@ -2,7 +2,7 @@
 
 把微信读书里的书导出成 EPUB。正文按章节抓取、可断点续传；划线留在正文，注释和想法按你选的方式收进书末附录；一次可以排队下载多本。
 
-Windows 桌面程序，Rust 图形界面，下载引擎是一个独立的 worker 进程。
+Windows 桌面程序由 Rust 图形界面和独立的 Worker 进程组成。
 
 ![下载工坊](docs/screenshots/01-workflow.png)
 
@@ -10,120 +10,77 @@ Windows 桌面程序，Rust 图形界面，下载引擎是一个独立的 worker
 
 ---
 
-## 功能
-
-- **搜索下载**：书名/作者搜索，选中后先取第一章验证确实能拿到正文，再开始整本下载。
-- **书架下载**：直接列出微信读书账号里的书，点一下就能下载。
-- **断点续传**：章节、图片、划线数据逐章落盘；中断后继续下载不会从头再来。
-- **排队下载**：勾选多本加入队列，按顺序自动下载；可暂停在当前这本、可跳过某本；结束时汇总未完成的书，失败项可一键重试（复用已有断点）。
-- **四种标注方式**：注释和想法 / 注释 / 想法 / 纯正文。
-- **划线开关**：下载卡片里的「划线」勾选决定正文里画不画划线高亮；关掉不影响注释与想法的收录。
-- **外文书译文**：微信读书自带机器翻译的书，可以选**双语**（原文＋译文）、仅译文或仅原文；默认双语，换档不用重新下载。
-- **统一附录**：注释与想法收进书末分册，正文只留可点的角标。
-- **缺失说明**：书里少了什么（缺图、未定位的划线）写进 `manifest.json`，下载完成时也会提示。
-- **体积控制**：插图按内容去重；图片与正文共用一个压缩包，不给同一本书存第二份。
-- **高清封面**：成品封面取微信读书 CDN 的高清变体（428×616），取不到才回退缩略图。
-- **完成后好找**：设置里可勾选「下载完成后在资源管理器里定位成品 EPUB」。
-
----
-
 ## 下载安装
 
-系统要求：Windows 10 / 11（64 位）。
+Windows 10 / 11 64 位。到 [Releases](../../releases) 下载 `WeReadDownloader-Setup.exe`，关闭正在运行的下载任务后安装。安装包同时提供图形界面和下载组件。默认安装到 `C:\Program Files\WeReadDownloader`。仅为当前用户安装时，用 `/CURRENTUSER` 启动安装器，默认位置为 `%LOCALAPPDATA%\Programs\WeReadDownloader`。
 
-从 [Releases](../../releases) 下载 `WeReadDownloader-Setup.exe` 双击安装。安装向导只问安装位置（默认 `C:\Program Files\WeReadDownloader`；装到当前用户下时为 `%LOCALAPPDATA%\Programs\WeReadDownloader`）和是否创建桌面快捷方式；主程序与下载组件一起安装。
+程序升级或卸载后，用户数据仍留在原处。请把安装目录与下载目录分开。默认数据目录为 `%LOCALAPPDATA%\WeReadDesktop\`。
 
-数据目录固定在本机，不跟随安装位置：
-
-```
-%LOCALAPPDATA%\WeReadDesktop\
-├── exports\      # 导出的书
-├── logs\         # 日志
-├── weread-live-settings.lua   # api_key
-└── session-cookies.json       # 扫码会话（DPAPI 加密）
-```
-
-升级或重装程序不会动这个目录。
-
----
+| 文件或目录 | 用途 |
+|---|---|
+| `exports\` | 默认下载目录，保存成品和续传断点 |
+| `logs\` | 技术日志和本机下载完成记录 |
+| `ui-prefs.json` | 下载目录、标注、译文等选项 |
+| `history-imported.json` | 从 JSON 导入的记录 |
+| `history-export.json` | 默认导出文件名，可在对话框中换成其他完整路径 |
+| `weread-live-settings.lua` | API Key，按敏感文件保管 |
+| `session-cookies.json` | 由 Windows DPAPI 保护的登录会话 |
 
 ## 快速开始
 
-1. 安装并打开程序。
-2. 点下载工坊标题行右侧的账号按钮，按提示完成登录（见[登录](#登录)）。
-3. 在下载工坊页顶部的搜索框输入书名，点搜索结果里的一本。
-4. 点「先检查第一章」，确认能取到正文。
-5. 点「开始下载 / 继续下载」。
-
-下载进度、当前章节和缺失说明都在「③ 下载到电脑」卡片里。
-
----
+1. 打开下载工坊，点「扫码登录」按提示操作。已有凭证可以选「填写凭证」，详见[登录](#登录)。
+2. 输入书名或作者，按 Enter 搜索。点击左侧条目，在右侧核对封面、作者、出版社和书籍 ID。
+3. 在底部选择[标注方式](#标注方式)、[译文](#译文)和划线选项。点「立即下载」后，程序先检查第一章，成功后自动下载整本。**只想测试能否获取正文**时，点「先检查第一章」，检查完会停下。
+4. 下载过程中可暂停，之后点「继续下载」。完成后点「打开下载目录」查看 EPUB。缺图和未能定位的划线会在完成提示和 `manifest.json` 中说明。
 
 ## 界面
 
-左侧六个页面：
-
-| 页面 | 用途 |
+| 页面 | 常用操作 |
 |---|---|
-| 下载工坊 | 搜索、确认书籍、下载；排队下载 |
-| 我的书架 | 微信书架直接下载；管理本机已导出的书 |
-| 下载记录 | 每本书的下载结果 |
-| 运行记录 | 下载过程的实时进度，用大白话显示 |
-| 存储占用 | 导出目录占了多少、哪些目录可以回收 |
-| 设置 | 下载/日志目录、账号、标注方式与译文的说明、检查更新 |
+| 下载工坊 | 搜索、查看详情、下载单书或[排队下载](#排队下载)。结果每页最多 6 本，列表和详情可分别滚动。 |
+| 我的书架 | 浏览微信书架，打开、校验和管理本机导出。未登录时仍可管理本机文件。 |
+| 下载记录 | 查看已完成的下载，导入或导出 JSON。 |
+| 运行记录 | 查看本次运行最近 200 条进度。排查问题可在工坊打开「查看技术日志」。 |
+| 存储占用 | 查看可识别的书籍、想法数据与断点占用，估算能回收的空间。 |
+| 设置 | 更改下载目录，管理账号和导出选项，控制下载完成后是否定位 EPUB，检查更新。 |
 
-![我的书架](docs/screenshots/02-shelf.png)
-
-### 下载工坊
-
-页面分三块，从左到右：
-
-- **① 搜索结果**：搜索结果卡片，可勾选多本加入队列；每页 6 本，用底部翻页条切换。
-- **② 确认书籍**：封面、作者、分类、出版社、出版时间、评分、书籍 ID 和简介。选错版本时看这一栏。
-- **③ 下载到电脑**：标注方式、译文、划线、先检查第一章、开始/继续下载、暂停、退出登录、查看技术日志、打开下载目录。选书时当场定标注与译文档位，确认框会复述这次的选择。
+`Ctrl+F` 回到工坊并聚焦搜索框。`Ctrl+J` 打开队列。`F5` 刷新本机导出和下载记录，在已登录的书架页还会刷新微信书架。弹窗打开时，这些快捷键暂停响应。
 
 ### 我的书架
 
-上半部分「微信书架」是账号里的书，点书名或「下载」直接进入下载确认。右上角「刷新书架」重新拉取。
+![我的书架](docs/screenshots/02-shelf.png)
 
-下半部分「本机已导出」是这台电脑上的成品，按书列出：
+在「微信书架」点书名查看详情，点右侧下载按钮执行单书预检和下载。点「刷新书架」重新加载，读取失败时保留上次成功的列表。
 
-- **打开**：在资源管理器里打开导出目录。
-- **删想法**：删除 `reviews.jsonl`（想法与划线原始数据），EPUB 保留。
-- **删除**：删除整本书的导出目录。
-- **全部清理**：回收未完成/半成品/残留目录，不影响已完成的 EPUB。
+「本机已导出」按成品清单或断点状态中的书籍 ID 识别书籍。可以给成品目录改名，也可以在下载目录下多放一层分组。建议保持书籍目录内部的文件名和相对路径不变。
+
+| 操作 | 效果 |
+|---|---|
+| 打开 | 在资源管理器中打开对应目录。 |
+| 校验 EPUB | 离线检查成品，显示通过本数、失败项数和原因。 |
+| 删想法 | 只删除 `reviews.jsonl` 中保存的原始数据。已嵌入 EPUB 的内容保留。 |
+| 删除 | 确认后永久删除指定成品或断点及其受管理的附带文件。 |
+| 清理断点 | 逐项列出可清理的断点。确认后删除所列断点，保留已完成的书。 |
+
+**请为下载单独建一个目录。** 混有其他文件、正在下载、经过目录联接或无法确认归属时，程序会限制删除。清理前会再次检查文件和下载锁。旧版缺少内容摘要，无法识别所有同名替换。删除前请核对确认框中的目录名，尤其是自己改过的成品。
 
 ### 下载记录
 
-按时间列出每本书的结果：完成的书会标出产物类型（EPUB），未完成或失败的也会出现在这里。数据来自日志文件，可以随时清理。
+在「下载记录」中点「导出记录」或「导入记录」，确认文件路径后再操作。本机记录来自完成日志，与导入的记录一起显示，每页 50 条。导出 JSON 包含所有页面。导入时按记录去重，同一本书在不同时间完成的下载可以共存。导入后会显示新增、重复和无效条数。即使没有 `logs\`，导入记录也可查看和再次导出。
 
-### 运行记录
-
-下载过程中这里逐条显示进度，文案是给人看的：「正在下载第 12/155 章」「微信读书触发了访问频率限制，已自动降速」「有插图取不到，已略去，正文没受影响」等。只保留最近 200 条，切到别的页面再回来内容还在。
-
-它和「查看技术日志」是两回事：技术日志（点下载卡片里的按钮打开）保留完整原始输出，供排查问题；这里只显示看得懂的进度，不堆技术细节。
-
-### 存储占用
-
-显示已完成的书数、想法数据体积、导出目录总占用和可回收空间。可回收部分就是「我的书架 → 全部清理」会删掉的那些目录。
+记录仅说明曾经完成下载。导入记录不会复制书籍、登录凭证或断点，也不会把已删掉的书标为本机已下载。清理日志前可先导出记录。
 
 ### 设置
 
-- 下载目录：可更改、恢复默认或打开文件夹（只影响之后的新下载，已有文件不会移动）；一并显示技术日志目录和「打开文件夹」。
-- 登录：说明凭证保存位置与退出登录的两个范围。
-- 标注方式：默认档位与含义。下载卡片上的标注方式、译文、划线选择会自动记住，下次打开沿用上次的选择。
-- 译文：外文书机器翻译的来源与三种取法的说明（实际切换在下载工坊的「译文」下拉里）。
-- 登录：程序启动时会静默检查一次登录状态，之后每 5 分钟静默复核一次；只更新状态灯，不弹提示、不打断操作。
-- 下载完成：可选「下载完成后在资源管理器里定位成品 EPUB」（默认关闭；队列在整个队列结束后定位一次，不会每本都弹）。
-- 版本与更新：显示当前版本，检查更新（覆盖安装会保留导出与登录信息）。
-
 ![设置](docs/screenshots/03-settings.png)
+
+下载目录可更改或恢复默认。更改后会从新目录读取成品和断点，原文件留在原处。标注、译文和划线选择会自动保存。勾选「下载完成后在资源管理器中定位 EPUB」后，单书完成时定位成品，队列全部成功后只定位一次。
 
 ---
 
 ## 标注方式
 
-下载区右上角的「标注方式」决定成品保留哪些内容：
+在工坊底部或「设置」里选择「标注」，决定 EPUB 保留哪些内容。
 
 | 标注方式 | 划线 | 注释 | 想法 |
 |---|---|---|---|
@@ -132,7 +89,7 @@ Windows 桌面程序，Rust 图形界面，下载引擎是一个独立的 worker
 | **想法** | 有 | 无 | 书末附录 |
 | **纯正文** | 无 | 无 | 无 |
 
-**划线勾选**：上表「划线」一列说的是默认状态。下载卡片「译文」右边的「划线」勾选（默认勾选）与四档正交：
+**划线**默认勾选。「纯正文」不含划线，其余三种模式都可以单独关闭划线显示。
 
 | 勾选 | 效果 |
 |---|---|
@@ -151,11 +108,7 @@ Windows 桌面程序，Rust 图形界面，下载引擎是一个独立的 worker
 - 「想法」只收想法；注释不导入正文，也不生成「注」角标。
 - 「纯正文」连 `/book/underlines` 与 `/book/readreviews` 两个接口都不请求，每章少两个网络往返，是四种里最快、体积最小的。
 
-**换挡的代价**：标注方式按书保存。下载中途不能改；下载完成后再换挡会重新取章节正文（断点里的旧章节是按旧模式注入的，需要重取）。
-
-下载卡片上的标注方式、译文、划线档位会自动记住，下次打开程序时沿用上次的选择。
-
-**用什么阅读**：想看注释和想法，推荐使用 [Readest](https://readest.com)——附录、角标跳转在它上面的表现经过实际验证；其他阅读软件对这类 EPUB 结构的适配程度可能不一样，角标跳转或附录排版未必正常。
+工坊和设置页共用标注、译文和划线选项，切换书籍或重启程序时沿用上次的选择。每本书的断点会记录下载时使用的标注和划线设置。更改这两项后，如果旧章节与新设置不兼容，程序会重新获取正文。
 
 ---
 
@@ -163,7 +116,7 @@ Windows 桌面程序，Rust 图形界面，下载引擎是一个独立的 worker
 
 微信读书为部分外文书提供机器翻译。译文随章节正文一同下发：每段原文后紧跟一段中文（`class="wr-translation"`），并不是另一个接口或另一本书；章节标题的译文也是同一种元素（`<h1 class="wr-translation">`）。客户端靠样式表里的 `.wr-translation { display: none !important }` 隐藏译文、再用开关切换显示，这条规则原样带进 EPUB 会让译文存在于文件却不显示，因此导出时按档位处理。
 
-在下载卡片「标注方式」右侧的「译文」里选择保留的部分（选书时当场确定）：
+在工坊底部或「设置」里用「译文」选择要保留的部分。
 
 | 选项 | 结果 |
 |---|---|
@@ -171,7 +124,7 @@ Windows 桌面程序，Rust 图形界面，下载引擎是一个独立的 worker
 | **仅译文** | 只保留译文；每段译文紧邻的原文一并移除 |
 | **仅原文** | 只保留原文；译文全部移除，含章节标题译文 |
 
-- 只对带译文的书面生效；中文书与未生成译本的书在三种档位下导出结果一致。
+- 只对带译文的书生效；中文书与未生成译本的书在三种档位下导出结果一致。
 - 取舍发生在打包阶段：正文缓存始终保存完整双语内容，切换档位不需要重新下载。
 - 译本不完整时（部分段落没有对应译文），「仅译文」会保留这些段落，不会丢弃。
 - `manifest.json` 的 `omissions` 记录 `translation_mode`、`translation_paragraphs`、`chapters_with_translation`，可据此确认一本书是否带译文。
@@ -184,34 +137,18 @@ Windows 桌面程序，Rust 图形界面，下载引擎是一个独立的 worker
 
 ## 排队下载
 
-1. 在搜索结果里勾选多本（卡片上的「加入队列」）。
-2. 点结果区右上角「加入队列 N 本」。
-3. 点「开始下载 / 继续下载」右边的「队列 N」打开队列面板，点「开始队列下载」。
+在搜索结果中勾选书籍，点「加入队列」，再点工坊底部的「队列」或按 `Ctrl+J`。在面板里检查顺序，点「开始队列下载」。
 
-| 操作 | 行为 |
-|---|---|
-| 开始队列下载 | 从队首一本一本下载，每本结束后自动开始下一本 |
-| 暂停下载 | 停在当前这本：写盘保留、书插回队首、按钮变「继续队列」 |
-| 继续队列 | 从队首那本继续，已下载的章节续传 |
-| 下载中取消勾选 | 轮到时跳过这本，不打断当前任务 |
-| 移除 / 清空队列 | 只在队列未运行时可用（运行中先暂停） |
-
-队列结束时，如果所有书都完成，状态栏写「队列已全部完成」；有书没完成时列出书名和原因，并把未完成的书放回队列。弹窗里点「重试失败项」可直接复用已有章节续传，也可以关掉弹窗后从队列重新开始。
-
-> **只支持排队串行下载，不支持并发**：同一时间只下载一本书、一个章节请求。并发请求容易触发微信读书风控甚至封号，worker 的 `--jobs` 只接受 `1`。
-
-### 状态、预检与校验
-
-- 书籍状态按唯一数字 `bookId` 识别（已下载 / 部分下载 / 未下载），不依赖书名；导出目录改名或搬移后仍能识别。下载按钮按状态显示「立即下载 / 继续下载 / 重新下载」。
-- 点下载按钮时会先自动预检第一章，通过后才开始正式下载；预检失败会直接提示，不会白跑完整下载。仍可手动点「先检查第一章」。
-- 「我的书架 → 本机已导出」右上角有「校验 EPUB」，检查 ZIP/XML 结构与图片引用是否完整。
-- 「下载记录」页右上角可「导出记录 / 导入记录」为 JSON，方便换机或重装后保留已下载清单；导入的记录按 `bookId` 合并。
+- 队列依次直接下载，全程串行执行。自动首章预检只用于单书下载。Worker 的 `--jobs` 只接受 `1`。
+- 「暂停队列」保留当前进度，将未完成的当前书放回队首。暂停期间可以选另一本书点「下载单书」，结束后再点「继续队列」。
+- 可以在队列未运行时移除待下载的书或清空队列。修改搜索结果中的勾选不会改动已入队的书。
+- 队列结束后汇总结果。之前失败的书在暂停和继续后仍会列出，点「重试失败项」只处理未完成的书。已有章节符合当前设置时会继续使用。
 
 ---
 
 ## 导出结果
 
-默认下载目录是 `%LOCALAPPDATA%\WeReadDesktop\exports\`；可以在「设置 → 下载目录 → 更改目录」里换到其他位置（只影响之后的新下载）。
+默认下载目录是 `%LOCALAPPDATA%\WeReadDesktop\exports\`。在「设置 → 下载目录 → 更改目录」切换位置后，程序会从新目录读取成品和断点。已有文件留在原处。
 
 ```
 %LOCALAPPDATA%\WeReadDesktop\exports\
@@ -222,8 +159,8 @@ Windows 桌面程序，Rust 图形界面，下载引擎是一个独立的 worker
     └── bundle.json          # 上面几个文件的索引
 ```
 
-- **EPUB**：唯一成品。拷进任何支持 EPUB 的阅读器即可；附录、目录、角标跳转都在文件里。封面按微信读书 CDN 的高清变体（428×616）取用，取不到时才回退缩略图（250×360）。
-- **manifest.json**：章节顺序与 UID、`omissions`（这本书缺了什么）、附录文件清单。
+- **EPUB** 包含正文、插图、目录和所选附录。封面优先取高清版本。
+- **manifest.json** 记录章节顺序与 UID、`omissions`、附录清单和成品信息。新生成的清单还保存 EPUB 的 SHA-256。
 - **reviews.jsonl**：每章的划线区间、选中文字、想法正文。删除它不影响已生成的 EPUB（「我的书架 → 删想法」做的就是这件事）。
 - **bundle.json**：指向上述文件的相对路径，供工具读取。
 
@@ -232,7 +169,7 @@ Windows 桌面程序，Rust 图形界面，下载引擎是一个独立的 worker
 | 字段 | 含义 |
 |---|---|
 | `text_complete` | 正文是否完整（缺章时不会发布 EPUB） |
-| `underline_marks` | 正文里画没画划线（下载卡片「划线」勾选）；`false` 时划线相关计数为 0 表示没有尝试落点 |
+| `underline_marks` | 正文里画没画划线（工坊或设置页的「划线」选项）；`false` 时划线相关计数为 0 表示没有尝试落点 |
 | `images_dropped` / `chapters_with_dropped_images` | 服务端已删除或缺图的图片数与涉及章节 |
 | `images_dropped_note_markers` | 其中属于「注」角标图（note.png）的数量；注文本身已保留 |
 | `underlines_not_placed` / `chapters_with_unplaced_underlines` | 原文里找不到可用位置、被略去的划线条数与章节 |
@@ -241,45 +178,38 @@ Windows 桌面程序，Rust 图形界面，下载引擎是一个独立的 worker
 
 单张图片超过 64 MiB 时会跳过该图并计入缺失，不会让整章失败。
 
-**日志位置**：`%LOCALAPPDATA%\WeReadDesktop\logs\`。反馈问题时连同 `desktop-general.log` 和对应书的日志一起提供。
+### 离线校验
+
+在「我的书架」点「校验 EPUB」，或在安装目录的 PowerShell 中运行以下命令。将参数换成实际下载根目录。
+
+```powershell
+& .\WeReadWorker\WeReadWorker.exe --verify-exports "$env:LOCALAPPDATA\WeReadDesktop\exports"
+```
+
+校验覆盖 ZIP、XML、阅读顺序、章节目录、图片、锚点和附录往返链接。清单明确指向文件并记录了 SHA-256 时，还会比较内容摘要。第一层书籍目录支持未附清单的旧 EPUB，分组下的第二层只检查有效清单指定的文件。只读检查无需登录或外部插件。
+
+`VERIFY_SUMMARY ok=3 fail=0` 表示 3 本通过。`ok=0 fail=0` 表示没有找到待校验的文件。出现失败时，`VERIFY_FAIL` 会列出原因，进程以非零状态退出。检查针对本程序生成的 EPUB，不能代替完整的 EPUB 标准验证。
 
 ---
 
 ## 登录
 
-微信读书没有给第三方"扫码后自动下发 `api_key`"的接口，所以第一次需要两个步骤：
+在工坊或设置页选择「扫码登录」，按提示扫码并完成可能出现的验证码步骤。程序会尝试取得 API Key 和登录会话。也可以点「填写凭证」，手动填写自己的 API Key 和 `wr_skey`，保存后点「检查登录状态」。
 
-1. **拿一次 `api_key`**：浏览器打开 [weread.qq.com/r/weread-skills](https://weread.qq.com/r/weread-skills)，登录后复制页面给出的 `api_key`（形如 `wrk-...`）。
-2. **在程序里扫码**：点下载工坊标题行右侧的账号按钮 →「扫码」，用微信确认。程序会把 `api_key` 和扫码得到的会话一起保存。
-
-| 文件 | 内容 | 有效期 |
-|---|---|---|
-| `weread-live-settings.lua` | `api_key` | 长期，除非在微信读书网页版「注销其它设备」 |
-| `session-cookies.json` | 扫码会话，Windows DPAPI 加密 | 会过期，重新扫码即可 |
-
-两个文件都在 `%LOCALAPPDATA%\WeReadDesktop\`。
-
-**退出登录**有两个范围：
-
-- **仅退出会话**：只删 `session-cookies.json`；`api_key` 保留，下次打开点一次扫码即可。
-- **彻底清除**：两个文件都删，下次需要重新扫码并重抄一次 `api_key`。
-
-凭证只存放在本机：不进日志、不进导出目录、不进仓库。仓库带一个隐私检查脚本 `src/weread/privacy_gate.py`，CI 每次 PR 都会跑它，拦下凭证、第三方素材与超大文件；开发机上另有一个 `pre-push` 钩子调用同一个脚本（钩子不随仓库分发，clone 后需自行安装）。
-
----
+「仅退出会话」保留 API Key，下载前需要重新登录。「彻底清除」同时删除本机 API Key 和会话。两项都不会删除书籍或断点。
 
 ## 数据与网络
 
-- 程序只与本机 worker 进程通信；worker 直接访问微信读书接口，不经过任何第三方服务器。
-- 导出、日志、凭证全部在本机。程序不上传书籍内容、阅读记录或账号信息。
-- 自更新检查会访问 GitHub Releases 读取版本号；在设置页手动触发，失败不影响下载。
+- GUI 通过本机进程与 Worker 通信。Worker 访问微信读书服务，GUI 还会请求封面图片。已有完整凭证时，程序启动时会检查登录状态，之后约每 5 分钟复核一次，忙时推迟。
+- 启动时会向 GitHub Releases 检查更新，也可在设置中手动检查。检查失败不影响本机校验。
+- 凭证、下载记录、导出与日志保存在本机。反馈问题时仅提供经检查的必要日志片段，去掉账号、路径、书籍内容和凭证。不要发送整个数据目录。
 
 ---
 
 ## 常见问题
 
 **下载卡在「正在准备下载…」**
-worker 启动、登录校验和断点扫描需要几秒；首次安装后系统扫描新程序可能更久。超过一分钟仍无进度时，打开「查看技术日志」，看最后一条 `[SPAWN]` 或 `FAILED` 记录。
+Worker 启动、登录校验和断点扫描需要几秒；首次安装后系统扫描新程序可能更久。超过一分钟仍无进度时，打开「查看技术日志」，看最后一条 `[SPAWN]` 或 `FAILED` 记录。
 
 **有些划线没有出现在书里**
 微信读书给不出这条划线在原文里的位置时，程序会略去它而不是标错句子。数量与章节写在完成提示和 `manifest.json` 的 `omissions` 里。
@@ -288,13 +218,14 @@ worker 启动、登录校验和断点扫描需要几秒；首次安装后系统�
 微信读书服务端已删除的图片无法取回；超过 64 MiB 的单张图会被跳过。两种情况都计入 `omissions`，正文不受影响。
 
 **队列里某本没完成**
-已下载的章节保留。队列结束弹窗里点「重试失败项」即可从断点续传；也可以在「我的书架」里点那本书继续下载。
+队列结束后点「重试失败项」。也可以在微信书架点书名右侧的下载按钮，或回到工坊搜索该书继续下载。程序会复用与当前设置兼容的断点。
 
-**换电脑怎么迁移**
-把 `%LOCALAPPDATA%\WeReadDesktop\` 整个目录拷过去即可，导出、凭证、日志都在里面。凭证用 DPAPI 加密，只在原机器上可解；换机器后需要重新扫码（`api_key` 可以继续用）。
+**重装后如何恢复记录**
+
+下载目录仍在时，直接在设置中选回原目录。若已导出下载记录，在「下载记录」中导入 JSON。换机后请重新登录，Windows 保护的会话不宜复制到其他电脑。
 
 **登录过期了怎么办**
-状态灯显示「需要登录」时点账号按钮重新扫码，导出目录和断点头不受影响。
+状态灯显示「需要登录」时点账号按钮重新扫码，导出目录和断点不受影响。
 
 ---
 
@@ -318,59 +249,73 @@ worker 启动、登录校验和断点扫描需要几秒；首次安装后系统�
 
 ## 开发与构建
 
-仓库结构：
-
-| 路径 | 内容 |
+| 路径 | 职责 |
 |---|---|
-| `src/rust-gui/` | Rust 图形界面 `WeReadDesktop.exe`（eframe/egui，通过 stdio 驱动 worker） |
-| `src/weread/desktop_app.py` | 旧 Tk 图形界面（开发对照/测试参考，不再打包） |
-| `src/weread/weread_desktop.py` | 导出引擎（协议、抓取、打包、附录） |
-| `src/rust-worker/` | Rust 下载引擎 `WeReadWorker.exe`（mlua LuaJIT；打包后替代 Python worker） |
-| `src/weread/weread_worker.py` | 旧 Python worker 入口（开发测试/参考实现） |
-| `src/weread/unified_appendix.py` | 「注释和想法」附录生成与校验 |
-| `src/tools/package_gui.py` | 构建并打包 Rust GUI 到 `release-fresh\WeReadDesktop` |
-| `src/tools/package_worker.py` | 构建并打包 Rust worker 到 `release-fresh\WeReadWorker` |
-| `packaging/installer/WeReadDesktop.iss` | Inno Setup 安装脚本 |
-| `tests/` | Python 测试 |
+| [src/rust-gui](src/rust-gui/) | `WeReadDesktop.exe`，eframe/egui 界面、任务队列、子进程通信、书架和下载记录 |
+| [src/rust-worker](src/rust-worker/README.md) | `WeReadWorker.exe`，登录、数据请求、续传、打包和离线校验 |
+| [src/rust-layout](src/rust-layout/) | 两端共享的目录布局、归属检查、文件权限和原子写入 |
+| [src/weread](src/weread/) | 旧 Tk GUI 和 Python Worker 参考实现，供对照与测试使用 |
+| [src/tools](src/tools/) | 版本同步、原生组件打包和分发校验 |
+| [tests](tests/) | Python 回归与打包检查。Rust 测试随各自模块维护。 |
 
-测试：
+### Windows 开发
 
+用 x64 MSVC 开发终端运行 PowerShell，准备 Rust stable MSVC、rustfmt、Clippy、Visual Studio C++ Build Tools、Windows SDK 和带 Tk 的 Python。下面的命令从仓库根目录运行，Python 依赖安装在独立虚拟环境中。
+
+```powershell
+$env:CL = '/MD'
+python -m venv .venv
+$py = '.\.venv\Scripts\python.exe'
+& $py -m pip install -r requirements-dev.txt
+& $py src/tools/sync_version.py --check
+& $py src/weread/privacy_gate.py --include-untracked
+foreach ($part in 'worker', 'gui') {
+    $manifest = "src/rust-$part/Cargo.toml"
+    cargo fmt --manifest-path $manifest --all --check
+    cargo clippy --locked --manifest-path $manifest --package weread-export-layout --all-targets -- -D warnings
+    cargo clippy --locked --manifest-path $manifest --all-targets -- -D warnings
+    cargo test --locked --manifest-path $manifest
+}
+$files = @(Get-ChildItem tests -Filter 'test_*.py' -File | Sort-Object Name | ForEach-Object FullName)
+for ($i = 0; $i -lt $files.Count; $i += 12) {
+    $end = [Math]::Min($i + 11, $files.Count - 1)
+    $batch = $files[$i..$end]
+    & $py -m pytest -q -rs -m 'not local_corpus' @batch
+    if ($LASTEXITCODE) { throw "pytest failed" }
+}
 ```
-python -m pytest -q
+
+[CI](.github/workflows/ci.yml) 在 Windows 上用 Python 3.9 和 3.12 分批测试。依赖外部组件、本地样本或特定平台的测试可能跳过。两个 Rust 项目分别构建和测试，再汇总 Release 可执行文件，检查组件身份、版本、敏感信息和离线校验结果。
+
+调试 GUI 时按安装布局放置两个程序，即同一父目录下的 `WeReadDesktop\WeReadDesktop.exe` 与 `WeReadWorker\WeReadWorker.exe`。Cargo 的 Worker 二进制名为 `weread-worker.exe`。用 `WEREAD_PRIVATE` 指向独立的测试目录，避免读写日常数据。完整下载还需要外部 Lua 插件。
+
+### 制作安装包
+
+先确认版本与第三方许可。变更版本时，编辑 `src/weread/version.py` 中的 `APP_VERSION`，再运行 `& $py src/tools/sync_version.py` 同步安装脚本及两个应用的清单和锁文件。
+
+请将 `WEREAD_PLUGIN_DIR` 设为已核对来源、版本和分发许可的 `weread.koplugin` 目录。安装 Inno Setup 6 并使 `ISCC.exe` 可用。按以下顺序执行，每一步成功后再继续。
+
+```powershell
+& $py src/tools/sync_version.py --check
+& $py src/tools/package_worker.py
+& $py src/tools/package_gui.py
+& $py src/tools/verify_bundle.py --installer-sources release-fresh
+& $py src/tools/verify_no_credentials.py release-fresh
+& $py src/tools/verify_native.py release-fresh
+ISCC.exe packaging\installer\WeReadDesktop.iss
 ```
 
-需要外部 Lua 插件目录的用例（`WEREAD_KINDLE_ROOT` 指向 Kindle 目录）在缺失时会跳过。
-
-打包：
-
-```
-python src/tools/package_gui.py             # cargo build --release --bin WeReadDesktop -> release-fresh\WeReadDesktop
-python src/tools/package_worker.py          # cargo build --release + 插件 + 许可 -> release-fresh\WeReadWorker
-python src/tools/sync_version.py
-"%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe" packaging\installer\WeReadDesktop.iss
-```
-
-Rust GUI 需要 Rust 工具链（`rustup`）；Rust worker 还需要 C 编译器/`make`（mlua 的 vendored LuaJIT
-构建用：Windows GNU 工具链需 MSYS2 的 make，MSVC 工具链需 Visual Studio Build Tools）。
-发布前运行 `python src/tools/sync_version.py` 会同时更新 `packaging/installer/WeReadDesktop.iss`、
-`src/rust-worker/Cargo.toml` 与 `src/rust-gui/Cargo.toml` 的版本号。
-
-产物：`release-installer\WeReadDownloader-Setup.exe`。
-
-命令行（调试用）：`WeReadWorker.exe` 支持 `--search`、`--book-info`、`--shelf`、`--check-auth`、`--probe-book`（配 `--probe-chapter` 指定章）、`--serve`（GUI 的常驻通道），以及带书 ID 的整本导出（`--output`、`--jobs`、`--no-annotations`、`--no-thoughts`、`--no-underline-marks`、`--unified-appendix`、`--appendix-scope`、`--translation`）。完整列表：`WeReadWorker.exe --help`。
+产物为 `release-installer\WeReadDownloader-Setup.exe`。CI 的原生组件检查不包含完整安装包。交付前还需在隔离环境中测试安装、升级、桌面操作与卸载。
 
 ---
 
 ## 许可证
 
-[PolyForm Noncommercial 1.0.0](LICENSE) —— 任何个人可以在**非商业**前提下自由使用、
-修改与再分发；商业用途需另行获得版权人书面授权。
+本项目采用 [PolyForm Noncommercial 1.0.0](LICENSE)。个人可以按许可条款在**非商业**前提下使用、修改与再分发。商业用途需另行获得版权人书面授权。
 
-本程序此前以 MIT 发布（v1.0.x 及更早的 Release），自本次切换起新版本适用上述许可证；
-已经获得的旧版本仍按当时的 MIT 条款。协议变更经全体版权人同意，
-记录见 [#91](https://github.com/nianqianha/WeReadDownloader/issues/91)。
+项目于 2026 年 11 月 7 日从 MIT 切换到现行许可证，讨论和同意记录见 [#91](https://github.com/nianqianha/WeReadDownloader/issues/91)。源码标签 `v1.0.9` 中的 `LICENSE` 为 MIT，`v1.0.10` 至 `v1.0.13` 中已是 PolyForm Noncommercial 1.0.0。查阅旧版时，请核对该版本随附的许可文件。
 
-打包进可执行文件的第三方库仍按其各自许可证分发，见 [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt)。
+第三方库的许可说明见 [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt)。外部 Lua 插件另附 `LICENSE` 和 `NOTICE`，分发前请单独核对。
 
 ---
 
