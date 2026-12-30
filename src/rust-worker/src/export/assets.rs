@@ -114,7 +114,7 @@ impl Assets {
             if layout::image_stamp(path).is_none() {
                 return Err(changed());
             }
-            refs.extend(layout::image_references(&fs::read_to_string(path)?).map(str::to_owned));
+            refs.extend(layout::image_references(&fs::read_to_string(path)?));
         }
         for entry in fs::read_dir(images)? {
             let entry = entry?;

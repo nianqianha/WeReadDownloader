@@ -86,62 +86,11 @@ fn clean_metadata_text(s: &str, max_chars: usize) -> String {
     }
 }
 
+pub use weread_export_layout::html_unescape;
+
 /// Python html.unescape subset: numeric references + the common named refs.
 fn xml_safe_char(c: char) -> bool {
     c == '\t' || c == '\n' || c == '\r' || (c >= ' ' && c != '\u{7f}')
-}
-
-pub fn html_unescape(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = String::with_capacity(s.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'&' {
-            // Look ahead at most 32 bytes for ';': scanning the whole remaining
-            // tail for every '&' made unterminated runs quadratic.
-            let window_end = (i + 33).min(bytes.len());
-            let end_at = bytes[i + 1..window_end]
-                .iter()
-                .position(|&b| b == b';')
-                .map(|off| i + 1 + off);
-            if let Some(end) = end_at {
-                let ent = &s[i + 1..end];
-                let decoded =
-                    if let Some(hex) = ent.strip_prefix("#x").or_else(|| ent.strip_prefix("#X")) {
-                        u32::from_str_radix(hex, 16)
-                            .ok()
-                            .and_then(char::from_u32)
-                            .filter(|c| xml_safe_char(*c))
-                            .map(|c| c.to_string())
-                    } else if let Some(dec) = ent.strip_prefix('#') {
-                        dec.parse::<u32>()
-                            .ok()
-                            .and_then(char::from_u32)
-                            .filter(|c| xml_safe_char(*c))
-                            .map(|c| c.to_string())
-                    } else {
-                        match ent {
-                            "amp" => Some("&".to_string()),
-                            "lt" => Some("<".to_string()),
-                            "gt" => Some(">".to_string()),
-                            "quot" => Some("\"".to_string()),
-                            "apos" => Some("'".to_string()),
-                            "nbsp" => Some("\u{a0}".to_string()),
-                            _ => None,
-                        }
-                    };
-                if let Some(d) = decoded {
-                    out.push_str(&d);
-                    i = end + 1;
-                    continue;
-                }
-            }
-        }
-        let ch = s[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
 }
 
 fn safe_id_fragment(value: &str) -> String {

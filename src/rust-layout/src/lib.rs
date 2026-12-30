@@ -358,9 +358,66 @@ pub fn note_badge() -> Vec<u8> {
     base64_decode(include_str!("../../rust-worker/data/note_badge.b64"))
 }
 
+fn xml_safe_char(c: char) -> bool {
+    c == '\t' || c == '\n' || c == '\r' || (c >= ' ' && c != '\u{7f}')
+}
+
+// The worker writes non-ASCII attribute values as numeric entities and escapes
+// '&' as "&amp;"; ownership checks must compare decoded on-disk names.
+pub fn html_unescape(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'&' {
+            let window_end = (i + 33).min(bytes.len());
+            let end_at = bytes[i + 1..window_end]
+                .iter()
+                .position(|&b| b == b';')
+                .map(|off| i + 1 + off);
+            if let Some(end) = end_at {
+                let ent = &s[i + 1..end];
+                let decoded =
+                    if let Some(hex) = ent.strip_prefix("#x").or_else(|| ent.strip_prefix("#X")) {
+                        u32::from_str_radix(hex, 16)
+                            .ok()
+                            .and_then(char::from_u32)
+                            .filter(|c| xml_safe_char(*c))
+                            .map(|c| c.to_string())
+                    } else if let Some(dec) = ent.strip_prefix('#') {
+                        dec.parse::<u32>()
+                            .ok()
+                            .and_then(char::from_u32)
+                            .filter(|c| xml_safe_char(*c))
+                            .map(|c| c.to_string())
+                    } else {
+                        match ent {
+                            "amp" => Some("&".to_string()),
+                            "lt" => Some("<".to_string()),
+                            "gt" => Some(">".to_string()),
+                            "quot" => Some("\"".to_string()),
+                            "apos" => Some("'".to_string()),
+                            "nbsp" => Some("\u{a0}".to_string()),
+                            _ => None,
+                        }
+                    };
+                if let Some(d) = decoded {
+                    out.push_str(&d);
+                    i = end + 1;
+                    continue;
+                }
+            }
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 // Worker emits quoted img attributes. Do not grant ownership for a substring
 // in text, a data-src attribute, or another attribute's quoted value.
-pub fn image_references(body: &str) -> impl Iterator<Item = &str> {
+pub fn image_references(body: &str) -> impl Iterator<Item = String> + '_ {
     body.split('<').skip(1).filter_map(|fragment| {
         let tag = fragment.split_once('>')?.0;
         let (element, mut attrs) = tag.split_once(char::is_whitespace)?;
@@ -373,7 +430,8 @@ pub fn image_references(body: &str) -> impl Iterator<Item = &str> {
             let quote = rest.chars().next().filter(|c| matches!(c, '\'' | '"'))?;
             let (value, tail) = rest[1..].split_once(quote)?;
             if key.trim_end().eq_ignore_ascii_case("src") {
-                return value.strip_prefix("../images/");
+                let decoded = html_unescape(value);
+                return decoded.strip_prefix("../images/").map(str::to_owned);
             }
             attrs = tail;
         }
@@ -487,9 +545,7 @@ impl Workspace {
                     return None;
                 }
                 let text = fs::read_to_string(entry.path()).ok()?;
-                layout
-                    .images
-                    .extend(image_references(&text).map(str::to_owned));
+                layout.images.extend(image_references(&text));
             }
         }
         Some(layout)
@@ -625,4 +681,27 @@ pub fn package_file(dir: &Path, name: &str, manifest: &Value) -> bool {
 
 pub fn work_subdir(name: &str) -> bool {
     matches!(name, "images" | "incoming" | "appendix-bodies" | "publish")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn image_references_decode_entities_and_ignore_text() {
+        let body = "<p>../images/in-text.jpg</p><img alt=\"x\" \
+                    src=\"../images/61-&#x5C01;&#x9762; &amp; co.jpg\"/>\
+                    <img data-src=\"../images/never.jpg\"/>";
+        let refs: Vec<String> = image_references(body).collect();
+        assert_eq!(refs, vec!["61-封面 & co.jpg".to_string()]);
+    }
+
+    #[test]
+    fn html_unescape_decodes_numeric_and_named_entities() {
+        assert_eq!(html_unescape("&#x6CE8;&#25991; &amp; &lt;"), "注文 & <");
+        assert_eq!(
+            html_unescape("&#x110000; &unknown;"),
+            "&#x110000; &unknown;"
+        );
+    }
 }
