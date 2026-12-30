@@ -206,6 +206,7 @@ def test_unconfigured_pages_keep_viewport_and_credentials_reachable(monkeypatch,
     for height in (580, SCREEN_FIT_HEIGHT):
         root, instance = _make_gui(height)
         try:
+            instance.load_shelf = lambda: None
             instance.check_credentials_on_start()
             root.update()
             assert instance.creds_api_entry.winfo_ismapped()

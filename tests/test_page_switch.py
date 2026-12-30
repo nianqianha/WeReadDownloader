@@ -207,6 +207,7 @@ def test_a_failed_delete_is_reported_not_silently_ignored():
 def test_all_sidebar_pages_keep_content_on_revisit():
     root, inst = _make_instance()
     try:
+        inst.load_shelf = lambda: None
         PAGES = ["我的书架", "下载记录", "存储占用", "设置", "下载工坊"]
         ok = True
         for name in PAGES:

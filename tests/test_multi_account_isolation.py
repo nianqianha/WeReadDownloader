@@ -18,6 +18,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 # The program modules live in src/weread/ and import each other by bare name.
@@ -455,7 +456,8 @@ def test_single_instance_mutex_creation() -> None:
         assert weread_core.claim_single_instance("TestKey") is True
         return
     
-    key = "TestMutex-SingleInstance"
+    # Local mutex names are shared by parallel test processes in a Windows session.
+    key = "TestMutex-SingleInstance-" + uuid.uuid4().hex
     
     # First call should succeed (create mutex)
     result1 = weread_core.claim_single_instance(key)
@@ -472,30 +474,30 @@ def test_single_instance_mutex_creation() -> None:
 def test_single_instance_brings_window_forward() -> None:
     """Test that second launch attempts to activate existing window."""
     if os.name != "nt":
+        import pytest
         pytest.skip("Windows-only test")
-    
+
     import ctypes
-    from ctypes import wintypes
-    
-    key = "TestMutex-WindowForward"
-    title = "Test Window Title 12345"
-    
+
+    key = "TestMutex-WindowForward-" + uuid.uuid4().hex
+    title = "Test Window " + key
+
     # Create a dummy window to find
     user32 = ctypes.windll.user32
     hwnd = user32.CreateWindowExW(
         0, "STATIC", title, 0x80000000,  # WS_POPUP
         0, 0, 100, 100, 0, 0, 0, None
     )
-    
+    assert hwnd, "could not create the hidden test window"
     try:
         # First instance claims mutex
         assert weread_core.claim_single_instance(key, title) is True
-        
+        assert not user32.IsWindowVisible(hwnd)
+
         # Second instance should find window and bring forward
         result = weread_core.claim_single_instance(key, title)
         assert result is False
-        # Window should have been shown (we can't easily verify without
-        # complex test setup, but the code path is exercised)
+        assert user32.IsWindowVisible(hwnd), "second launch did not restore the window"
     finally:
         user32.DestroyWindow(hwnd)
 

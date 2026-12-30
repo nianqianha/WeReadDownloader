@@ -13,6 +13,7 @@ import importlib.util
 import tempfile
 import sys
 from pathlib import Path
+from unittest.mock import ANY, Mock
 
 
 # The program modules live in src/weread/ and import each other by bare name.
@@ -39,6 +40,10 @@ def _make_instance():
     import customtkinter as ctk
     root = ctk.CTk()
     instance = app.DesktopApp(root)
+    # The page requests a shelf as soon as it opens. Only the injected replies
+    # should update these tests, including malformed and empty responses.
+    instance._start_worker = Mock(return_value=True)
+    instance._request_shelf_cover = Mock()
     root.geometry("1120x680")
     root.update()
     root.update()
@@ -57,17 +62,14 @@ SHELF_LINE = ('SHELF\t['
 def test_the_shelf_page_shows_the_accounts_books():
     root, inst = _make_instance()
     try:
-        # Stub BEFORE switching: the page constructor calls load_shelf(), which
-        # would otherwise start a real worker. Without a credential file that
-        # worker fails and its error overwrites the rows this test renders, so
-        # stubbing afterwards raced with it.
-        inst.load_shelf = lambda: None
         inst._switch_page("我的书架")
         root.update()
+        inst._start_worker.assert_called_once_with(["--shelf"], "shelf", ANY)
         rows = inst._parse_shelf(SHELF_LINE)
         assert isinstance(rows, list) and len(rows) == 2, rows
         inst._show_shelf(rows)
         root.update()
+        inst._request_shelf_cover.assert_called_once_with("19398284", "https://example.invalid/a.jpg")
         canvas = inst.shelf_frame.canvas
         texts = [canvas.itemcget(i, "text") for i in canvas.find_all()
                  if canvas.type(i) == "text"]
@@ -92,7 +94,6 @@ def test_shelf_covers_survive_redraw_and_resize():
     """
     root, inst = _make_instance()
     try:
-        inst.load_shelf = lambda: None
         inst._switch_page("我的书架")
         root.update()
         inst._show_shelf(inst._parse_shelf(SHELF_LINE))
@@ -142,8 +143,6 @@ def test_clicking_a_shelf_row_starts_a_download():
         inst._switch_page = spy
         # _select_book would start a real --book-info worker; the click under
         # test is the download, so stop at the selection and assert on it.
-        original_select = inst._select_book
-
         def stub_select(item):
             inst.selected_id = str(item.get("bookId", ""))
             inst.selected_title = str(item.get("title", ""))

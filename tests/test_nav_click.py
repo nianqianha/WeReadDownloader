@@ -43,6 +43,7 @@ def _make_instance():
     import customtkinter as ctk
     root = ctk.CTk()
     instance = app.DesktopApp(root)
+    instance.load_shelf = lambda: None
     root.geometry("1120x680")
     root.update()
     root.update()
