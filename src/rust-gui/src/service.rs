@@ -17,50 +17,26 @@ const MAX_COVER_BYTES: usize = 16 * 1024 * 1024;
 const MAX_WORKER_LINE_BYTES: usize = 4 * 1024 * 1024;
 
 fn read_limited_line<R: BufRead>(reader: &mut R, max: usize) -> std::io::Result<Option<String>> {
-    let mut out: Vec<u8> = Vec::new();
-    let mut overflow = false;
-    loop {
-        let buf = reader.fill_buf()?;
-        if buf.is_empty() {
-            if out.is_empty() && !overflow {
-                return Ok(None);
-            }
-            break;
-        }
-        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
-            if !overflow {
-                if out.len() + pos > max {
-                    overflow = true;
-                    out.clear();
-                } else {
-                    out.extend_from_slice(&buf[..pos]);
-                }
-            }
-            reader.consume(pos + 1);
-            break;
-        }
-        let len = buf.len();
-        if !overflow {
-            if out.len() + len > max {
-                overflow = true;
-                out.clear();
-            } else {
-                out.extend_from_slice(buf);
-            }
-        }
-        reader.consume(len);
+    let mut bytes = Vec::new();
+    let count = reader.take(max as u64 + 1).read_until(b'\n', &mut bytes)?;
+    if count == 0 {
+        return Ok(None);
     }
-    if overflow {
+    if bytes.last() == Some(&b'\n') {
+        bytes.pop();
+    }
+    if bytes.len() > max {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "worker line exceeds size limit",
         ));
     }
-    Ok(Some(
-        String::from_utf8_lossy(&out)
-            .trim_end_matches('\r')
-            .to_string(),
-    ))
+    if bytes.last() == Some(&b'\r') {
+        bytes.pop();
+    }
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|_| std::io::ErrorKind::InvalidData.into())
 }
 
 const COVER_HOST_SUFFIXES: &[&str] = &[
@@ -113,7 +89,10 @@ pub enum Event {
         job: u64,
         code: i32,
     },
-    Login(LoginEvent),
+    Login {
+        session: u64,
+        event: LoginEvent,
+    },
     Cover {
         book_id: String,
         bytes: Option<Vec<u8>>,
@@ -136,6 +115,7 @@ struct ServiceRequest {
 }
 
 pub struct Backend {
+    dry: bool,
     tx: Sender<Event>,
     service_tx: Sender<ServiceRequest>,
     waker: Waker,
@@ -151,6 +131,7 @@ pub fn create_backend(waker: Waker) -> (Backend, std::sync::mpsc::Receiver<Event
     thread::spawn(move || service_loop(service_rx, tx_thread, waker_thread));
     (
         Backend {
+            dry: false,
             tx,
             service_tx,
             waker,
@@ -165,6 +146,7 @@ pub fn dry_backend() -> Backend {
     let (tx, _rx) = channel();
     let (service_tx, _service_rx) = channel::<ServiceRequest>();
     Backend {
+        dry: true,
         tx,
         service_tx,
         waker: Arc::new(|| {}),
@@ -189,15 +171,37 @@ fn worker_env(cmd: &mut Command) {
 }
 
 impl Backend {
+    pub(crate) fn is_dry(&self) -> bool {
+        self.dry
+    }
     pub fn service_request(&self, id: u64, cmd: &str, args: Value) {
-        let _ = self.service_tx.send(ServiceRequest {
-            id,
-            cmd: cmd.to_string(),
-            args,
-        });
+        if self.dry {
+            return;
+        }
+        if self
+            .service_tx
+            .send(ServiceRequest {
+                id,
+                cmd: cmd.to_string(),
+                args,
+            })
+            .is_err()
+        {
+            finish_job(
+                &self.tx,
+                &self.waker,
+                id,
+                -1,
+                Some("WorkerUnavailable 常驻下载线程已停止。".into()),
+            );
+        }
     }
 
     pub fn spawn_job(&self, job: u64, command: Vec<String>) {
+        if self.dry {
+            return;
+        }
+
         let tx = self.tx.clone();
         let waker = self.waker.clone();
         let kill = Arc::new(AtomicBool::new(false));
@@ -222,6 +226,10 @@ impl Backend {
     }
 
     pub fn fetch_cover(&self, book_id: String, url: String) {
+        if self.dry {
+            return;
+        }
+
         if url.trim().is_empty() {
             return;
         }
@@ -278,6 +286,10 @@ impl Backend {
     }
 
     pub fn check_update(&self, silent: bool) {
+        if self.dry {
+            return;
+        }
+
         let tx = self.tx.clone();
         let waker = self.waker.clone();
         thread::spawn(move || {
@@ -288,6 +300,10 @@ impl Backend {
     }
 
     pub fn download_update(&self, url: String, version: String, sha256: String) {
+        if self.dry {
+            return;
+        }
+
         let tx = self.tx.clone();
         let waker = self.waker.clone();
         let verified = updater::is_trusted_setup_url(&url) && updater::is_valid_sha256_hex(&sha256);
@@ -307,15 +323,88 @@ impl Backend {
     }
 
     pub fn start_login(&self, worker: &[String]) -> Option<LoginHandle> {
+        if self.dry {
+            return None;
+        }
+
         spawn_login(worker, self.tx.clone(), self.waker.clone())
     }
 }
 
+// The owning thread must reap the process on every early return, including
+// failed handshakes, broken pipes, and invalid responses.
+struct WorkerChild(Child);
+
+impl WorkerChild {
+    fn wait_for_exit(&mut self, timeout: Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            match self.0.try_wait() {
+                Ok(Some(status)) => return status.success(),
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(30))
+                }
+                _ => return false,
+            }
+        }
+    }
+}
+
+impl Drop for WorkerChild {
+    fn drop(&mut self) {
+        if !matches!(self.0.try_wait(), Ok(Some(_))) {
+            let _ = self.0.kill();
+        }
+        let _ = self.0.wait();
+    }
+}
+
+fn worker(command: &[String], input: Stdio, errors: Stdio) -> std::io::Result<WorkerChild> {
+    let executable = command.first().ok_or(std::io::ErrorKind::InvalidInput)?;
+    let mut cmd = Command::new(executable);
+    cmd.args(&command[1..])
+        .stdin(input)
+        .stdout(Stdio::piped())
+        .stderr(errors);
+    if let Some(parent) = Path::new(executable)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        cmd.current_dir(parent);
+    }
+    hide_console(&mut cmd);
+    worker_env(&mut cmd);
+    cmd.spawn().map(WorkerChild)
+}
+
 pub struct LoginHandle {
-    stdin: Arc<Mutex<Option<ChildStdin>>>,
+    id: u64,
+    stdin: Mutex<Option<ChildStdin>>,
+    session: Arc<Mutex<LoginSession>>,
+}
+
+struct LoginSession {
+    child: Option<WorkerChild>,
+    cancelled: bool,
 }
 
 impl LoginHandle {
+    pub fn session_id(&self) -> u64 {
+        self.id
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(id: u64) -> Self {
+        Self {
+            id,
+            stdin: Mutex::new(None),
+            session: Arc::new(Mutex::new(LoginSession {
+                child: None,
+                cancelled: false,
+            })),
+        }
+    }
+
     pub fn send_otp(&self, otp: &str) {
         if let Ok(mut guard) = self.stdin.lock() {
             if let Some(stdin) = guard.as_mut() {
@@ -325,68 +414,121 @@ impl LoginHandle {
         }
     }
     pub fn cancel(&self) {
-        self.send_otp("cancel");
+        // Worker reads stdin only at the OTP prompt. A QR poll must also stop.
+        if let Ok(mut session) = self.session.lock() {
+            if !session.cancelled {
+                session.cancelled = true;
+                if let Some(child) = session.child.as_mut() {
+                    let _ = child.0.kill();
+                }
+            }
+        }
+        if let Ok(mut stdin) = self.stdin.lock() {
+            stdin.take();
+        }
     }
 }
 
-fn spawn_login(worker: &[String], tx: Sender<Event>, waker: Waker) -> Option<LoginHandle> {
-    if worker.is_empty() {
-        return None;
+impl Drop for LoginHandle {
+    fn drop(&mut self) {
+        self.cancel();
     }
-    let mut cmd = Command::new(&worker[0]);
-    cmd.args(&worker[1..])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .env("PYTHONIOENCODING", "utf-8");
-    if let Some(parent) = Path::new(&worker[0]).parent() {
-        cmd.current_dir(parent);
-    }
-    hide_console(&mut cmd);
-    worker_env(&mut cmd);
-    let mut child = cmd.spawn().ok()?;
-    let stdin = child.stdin.take()?;
-    let stdout = child.stdout.take()?;
-    let stderr = child.stderr.take()?;
-    let stdin_handle = Arc::new(Mutex::new(Some(stdin)));
-    // Drain stderr concurrently so a chatty worker cannot block on a full pipe.
-    let stderr_drain = thread::spawn(move || {
-        let mut reader = BufReader::new(stderr);
-        let mut sink = std::io::sink();
-        let _ = std::io::copy(&mut reader, &mut sink);
-    });
-    let tx2 = tx.clone();
-    let waker2 = waker.clone();
+}
+
+fn spawn_login(worker_args: &[String], tx: Sender<Event>, waker: Waker) -> Option<LoginHandle> {
+    let mut child = worker(worker_args, Stdio::piped(), Stdio::null()).ok()?;
+    let stdin = child.0.stdin.take()?;
+    let stdout = child.0.stdout.take()?;
+    let session = Arc::new(Mutex::new(LoginSession {
+        child: Some(child),
+        cancelled: false,
+    }));
+    static NEXT_LOGIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let id = NEXT_LOGIN.fetch_add(1, Ordering::Relaxed);
+    let handle = LoginHandle {
+        id,
+        stdin: Mutex::new(Some(stdin)),
+        session: session.clone(),
+    };
     thread::spawn(move || {
+        let send = |event| {
+            // Serialize sends with cancellation. Events already in the App's
+            // queue require a session identifier at the consumer to disambiguate.
+            let Ok(state) = session.lock() else {
+                return false;
+            };
+            if state.cancelled || tx.send(Event::Login { session: id, event }).is_err() {
+                return false;
+            }
+            drop(state);
+            waker();
+            true
+        };
         let mut reader = BufReader::new(stdout);
+        let mut terminal = None;
+        let mut broken = false;
         loop {
             let line = match read_limited_line(&mut reader, MAX_WORKER_LINE_BYTES) {
                 Ok(Some(line)) => line,
                 Ok(None) => break,
-                Err(e) if e.kind() == std::io::ErrorKind::InvalidData => continue,
-                Err(_) => break,
+                Err(_) => {
+                    broken = true;
+                    break;
+                }
             };
-            let line = line.trim_end_matches('\r').to_string();
-            if let Some(path) = line.strip_prefix("LOGIN_QR ") {
-                let _ = tx2.send(Event::Login(LoginEvent::Qr(PathBuf::from(path.trim()))));
-            } else if let Some(msg) = line.strip_prefix("LOGIN_OTP ") {
-                let _ = tx2.send(Event::Login(LoginEvent::Otp(msg.to_string())));
-            } else if let Some(account) = line.strip_prefix("LOGIN_OK ") {
-                let _ = tx2.send(Event::Login(LoginEvent::Ok(account.trim().to_string())));
-            } else if let Some(msg) = line.strip_prefix("LOGIN_FAIL ") {
-                let _ = tx2.send(Event::Login(LoginEvent::Failed(msg.to_string())));
-            } else if line.starts_with("LOGIN_FAIL") {
-                let _ = tx2.send(Event::Login(LoginEvent::Failed(line)));
+            if terminal.is_some() && line.starts_with("LOGIN_") {
+                broken = true;
+                break;
             }
-            waker2();
+            if let Some(path) = line.strip_prefix("LOGIN_QR ") {
+                if !send(LoginEvent::Qr(PathBuf::from(path.trim()))) {
+                    broken = true;
+                    break;
+                }
+            } else if let Some(msg) = line.strip_prefix("LOGIN_OTP ") {
+                if !send(LoginEvent::Otp(msg.to_string())) {
+                    broken = true;
+                    break;
+                }
+            } else if let Some(account) = line.strip_prefix("LOGIN_OK ") {
+                terminal = Some(LoginEvent::Ok(account.trim().to_string()));
+            } else if let Some(msg) = line.strip_prefix("LOGIN_FAIL") {
+                terminal = Some(LoginEvent::Failed(if msg.trim().is_empty() {
+                    "扫码登录失败。".into()
+                } else {
+                    msg.trim().into()
+                }));
+            }
         }
-        let _ = child.wait();
-        let _ = stderr_drain.join();
-        waker2();
+        let Some(mut child) = session.lock().ok().and_then(|mut s| s.child.take()) else {
+            return;
+        };
+        let success = !broken && child.wait_for_exit(Duration::from_secs(2));
+        drop(child);
+        let event = match terminal {
+            Some(event @ LoginEvent::Failed(_)) if !broken => event,
+            Some(event @ LoginEvent::Ok(_)) if success && !broken => event,
+            _ => LoginEvent::Failed("登录组件异常退出，请重新扫码。".into()),
+        };
+        send(event);
     });
-    Some(LoginHandle {
-        stdin: stdin_handle,
-    })
+    Some(handle)
+}
+
+fn job_line(tx: &Sender<Event>, waker: &Waker, job: u64, line: String) {
+    let _ = tx.send(Event::JobLine { job, line });
+    waker();
+}
+
+fn finish_job(tx: &Sender<Event>, waker: &Waker, job: u64, code: i32, failure: Option<String>) {
+    if let Some(message) = failure {
+        let _ = tx.send(Event::JobLine {
+            job,
+            line: format!("FAILED {message}"),
+        });
+    }
+    let _ = tx.send(Event::JobEnd { job, code });
+    waker();
 }
 
 fn run_command_job(
@@ -396,231 +538,370 @@ fn run_command_job(
     waker: Waker,
     kill: Arc<AtomicBool>,
 ) {
-    if command.is_empty() {
-        let _ = tx.send(Event::JobEnd { job, code: -1 });
-        waker();
-        return;
-    }
-    let mut cmd = Command::new(&command[0]);
-    cmd.args(&command[1..])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .env("PYTHONIOENCODING", "utf-8");
-    if let Some(parent) = Path::new(&command[0]).parent() {
-        cmd.current_dir(parent);
-    }
-    hide_console(&mut cmd);
-    worker_env(&mut cmd);
-    let mut child: Child = match cmd.spawn() {
+    let mut child = match worker(&command, Stdio::null(), Stdio::piped()) {
         Ok(c) => c,
         Err(e) => {
-            let _ = tx.send(Event::JobLine {
+            finish_job(
+                &tx,
+                &waker,
                 job,
-                line: format!("FAILED OSError 无法启动下载组件：{e}"),
-            });
-            let _ = tx.send(Event::JobEnd { job, code: -1 });
-            waker();
+                -1,
+                Some(format!("OSError 无法启动下载组件：{e}")),
+            );
             return;
         }
     };
     let _ = tx.send(Event::JobStarted {
         job,
-        pid: child.id(),
+        pid: child.0.id(),
     });
     waker();
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-    let tx_err = tx.clone();
-    let waker_err = waker.clone();
-    let err_thread = thread::spawn(move || {
-        if let Some(stream) = stderr {
+    let broken = AtomicBool::new(false);
+    let reported = AtomicBool::new(false);
+    let mut code = thread::scope(|scope| {
+        let drain = |stream: Box<dyn Read + Send>| {
             let mut reader = BufReader::new(stream);
-            while let Ok(Some(line)) = read_limited_line(&mut reader, MAX_WORKER_LINE_BYTES) {
-                let _ = tx_err.send(Event::JobLine { job, line });
-                waker_err();
+            loop {
+                match read_limited_line(&mut reader, MAX_WORKER_LINE_BYTES) {
+                    Ok(Some(line)) => {
+                        if line == "FAILED" || line.starts_with("FAILED ") {
+                            reported.store(true, Ordering::Release);
+                            if line.trim_end() == "FAILED" {
+                                job_line(&tx, &waker, job, "FAILED 下载组件报告失败。".into());
+                                continue;
+                            }
+                        }
+                        job_line(&tx, &waker, job, line);
+                    }
+                    Ok(None) => return,
+                    Err(_) => {
+                        broken.store(true, Ordering::Release);
+                        return;
+                    }
+                }
             }
-        }
-    });
-    let tx_out = tx.clone();
-    let waker_out = waker.clone();
-    let out_thread = thread::spawn(move || {
-        if let Some(stream) = stdout {
-            let mut reader = BufReader::new(stream);
-            while let Ok(Some(line)) = read_limited_line(&mut reader, MAX_WORKER_LINE_BYTES) {
-                let _ = tx_out.send(Event::JobLine { job, line });
-                waker_out();
-            }
-        }
-    });
-    let code = loop {
-        if kill.load(Ordering::SeqCst) {
-            let _ = child.kill();
-        }
-        match child.try_wait() {
-            Ok(Some(status)) => break status.code().unwrap_or(-1),
-            Ok(None) => thread::sleep(Duration::from_millis(30)),
-            Err(_) => {
-                let _ = child.kill();
+        };
+        let stdout = child.0.stdout.take().unwrap();
+        let stderr = child.0.stderr.take().unwrap();
+        let out = scope.spawn(move || drain(Box::new(stdout)));
+        let err = scope.spawn(move || drain(Box::new(stderr)));
+        let code = loop {
+            if broken.load(Ordering::Acquire) {
+                let _ = child.0.kill();
+                let _ = child.0.wait();
                 break -1;
             }
+            if kill.load(Ordering::SeqCst) {
+                if let Ok(Some(status)) = child.0.try_wait() {
+                    break status.code().unwrap_or(-1);
+                }
+                let _ = child.0.kill();
+                let _ = child.0.wait();
+                break -1;
+            }
+            match child.0.try_wait() {
+                Ok(Some(status)) => break status.code().unwrap_or(-1),
+                Ok(None) => thread::sleep(Duration::from_millis(30)),
+                Err(_) => {
+                    let _ = child.0.kill();
+                    let _ = child.0.wait();
+                    break -1;
+                }
+            }
+        };
+        let joined = out.join().is_ok() & err.join().is_ok();
+        if !joined {
+            broken.store(true, Ordering::Release);
         }
+        code
+    });
+    let failure = if broken.load(Ordering::Acquire) {
+        code = -1;
+        Some("WorkerProtocol 下载组件输出损坏或单行过长。".into())
+    } else if code != 0 && !reported.load(Ordering::Acquire) && !kill.load(Ordering::SeqCst) {
+        Some(format!("WorkerExit 下载组件退出，退出码 {code}。"))
+    } else {
+        None
     };
-    let _ = out_thread.join();
-    let _ = err_thread.join();
-    let _ = tx.send(Event::JobEnd { job, code });
-    waker();
+    finish_job(&tx, &waker, job, code, failure);
+}
+
+const READY_TIMEOUT: Duration = Duration::from_secs(20);
+const FRAME_TIMEOUT: Duration = Duration::from_secs(120);
+const END_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Default)]
+struct Response {
+    begun: bool,
+    terminal: Option<bool>,
+    ended: bool,
+    failure: Option<String>,
+}
+
+fn failure_text(msg: &Value) -> Option<String> {
+    ["message", "detail"].into_iter().find_map(|key| {
+        let text = msg.get(key)?.as_str()?.trim();
+        let text = text.strip_prefix("FAILED ").unwrap_or(text).trim();
+        if text.is_empty() {
+            return None;
+        }
+        Some(
+            crate::core::redact_secrets(text)
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(1000)
+                .collect(),
+        )
+    })
+}
+
+enum Frame {
+    Line(String),
+    Continue,
+    End(i32),
+}
+
+impl Response {
+    fn accept(
+        &mut self,
+        req: &ServiceRequest,
+        msg: Value,
+        modern: bool,
+    ) -> Result<Frame, &'static str> {
+        if self.ended {
+            return Err("下载组件在请求结束后仍返回数据。");
+        }
+        if msg.get("id").and_then(Value::as_u64) != Some(req.id) {
+            return Err("常驻下载组件返回了错误的请求编号。");
+        }
+        let event = msg.get("event").and_then(Value::as_str);
+        if let Some(line) = msg.get("line") {
+            if !self.begun
+                || self.terminal.is_some()
+                || (msg.get("event").is_some() && event != Some("line"))
+            {
+                return Err("常驻下载组件返回了顺序错误的数据。");
+            }
+            let line = line.as_str().ok_or("常驻下载组件返回了无效文本。")?;
+            if line.contains(['\r', '\n']) {
+                return Err("常驻下载组件返回了多行数据。");
+            }
+            if line == "FAILED" || line.starts_with("FAILED ") {
+                let detail = line["FAILED".len()..].trim();
+                if self.failure.is_none() {
+                    self.failure = Some(if detail.is_empty() {
+                        "下载组件报告失败。".into()
+                    } else {
+                        crate::core::redact_secrets(detail)
+                    });
+                }
+                return Ok(Frame::Continue);
+            }
+            return Ok(Frame::Line(line.into()));
+        }
+        match event {
+            Some("begin") if !self.begun && self.terminal.is_none() => self.begun = true,
+            Some(kind @ ("done" | "error")) if self.terminal.is_none() => {
+                let ok = kind == "done";
+                // Invalid commands are rejected with error + end before begin.
+                if ok && !self.begun {
+                    return Err("下载组件尚未开始就报告成功。");
+                }
+                if let Some(id) = msg.get("bookId") {
+                    if id.as_str().is_none() || Some(id) != req.args.get("bookId") {
+                        return Err("常驻下载组件返回的书籍编号不匹配。");
+                    }
+                }
+                self.terminal = Some(ok);
+                if !ok && self.failure.is_none() {
+                    self.failure = failure_text(&msg);
+                }
+            }
+            Some("end") => {
+                let code = msg
+                    .get("code")
+                    .and_then(Value::as_i64)
+                    .and_then(|n| i32::try_from(n).ok())
+                    .ok_or("下载组件未返回有效退出码。")?;
+                // The original Worker used begin, zero or more lines, then end.
+                // Once this process has sent done/error, never downgrade it.
+                if self.terminal.is_none() && (modern || (!self.begun && code == 0)) {
+                    return Err("下载组件缺少请求开始或完成标记。");
+                }
+                if self.terminal.is_some_and(|ok| ok != (code == 0))
+                    || (code == 0 && self.failure.is_some())
+                {
+                    return Err("下载组件返回的完成状态与退出码冲突。");
+                }
+                if code != 0 && self.failure.is_none() {
+                    self.failure = Some(
+                        failure_text(&msg)
+                            .unwrap_or_else(|| format!("下载组件退出，退出码 {code}。")),
+                    );
+                }
+                self.ended = true;
+                return Ok(Frame::End(code));
+            }
+            _ => return Err("常驻下载组件返回了重复或未知的协议事件。"),
+        }
+        Ok(Frame::Continue)
+    }
 }
 
 struct ServiceProcess {
-    child: Child,
-    stdin: ChildStdin,
-    stdout: BufReader<std::process::ChildStdout>,
+    child: WorkerChild,
+    requests: std::sync::mpsc::SyncSender<String>,
+    frames: std::sync::mpsc::Receiver<Result<Value, &'static str>>,
+    modern: bool,
+}
+
+impl ServiceProcess {
+    fn start(command: &[String]) -> Result<Self, String> {
+        let mut child = worker(command, Stdio::piped(), Stdio::null())
+            .map_err(|e| format!("常驻下载组件启动失败：{e}"))?;
+        let mut stdin = child.0.stdin.take().ok_or("无法打开下载组件输入。")?;
+        let stdout = child.0.stdout.take().ok_or("无法读取下载组件输出。")?;
+        let (tx, frames) = std::sync::mpsc::sync_channel(8);
+        let (requests, rx) = std::sync::mpsc::sync_channel::<String>(1);
+        let write_errors = tx.clone();
+        thread::spawn(move || {
+            while let Ok(payload) = rx.recv() {
+                if writeln!(stdin, "{payload}")
+                    .and_then(|_| stdin.flush())
+                    .is_err()
+                {
+                    let _ = write_errors.send(Err("无法写入常驻下载组件。"));
+                    return;
+                }
+            }
+        });
+        thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            loop {
+                let result = match read_limited_line(&mut reader, MAX_WORKER_LINE_BYTES) {
+                    Ok(Some(line)) => {
+                        serde_json::from_str(&line).map_err(|_| "常驻下载组件返回了无效 JSON。")
+                    }
+                    Ok(None) => Err("常驻下载组件意外退出。"),
+                    Err(_) => Err("常驻下载组件输出损坏或单行过长。"),
+                };
+                let stop = result.is_err();
+                if tx.send(result).is_err() || stop {
+                    break;
+                }
+            }
+        });
+        let process = Self {
+            child,
+            requests,
+            frames,
+            modern: false,
+        };
+        let ready = process.receive(READY_TIMEOUT)?;
+        if ready.get("event").and_then(Value::as_str) != Some("ready") {
+            return Err(failure_text(&ready).unwrap_or_else(|| "常驻下载组件未就绪。".into()));
+        }
+        Ok(process)
+    }
+
+    fn receive(&self, timeout: Duration) -> Result<Value, &'static str> {
+        self.frames.recv_timeout(timeout).map_err(|e| match e {
+            std::sync::mpsc::RecvTimeoutError::Timeout => "等待常驻下载组件响应超时。",
+            std::sync::mpsc::RecvTimeoutError::Disconnected => "常驻下载组件意外退出。",
+        })?
+    }
+
+    fn run(
+        &mut self,
+        req: &ServiceRequest,
+        response: &mut Response,
+        tx: &Sender<Event>,
+        waker: &Waker,
+    ) -> Result<i32, &'static str> {
+        let payload = json!({"id":req.id,"cmd":req.cmd,"args":req.args});
+        self.requests
+            .try_send(payload.to_string())
+            .map_err(|_| "无法写入常驻下载组件。")?;
+        loop {
+            let timeout = if response.terminal.is_some() {
+                END_TIMEOUT
+            } else {
+                FRAME_TIMEOUT
+            };
+            let msg = self.receive(timeout)?;
+            match response.accept(req, msg, self.modern)? {
+                Frame::Line(line) => job_line(tx, waker, req.id, line),
+                Frame::Continue => {}
+                Frame::End(code) => {
+                    self.modern |= response.terminal.is_some();
+                    return Ok(code);
+                }
+            }
+        }
+    }
 }
 
 fn service_loop(rx: std::sync::mpsc::Receiver<ServiceRequest>, tx: Sender<Event>, waker: Waker) {
-    let mut proc: Option<ServiceProcess> = None;
-    while let Ok(req) = rx.recv() {
-        if proc.is_none() {
-            let args = vec!["--serve".to_string()];
-            let cmd = crate::core::worker_command(&args);
-            let Some(command) = cmd else {
-                let _ = tx.send(Event::JobLine {
-                    job: req.id,
-                    line: "FAILED RuntimeError 缺少下载组件 WeReadWorker.exe".into(),
-                });
-                let _ = tx.send(Event::JobEnd {
-                    job: req.id,
-                    code: -1,
-                });
-                waker();
-                continue;
-            };
-            let mut c = Command::new(&command[0]);
-            c.args(&command[1..])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .env("PYTHONIOENCODING", "utf-8");
-            if let Some(parent) = Path::new(&command[0]).parent() {
-                c.current_dir(parent);
-            }
-            hide_console(&mut c);
-            worker_env(&mut c);
-            if let Ok(mut child) = c.spawn() {
-                let stdin = child.stdin.take();
-                let stdout = child.stdout.take();
-                if let (Some(stdin), Some(stdout)) = (stdin, stdout) {
-                    let mut stdout = BufReader::new(stdout);
-                    let first = read_limited_line(&mut stdout, MAX_WORKER_LINE_BYTES)
-                        .ok()
-                        .flatten()
-                        .unwrap_or_default();
-                    let ready: Value = serde_json::from_str(first.trim()).unwrap_or(Value::Null);
-                    if ready.get("event").and_then(|v| v.as_str()) == Some("ready") {
-                        proc = Some(ServiceProcess {
-                            child,
-                            stdin,
-                            stdout,
-                        });
-                    } else {
-                        let _ = child.kill();
-                    }
-                } else {
-                    let _ = child.kill();
+    let mut process: Option<ServiceProcess> = None;
+    loop {
+        let request = if process.is_some() {
+            rx.recv_timeout(Duration::from_millis(500))
+        } else {
+            rx.recv()
+                .map_err(|_| std::sync::mpsc::RecvTimeoutError::Disconnected)
+        };
+        // Unsolicited output (including a late duplicate end) belongs to no
+        // request. Discard the process before sending it another command.
+        if process.as_ref().is_some_and(|p| {
+            !matches!(
+                p.frames.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Empty)
+            )
+        }) {
+            process = None;
+        }
+        let req = match request {
+            Ok(req) => req,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+        if process.is_none() {
+            let start = crate::core::worker_command(&["--serve".into()])
+                .ok_or_else(|| "缺少下载组件 WeReadWorker.exe".to_string())
+                .and_then(|command| ServiceProcess::start(&command));
+            match start {
+                Ok(p) => process = Some(p),
+                Err(reason) => {
+                    finish_job(
+                        &tx,
+                        &waker,
+                        req.id,
+                        -1,
+                        Some(format!("WorkerUnavailable {reason}")),
+                    );
+                    continue;
                 }
             }
-            if proc.is_none() {
-                let _ = tx.send(Event::JobLine {
-                    job: req.id,
-                    line: "FAILED WorkerUnavailable 常驻下载组件启动失败".into(),
-                });
-                let _ = tx.send(Event::JobEnd {
-                    job: req.id,
-                    code: -1,
-                });
-                waker();
-                continue;
-            }
         }
-        let Some(p) = proc.as_mut() else { continue };
-        let payload = json!({"id": req.id, "cmd": req.cmd, "args": req.args});
-        let ok = writeln!(p.stdin, "{}", payload).is_ok() && p.stdin.flush().is_ok();
-        if !ok {
-            proc = None;
-            let _ = tx.send(Event::JobLine {
-                job: req.id,
-                line: "FAILED WorkerUnavailable 常驻下载组件意外退出".into(),
-            });
-            let _ = tx.send(Event::JobEnd {
-                job: req.id,
-                code: -1,
-            });
-            waker();
-            continue;
-        }
-        let mut eof = false;
-        loop {
-            let raw = match read_limited_line(&mut p.stdout, MAX_WORKER_LINE_BYTES) {
-                Ok(Some(s)) => s,
-                Ok(None) | Err(_) => {
-                    eof = true;
-                    break;
-                }
-            };
-            let msg: Value = match serde_json::from_str(raw.trim()) {
-                Ok(v) => v,
-                Err(_) => continue,
-            };
-            if msg.get("id").and_then(|v| v.as_u64()) != Some(req.id) {
-                continue;
+        let mut response = Response::default();
+        match process
+            .as_mut()
+            .unwrap()
+            .run(&req, &mut response, &tx, &waker)
+        {
+            Ok(code) => finish_job(&tx, &waker, req.id, code, response.failure),
+            Err(reason) => {
+                process = None;
+                let failure = response
+                    .failure
+                    .unwrap_or_else(|| format!("WorkerProtocol {reason}"));
+                finish_job(&tx, &waker, req.id, -1, Some(failure));
             }
-            if let Some(line) = msg.get("line").and_then(|v| v.as_str()) {
-                let _ = tx.send(Event::JobLine {
-                    job: req.id,
-                    line: line.to_string(),
-                });
-                waker();
-                continue;
-            }
-            if msg.get("event").and_then(|v| v.as_str()) == Some("end") {
-                let code = msg.get("code").and_then(|v| v.as_i64()).unwrap_or(1) as i32;
-                let _ = tx.send(Event::JobEnd { job: req.id, code });
-                waker();
-                break;
-            }
-        }
-        if eof {
-            if let Some(mut dead) = proc.take() {
-                let _ = dead.child.kill();
-                let _ = dead.child.wait();
-            }
-            let _ = tx.send(Event::JobLine {
-                job: req.id,
-                line: "FAILED WorkerUnavailable 常驻下载组件意外退出".into(),
-            });
-            let _ = tx.send(Event::JobEnd {
-                job: req.id,
-                code: -1,
-            });
-            waker();
         }
     }
-    if let Some(mut p) = proc.take() {
-        let _ = writeln!(p.stdin, "{{\"cmd\": \"quit\"}}");
-        let _ = p.stdin.flush();
-        let deadline = std::time::Instant::now() + Duration::from_millis(1500);
-        loop {
-            match p.child.try_wait() {
-                Ok(Some(_)) => break,
-                _ if std::time::Instant::now() >= deadline => {
-                    let _ = p.child.kill();
-                    let _ = p.child.wait();
-                    break;
-                }
-                _ => thread::sleep(Duration::from_millis(30)),
-            }
-        }
+    if let Some(mut p) = process {
+        let _ = p.requests.try_send(json!({"cmd":"quit"}).to_string());
+        p.child.wait_for_exit(Duration::from_millis(1500));
     }
 }
 
@@ -708,6 +989,139 @@ fn _btree_map_marker(_m: BTreeMap<String, String>) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn request() -> ServiceRequest {
+        ServiceRequest {
+            id: 7,
+            cmd: "probe".into(),
+            args: json!({"bookId":"123"}),
+        }
+    }
+
+    fn check(
+        frames: &[Value],
+        modern: bool,
+    ) -> Result<(i32, Option<String>, Vec<String>), &'static str> {
+        let req = request();
+        let mut response = Response::default();
+        let mut lines = Vec::new();
+        let mut result = None;
+        for msg in frames {
+            match response.accept(&req, msg.clone(), modern)? {
+                Frame::Continue => {}
+                Frame::Line(line) => lines.push(line),
+                Frame::End(code) => result = Some(code),
+            }
+        }
+        Ok((result.ok_or("未收到 end")?, response.failure, lines))
+    }
+
+    #[test]
+    fn service_correlates_lines_and_terminal_events() {
+        let begin = json!({"id":7,"event":"begin"});
+        let line = json!({"id":7,"line":"PROBE_OK;1"});
+        let done = json!({"id":7,"event":"done","bookId":"123"});
+        let end = json!({"id":7,"event":"end","code":0});
+        assert_eq!(
+            check(&[begin.clone(), line.clone(), done, end.clone()], true).unwrap(),
+            (0, None, vec!["PROBE_OK;1".into()])
+        );
+        let legacy = [begin, line, end];
+        assert_eq!(check(&legacy, false).unwrap().0, 0);
+        assert!(check(&legacy, true).is_err());
+    }
+
+    #[test]
+    fn service_rejects_wrong_ids_order_and_contradictory_results() {
+        let begin = json!({"id":7,"event":"begin"});
+        let done = json!({"id":7,"event":"done"});
+        let end = json!({"id":7,"event":"end","code":0});
+        for bad in [
+            json!({"id":8,"line":"foreign"}),
+            json!({"line":"unbound"}),
+            json!({"id":7,"event":"done","bookId":"456"}),
+            json!({"id":7,"event":"end","code":4294967296_u64}),
+            json!({"id":7,"event":"end"}),
+            json!({"id":7,"event":"line"}),
+            json!({"id":7,"event":"begin"}),
+            json!({"id":7,"event":"unknown"}),
+            json!({"id":7,"line":"a\nb"}),
+        ] {
+            assert!(check(&[begin.clone(), bad, done.clone(), end.clone()], true).is_err());
+        }
+        for bad in [
+            vec![done.clone(), end.clone()],
+            vec![begin.clone(), done.clone()],
+            vec![begin.clone(), done.clone(), done.clone(), end.clone()],
+            vec![
+                begin.clone(),
+                done.clone(),
+                json!({"id":7,"line":"late"}),
+                end.clone(),
+            ],
+            vec![
+                begin.clone(),
+                done.clone(),
+                json!({"id":7,"event":"end","code":2}),
+            ],
+            vec![begin.clone(), json!({"id":7,"event":"error"}), end.clone()],
+            vec![
+                begin.clone(),
+                json!({"id":7,"line":"FAILED bad"}),
+                done.clone(),
+                end.clone(),
+            ],
+            vec![begin, done, end.clone(), end],
+        ] {
+            assert!(check(&bad, true).is_err());
+        }
+    }
+
+    #[test]
+    fn service_reports_validation_and_silent_failures_once() {
+        let error = json!({"id":7,"event":"error","message":"FAILED invalid"});
+        let end = json!({"id":7,"event":"end","code":2});
+        assert_eq!(
+            check(&[error.clone(), end.clone()], true).unwrap(),
+            (2, Some("invalid".into()), vec![])
+        );
+        let begin = json!({"id":7,"event":"begin"});
+        let failed = json!({"id":7,"line":"FAILED invalid"});
+        assert_eq!(
+            check(&[begin.clone(), failed, error, end.clone()], true).unwrap(),
+            (2, Some("invalid".into()), vec![])
+        );
+        let empty = json!({"id":7,"event":"error","message":" "});
+        assert!(check(&[begin, empty, end.clone()], true)
+            .unwrap()
+            .1
+            .unwrap()
+            .contains('2'));
+        assert!(check(&[end], false).unwrap().1.is_some());
+    }
+
+    #[test]
+    fn rejects_bad_pipe_data_and_limits_unterminated_lines() {
+        assert_eq!(
+            read_limited_line(&mut &b"abc\n"[..], 3).unwrap().as_deref(),
+            Some("abc")
+        );
+        assert!(read_limited_line(&mut &b"\xff\n"[..], 3).is_err());
+        let mut oversized = &b"abcdefgh"[..];
+        assert!(read_limited_line(&mut oversized, 3).is_err());
+        assert_eq!(oversized, b"efgh");
+    }
+
+    #[test]
+    fn dry_backend_never_starts_workers() {
+        let backend = dry_backend();
+        assert!(backend.is_dry());
+        let args = vec!["synthetic-only".to_string()];
+        assert!(backend.start_login(&args).is_none());
+        backend.service_request(7, "probe", Value::Null);
+        backend.spawn_job(8, args);
+        assert!(backend.kills.lock().unwrap().is_empty());
+    }
 
     #[test]
     fn export_args_follow_annotation_and_translation_modes() {

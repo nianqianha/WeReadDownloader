@@ -1,222 +1,304 @@
-// Lightweight offline EPUB checks used by the GUI's "校验 EPUB" entry.
-use regex::Regex;
-use std::collections::HashSet;
-use std::fs;
-use std::io::Read;
-use std::path::{Path, PathBuf};
+//! Offline checks for EPUBs produced by the Worker.
+mod publication;
+#[cfg(test)]
+mod tests;
 
+use image::{ImageFormat, ImageReader, Limits};
+use publication::Publication;
+use std::fs;
+use std::io::{Cursor, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use weread_export_layout as layout;
+
+#[derive(Default)]
 pub struct VerifySummary {
     pub ok: usize,
     pub failed: Vec<(String, String)>,
 }
 
-pub fn verify_export_tree(root: &Path) -> VerifySummary {
-    let mut summary = VerifySummary {
-        ok: 0,
-        failed: Vec::new(),
-    };
-    let entries = match fs::read_dir(root) {
-        Ok(e) => e,
-        Err(e) => {
+fn read_dir(dir: &Path, summary: &mut VerifySummary) -> Option<fs::ReadDir> {
+    fs::read_dir(dir)
+        .map_err(|e| {
             summary
                 .failed
-                .push((root.display().to_string(), format!("无法读取导出目录：{e}")));
-            return summary;
-        }
-    };
-    let mut dirs: Vec<PathBuf> = entries
-        .flatten()
-        .filter_map(|entry| {
-            let kind = entry.file_type().ok()?;
-            if kind.is_dir() && !kind.is_symlink() {
-                Some(entry.path())
-            } else {
-                None
-            }
+                .push((dir.display().to_string(), format!("无法读取导出目录：{e}")))
         })
-        .collect();
-    dirs.sort();
-    for dir in dirs {
-        let name = dir
-            .file_name()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_default();
-        if name.ends_with(".work") || name.starts_with("_stale-") {
+        .ok()
+}
+
+fn marked_epub(dir: &Path) -> Option<PathBuf> {
+    let manifest = layout::metadata_json(&dir.join("manifest.json"))?;
+    let id = manifest["book_id"].as_str()?;
+    if id.is_empty()
+        || id.starts_with('-')
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        || !layout::valid_manifest(dir, &manifest)
+    {
+        return None;
+    }
+    let path = dir.join(manifest["epub"].as_str()?);
+    let meta = fs::symlink_metadata(&path).ok()?;
+    (layout::plain(&meta) && meta.is_file()).then_some(path)
+}
+
+fn collect_books(dir: &Path, summary: &mut VerifySummary, books: &mut Vec<PathBuf>) {
+    let name = dir.file_name().unwrap_or_default().to_string_lossy();
+    let checkpoint_name = name.ends_with(".work") || name.starts_with("_stale-");
+    let Some(entries) = read_dir(dir, summary) else {
+        return;
+    };
+    let mut group = true;
+    let mut children = Vec::new();
+    let mut epubs = Vec::new();
+    let mut state = false;
+    for entry in entries {
+        let (path, meta) = match entry.and_then(|e| Ok((e.path(), e.metadata()?))) {
+            Ok(pair) => pair,
+            Err(e) => {
+                summary
+                    .failed
+                    .push((dir.display().to_string(), format!("无法读取目录项：{e}")));
+                group = false;
+                continue;
+            }
+        };
+        let name = path.file_name().unwrap_or_default();
+        let epub = path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("epub"));
+        state |= name.eq_ignore_ascii_case("state.json");
+        group &= !state && !epub && !name.eq_ignore_ascii_case("manifest.json");
+        if !layout::plain(&meta) {
             continue;
         }
-        let Ok(children) = fs::read_dir(&dir) else {
-            continue;
-        };
-        let epubs: Vec<PathBuf> = children
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| {
-                p.extension()
-                    .and_then(|ext| ext.to_str())
-                    .map(|ext| ext.eq_ignore_ascii_case("epub"))
-                    .unwrap_or(false)
-            })
-            .collect();
-        for epub in epubs {
-            let label = format!(
-                "{}/{}",
-                name,
-                epub.file_name()
-                    .map(|s| s.to_string_lossy().to_string())
-                    .unwrap_or_default()
-            );
-            match verify_epub(&epub) {
-                Ok(()) => summary.ok += 1,
-                Err(reason) => summary.failed.push((label, reason)),
+        if meta.is_dir() {
+            children.push(path);
+        } else if epub {
+            epubs.push(path);
+        }
+    }
+    if group {
+        // Only inspect a named manifest and its declared file at depth two.
+        books.extend(children.iter().filter_map(|child| marked_epub(child)));
+    } else if state || checkpoint_name {
+        books.extend(marked_epub(dir));
+    } else {
+        // First-level legacy exports may have no manifest or a renamed EPUB.
+        books.extend(epubs);
+    }
+}
+
+fn plain_directory(root: &Path) -> bool {
+    std::path::absolute(root).is_ok_and(|path| {
+        let ancestors: Vec<_> = path.ancestors().collect();
+        ancestors
+            .into_iter()
+            .rev()
+            .all(|p| fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && layout::plain(&m)))
+    })
+}
+
+pub fn verify_export_tree(root: &Path) -> VerifySummary {
+    let mut summary = VerifySummary::default();
+    if !plain_directory(root) {
+        summary.failed.push((
+            root.display().to_string(),
+            "无法读取导出目录或路径包含重解析点".into(),
+        ));
+        return summary;
+    }
+    let Some(entries) = read_dir(root, &mut summary) else {
+        return summary;
+    };
+    let mut books = Vec::new();
+    for entry in entries {
+        match entry.and_then(|e| Ok((e.path(), e.metadata()?))) {
+            Ok((dir, meta)) if meta.is_dir() && layout::plain(&meta) => {
+                collect_books(&dir, &mut summary, &mut books)
+            }
+            Err(e) => summary
+                .failed
+                .push((root.display().to_string(), format!("无法读取目录项：{e}"))),
+            _ => (),
+        }
+    }
+    books.sort();
+    for epub in books {
+        match verify_epub(&epub).and_then(|_| verify_export_digest(&epub)) {
+            Ok(()) => summary.ok += 1,
+            Err(reason) => {
+                let label = epub
+                    .strip_prefix(root)
+                    .unwrap_or(&epub)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                summary.failed.push((label, reason));
             }
         }
     }
     summary
 }
 
-fn is_text_entry(name: &str) -> bool {
-    name == "mimetype"
-        || name.ends_with(".xhtml")
-        || name.ends_with(".html")
-        || name.ends_with(".opf")
-        || name.ends_with(".ncx")
-        || name.ends_with(".xml")
-        || name.ends_with(".css")
-}
-
-pub fn verify_epub(path: &Path) -> Result<(), String> {
-    let file = fs::File::open(path).map_err(|e| format!("无法打开：{e}"))?;
-    let mut zip = zip::ZipArchive::new(file).map_err(|e| format!("ZIP 结构损坏：{e}"))?;
-    let mut names: HashSet<String> = HashSet::new();
-    let mut texts: Vec<(String, Vec<u8>)> = Vec::new();
-    for i in 0..zip.len() {
-        let mut entry = zip.by_index(i).map_err(|e| format!("ZIP 条目损坏：{e}"))?;
-        let name = entry.name().to_string();
-        if name.contains("..") {
-            return Err(format!("ZIP 条目路径异常：{name}"));
-        }
-        if is_text_entry(&name) {
-            let mut buf = Vec::new();
-            entry
-                .read_to_end(&mut buf)
-                .map_err(|e| format!("{name} 解压失败：{e}"))?;
-            texts.push((name.clone(), buf));
-        }
-        names.insert(name);
-    }
-    if !names.contains("META-INF/container.xml") {
-        return Err("缺少 META-INF/container.xml".into());
-    }
-    if !names.contains("OEBPS/content.opf") {
-        return Err("缺少 OEBPS/content.opf".into());
-    }
-    if !names.contains("OEBPS/nav.xhtml") {
-        return Err("缺少 OEBPS/nav.xhtml".into());
-    }
-    let mut opf_text = String::new();
-    let mut nav_text = String::new();
-    let img_re = Regex::new(r#"\.\./images/([^"' )>]+)"#).unwrap();
-    for (name, buf) in &texts {
-        let text = std::str::from_utf8(buf).map_err(|_| format!("{name} 不是有效 UTF-8"))?;
-        if text.contains('\0') {
-            return Err(format!("{name} 含有 NUL 字符"));
-        }
-        if name == "mimetype" && text != "application/epub+zip" {
-            return Err("mimetype 内容不是 application/epub+zip".into());
-        }
-        if name.ends_with(".xhtml") || name.ends_with(".html") {
-            if !text.contains("<html") || !text.contains("</html>") {
-                return Err(format!("{name} 缺少完整 html 结构"));
-            }
-            for cap in img_re.captures_iter(text) {
-                let target = cap.get(1).map(|m| m.as_str()).unwrap_or("");
-                let target = target.split(['#', '?']).next().unwrap_or(target);
-                if !target.is_empty() && !names.contains(&format!("OEBPS/images/{target}")) {
-                    return Err(format!("{name} 引用的图片缺失：{target}"));
-                }
-            }
-        } else if name.ends_with(".opf") {
-            if !text.contains("<package") || !text.contains("</package>") {
-                return Err("content.opf 缺少完整 package 结构".into());
-            }
-            if name == "OEBPS/content.opf" {
-                opf_text = text.to_string();
-            }
-        } else if name.ends_with(".ncx") && (!text.contains("<ncx") || !text.contains("</ncx>")) {
-            return Err(format!("{name} 缺少完整 ncx 结构"));
-        }
-    }
-    if let Some((_, buf)) = texts.iter().find(|(name, _)| name == "OEBPS/nav.xhtml") {
-        nav_text = std::str::from_utf8(buf)
-            .map_err(|_| "OEBPS/nav.xhtml 不是有效 UTF-8".to_string())?
-            .to_string();
-    }
-    if nav_text.is_empty() || !nav_text.contains("<html") || !nav_text.contains("</html>") {
-        return Err("nav.xhtml 缺少完整 html 结构".into());
-    }
-    let href_re = Regex::new(r#"href="([^"]+)""#).unwrap();
-    for cap in href_re.captures_iter(&opf_text) {
-        let href = cap.get(1).map(|m| m.as_str()).unwrap_or("");
-        let href = href.split('#').next().unwrap_or(href);
-        if href.is_empty() || href.starts_with("http://") || href.starts_with("https://") {
-            continue;
-        }
-        let path = format!("OEBPS/{}", href.trim_start_matches('/'));
-        if !names.contains(&path) {
-            return Err(format!("manifest 引用的文件缺失：{href}"));
-        }
+// A replacement can itself be a valid EPUB. Only compare a digest when
+// the adjacent manifest explicitly names this file. Legacy books and
+// individually renamed EPUBs can still be checked for structural integrity.
+fn verify_export_digest(epub: &Path) -> Result<(), String> {
+    let Some(manifest) = layout::metadata_json(&epub.with_file_name("manifest.json")) else {
+        return Ok(());
+    };
+    if manifest["epub"].as_str() == epub.file_name().and_then(|n| n.to_str())
+        && !layout::digest_matches(epub, &manifest).map_err(|e| e.to_string())?
+    {
+        return Err("成品与导出清单的 SHA-256 不符，请检查文件是否被替换。".into());
     }
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io::Write;
+const MIB: u64 = 1 << 20;
+const TEXT_LIMIT: u64 = 16 * MIB;
+const ENTRY_LIMIT: u64 = 64 * MIB;
+const TOTAL_LIMIT: u64 = 1024 * MIB;
+const DIRECTORY_LIMIT: u64 = 32 * MIB;
 
-    fn build_epub(path: &Path, broken: bool) {
-        let file = fs::File::create(path).unwrap();
-        let mut z = zip::ZipWriter::new(file);
-        let stored = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Stored);
-        let deflated = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Deflated);
-        z.start_file("mimetype", stored).unwrap();
-        z.write_all(b"application/epub+zip").unwrap();
-        z.start_file("META-INF/container.xml", deflated).unwrap();
-        z.write_all(b"<container/>").unwrap();
-        z.start_file("OEBPS/content.opf", deflated).unwrap();
-        z.write_all(br#"<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf"><manifest><item id="nav" href="nav.xhtml"/><item id="ch1" href="text/chapter-0001.xhtml"/><item id="img1" href="images/a.png"/></manifest></package>"#).unwrap();
-        z.start_file("OEBPS/nav.xhtml", deflated).unwrap();
-        z.write_all(br#"<html><body><nav><ol><li><a href="text/chapter-0001.xhtml">1</a></li></ol></nav></body></html>"#).unwrap();
-        z.start_file("OEBPS/text/chapter-0001.xhtml", deflated)
-            .unwrap();
-        z.write_all(br#"<html><body><p>hi</p><img src="../images/a.png"/></body></html>"#)
-            .unwrap();
-        if !broken {
-            z.start_file("OEBPS/images/a.png", deflated).unwrap();
-            z.write_all(b"not-a-real-png").unwrap();
+// ZipArchive builds an in-memory index before len() is available. Worker files
+// fit in classic ZIP; check its fixed-size end record plus optional comment first.
+fn directory_count(file: &mut fs::File) -> Result<usize, String> {
+    let len = file.metadata().map_err(|e| e.to_string())?.len();
+    if len > TOTAL_LIMIT + 2 * DIRECTORY_LIMIT {
+        return Err("ZIP 文件超过大小限制".into());
+    }
+    let mut tail = vec![0; len.min(22 + u16::MAX as u64) as usize];
+    file.seek(SeekFrom::End(-(tail.len() as i64)))
+        .and_then(|_| file.read_exact(&mut tail))
+        .map_err(|e| format!("ZIP 目录读取失败：{e}"))?;
+    let offset = tail
+        .windows(22)
+        .rposition(|w| w.starts_with(b"PK\x05\x06"))
+        .ok_or("ZIP 缺少目录结束记录")?;
+    let end = &tail[offset..];
+    let count = u16::from_le_bytes([end[10], end[11]]) as usize;
+    let size = u32::from_le_bytes(end[12..16].try_into().unwrap()) as u64;
+    let start = u32::from_le_bytes(end[16..20].try_into().unwrap()) as u64;
+    let comment = u16::from_le_bytes([end[20], end[21]]) as usize;
+    if count > 50_000
+        || (offset >= 20 && tail[offset - 20..offset].starts_with(b"PK\x06\x07"))
+        || size > DIRECTORY_LIMIT
+        || end.len() != 22 + comment
+        || start + size + end.len() as u64 != len
+    {
+        return Err("ZIP 目录异常或超过限制".into());
+    }
+    Ok(count)
+}
+
+fn check_image(bytes: &[u8], format: ImageFormat) -> Result<(), String> {
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(32768);
+    limits.max_image_height = Some(32768);
+    limits.max_alloc = Some(256 * MIB);
+    let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
+    reader.limits(limits);
+    reader
+        .decode()
+        .map_err(|e| format!("图片损坏或超过解码限制：{e}"))?;
+    Ok(())
+}
+
+fn read_entry(reader: impl Read, size: u64, limit: u64) -> Result<Vec<u8>, String> {
+    if size > limit {
+        return Err("超过解压大小限制".into());
+    }
+    let mut data = Vec::new();
+    reader
+        .take(size + 1)
+        .read_to_end(&mut data)
+        .map_err(|e| format!("解压失败：{e}"))?;
+    if data.len() as u64 != size {
+        return Err("实际解压大小与声明不符".into());
+    }
+    Ok(data)
+}
+
+pub fn verify_epub(path: &Path) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    if !plain_directory(parent)
+        || !fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && layout::plain(&m))
+    {
+        return Err("无法打开 EPUB 或路径包含重解析点".into());
+    }
+    let mut file = fs::File::open(path).map_err(|e| format!("无法打开：{e}"))?;
+    let count = directory_count(&mut file)?;
+    let mut zip = zip::ZipArchive::new(file).map_err(|e| format!("ZIP 结构损坏：{e}"))?;
+    if zip.len() != count {
+        return Err("ZIP 条目重复或数量不符".into());
+    }
+    let mut budget = TOTAL_LIMIT;
+    let mut book = Publication::default();
+    for i in 0..zip.len() {
+        let entry = zip.by_index(i).map_err(|e| format!("ZIP 条目损坏：{e}"))?;
+        let name = entry.name().to_owned();
+        if i == 0
+            && (name != "mimetype"
+                || entry.header_start() != 0
+                || entry.compression() != zip::CompressionMethod::Stored)
+        {
+            return Err("首个 ZIP 条目必须是未压缩的 mimetype".into());
         }
-        z.finish().unwrap();
+        if name.len() > 1024
+            || name.contains(['\\', ':', '\0'])
+            || name
+                .trim_end_matches('/')
+                .split('/')
+                .any(|part| matches!(part, "" | "." | ".."))
+            || entry.is_symlink()
+        {
+            return Err(format!("ZIP 条目路径异常：{name}"));
+        }
+        if entry.is_dir() {
+            continue;
+        }
+        let size = entry.size();
+        budget = budget.checked_sub(size).ok_or("超过 EPUB 总解压大小限制")?;
+        let ext = name
+            .rsplit('.')
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let text = matches!(
+            ext.as_str(),
+            "html" | "xhtml" | "opf" | "ncx" | "xml" | "css" | "svg"
+        ) || name == "mimetype";
+        let bytes = read_entry(entry, size, if text { TEXT_LIMIT } else { ENTRY_LIMIT })
+            .map_err(|e| format!("{name}：{e}"))?;
+        if text {
+            let content =
+                std::str::from_utf8(&bytes).map_err(|_| format!("{name} 不是有效 UTF-8"))?;
+            if content.contains('\0') {
+                return Err(format!("{name} 含有 NUL 字符"));
+            }
+            if name == "mimetype" {
+                if content != "application/epub+zip" {
+                    return Err("mimetype 内容错误".into());
+                }
+            } else if ext != "css" {
+                book.parse(&name, &ext, content)
+                    .map_err(|e| format!("{name}：{e}"))?;
+            }
+        } else if let Some(format) = ImageFormat::from_extension(&ext).filter(|f| {
+            matches!(
+                f,
+                ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::Gif | ImageFormat::WebP
+            )
+        }) {
+            check_image(&bytes, format).map_err(|e| format!("{name}：{e}"))?;
+            book.images.insert(name.clone(), format.to_mime_type());
+        }
+        book.files.insert(name);
     }
-
-    #[test]
-    fn valid_epub_passes_and_missing_image_fails() {
-        let root = std::env::temp_dir().join(format!("weread-verify-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        let book = root.join("示例书-42");
-        fs::create_dir_all(&book).unwrap();
-        build_epub(&book.join("示例书 - full.epub"), false);
-        assert!(verify_epub(&book.join("示例书 - full.epub")).is_ok());
-        let summary = verify_export_tree(&root);
-        assert_eq!(summary.ok, 1, "{:?}", summary.failed);
-        assert!(summary.failed.is_empty());
-
-        let bad = root.join("坏书-43");
-        fs::create_dir_all(&bad).unwrap();
-        build_epub(&bad.join("坏书 - full.epub"), true);
-        let err = verify_epub(&bad.join("坏书 - full.epub")).unwrap_err();
-        assert!(err.contains("图片缺失"), "{err}");
-        let _ = fs::remove_dir_all(&root);
-    }
+    book.validate()
 }

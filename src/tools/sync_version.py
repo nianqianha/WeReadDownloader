@@ -1,17 +1,10 @@
-# -*- coding: utf-8 -*-
-"""发版前同步版本号：把 src/weread/version.py 的 APP_VERSION 写进安装脚本与 Rust worker crate。
+"""Sync APP_VERSION to Inno Setup and both Cargo manifests and lockfiles.
 
-过去版本号写在两处——代码里（没有）和 packaging/installer/WeReadDesktop.iss 的
-#define MyAppVersion——容易只改一处而打架。本脚本让 version.py 成为单一事实源：
-改了 version.py 后跑一次 `python src/tools/sync_version.py`，ISS 自动同步，
-打包出的 Setup.exe 版本号就和运行时看到的一致。
-
-用法：
-    python src/tools/sync_version.py
-退出码非 0 表示未同步（文件缺失或值已一致但解析失败）。
+Run with --check to report drift without modifying any files.
 """
 from __future__ import annotations
 
+import argparse
 import re
 import sys
 from pathlib import Path
@@ -22,51 +15,71 @@ ISS_FILE = ROOT / "packaging" / "installer" / "WeReadDesktop.iss"
 CARGO_FILE = ROOT / "src" / "rust-worker" / "Cargo.toml"
 GUI_CARGO_FILE = ROOT / "src" / "rust-gui" / "Cargo.toml"
 
-_VERSION_RE = re.compile(r'APP_VERSION\s*=\s*["\']([^"\']+)["\']')
-_ISS_DEFINE_RE = re.compile(r'(#define\s+MyAppVersion\s+)"[^"]*"')
-_CARGO_VERSION_RE = re.compile(r'(?m)^(version\s*=\s*)"[^"]*"')
+_VERSION_RE = re.compile(r'''(?m)^APP_VERSION[ \t]*=[ \t]*(["'])(\d+\.\d+\.\d+)\1[ \t]*(?:#.*)?\r?$''')
+_ISS_DEFINE_RE = re.compile(r'(?m)^([ \t]*#define[ \t]+MyAppVersion[ \t]+)"[^"\r\n]*"')
+_CARGO_VERSION_RE = re.compile(r'(?m)^([ \t]*version[ \t]*=[ \t]*)"[^"\r\n]*"')
+_SECTION = re.compile(r'(?m)^[ \t]*(\[[^\r\n#]*?\])[ \t]*(?:#.*)?\r?$')
 
 
-def read_app_version() -> str | None:
-    text = VERSION_FILE.read_text(encoding="utf-8")
-    match = _VERSION_RE.search(text)
-    return match.group(1) if match else None
+def read_app_version() -> str:
+    matches = _VERSION_RE.findall(VERSION_FILE.read_text(encoding="utf-8-sig"))
+    if len(matches) != 1:
+        raise ValueError(f"expected one APP_VERSION (x.y.z) in {VERSION_FILE}")
+    return matches[0][1]
 
 
-def sync() -> int:
-    version = read_app_version()
-    if not version:
-        print(f"[sync_version] 无法从 {VERSION_FILE} 解析 APP_VERSION", file=sys.stderr)
+def _root_package(text: str, package: str, locked: bool) -> tuple[int, int]:
+    headers = list(_SECTION.finditer(text))
+    matches = []
+    for i, header in enumerate(headers):
+        if header[1] != ("[[package]]" if locked else "[package]"):
+            continue
+        start = header.end()
+        end = headers[i + 1].start() if i + 1 < len(headers) else len(text)
+        block = text[start:end]
+        if re.search(r'(?m)^[ \t]*name[ \t]*=[ \t]*"' + re.escape(package) + '"', block):
+            if not locked or not re.search(r'(?m)^source\s*=', block):
+                matches.append((start, end))
+    if len(matches) != 1:
+        raise ValueError(f"expected one local package {package}")
+    return matches[0]
+
+
+def sync(check: bool = False) -> int:
+    changes = {}
+    path = VERSION_FILE
+    try:
+        version = read_app_version()
+        targets = [(ISS_FILE, None)]
+        for manifest, package in ((CARGO_FILE, "weread-worker"), (GUI_CARGO_FILE, "weread-desktop")):
+            targets.extend([(manifest, package), (manifest.with_suffix(".lock"), package)])
+        for path, package in targets:
+            text = path.read_bytes().decode("utf-8")
+            start, end = 0, len(text)
+            pattern = _ISS_DEFINE_RE
+            if package:
+                start, end = _root_package(text, package, path.suffix == ".lock")
+                pattern = _CARGO_VERSION_RE
+            matches = list(pattern.finditer(text, start, end))
+            if len(matches) != 1:
+                raise ValueError("expected one version field")
+            m = matches[0]
+            updated = text[:m.end(1)] + f'"{version}"' + text[m.end():]
+            if updated != text:
+                changes[path] = updated
+        for path, updated in changes.items():
+            print(f"[sync_version] {'drift' if check else 'updating'}: {path} -> {version}")
+            if not check:
+                path.write_bytes(updated.encode("utf-8"))
+    except (OSError, ValueError) as exc:
+        print(f"[sync_version] {path}: {exc}", file=sys.stderr)
         return 1
-    if not ISS_FILE.is_file():
-        print(f"[sync_version] 找不到 {ISS_FILE}", file=sys.stderr)
-        return 1
-    iss_text = ISS_FILE.read_text(encoding="utf-8")
-    if not _ISS_DEFINE_RE.search(iss_text):
-        print(f"[sync_version] {ISS_FILE} 里没有 #define MyAppVersion", file=sys.stderr)
-        return 1
-    new_iss = _ISS_DEFINE_RE.sub(lambda m: f'{m.group(1)}"{version}"', iss_text)
-    changed = []
-    if new_iss != iss_text:
-        ISS_FILE.write_text(new_iss, encoding="utf-8")
-        changed.append(f"{ISS_FILE.name} 的 MyAppVersion")
-    for cargo_file, label in ((CARGO_FILE, "src/rust-worker/Cargo.toml"),
-                              (GUI_CARGO_FILE, "src/rust-gui/Cargo.toml")):
-        if cargo_file.is_file():
-            cargo_text = cargo_file.read_text(encoding="utf-8")
-            if not _CARGO_VERSION_RE.search(cargo_text):
-                print(f"[sync_version] {cargo_file} 里没有 version 字段", file=sys.stderr)
-                return 1
-            new_cargo = _CARGO_VERSION_RE.sub(lambda m: f'{m.group(1)}"{version}"', cargo_text, count=1)
-            if new_cargo != cargo_text:
-                cargo_file.write_text(new_cargo, encoding="utf-8")
-                changed.append(f"{label} 的 version")
-    if not changed:
-        print(f"[sync_version] 版本号已是 {version}，无需改动。")
-        return 0
-    print(f"[sync_version] 已同步为 {version}：" + "、".join(changed) + "。")
-    return 0
+    if not changes:
+        print(f"[sync_version] OK {version}")
+    return int(check and bool(changes))
 
 
 if __name__ == "__main__":
-    raise SystemExit(sync())
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check", action="store_true")
+    raise SystemExit(sync(parser.parse_args().check))

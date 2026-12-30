@@ -64,11 +64,8 @@ def _saved_scaling():
     set_widget_scaling(1.5) 是在当前基础上再乘 1.5，比例对比才干净。
     """
     import customtkinter as ctk
-    probe = ctk.CTk()
-    try:
-        return (ctk.ScalingTracker.widget_scaling, ctk.ScalingTracker.window_scaling)
-    finally:
-        probe.destroy()
+    # 手动倍率保存在类上。为此创建并立即销毁窗口会留下图标和主题的定时回调。
+    return ctk.ScalingTracker.widget_scaling, ctk.ScalingTracker.window_scaling
 
 
 def _scroll_height(canvas):

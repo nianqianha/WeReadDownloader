@@ -29,11 +29,25 @@ import tempfile
 import time
 from pathlib import Path
 
+from verify_bundle import COOKIE, GUI, native_component, verify
+
 sys.stdout.reconfigure(encoding="utf-8")
 
 REPO = Path(__file__).resolve().parents[2]
 EXE = REPO / "release-fresh" / "WeReadDesktop" / "WeReadDesktop.exe"
 WIZARD_MARK = "首次运行"
+
+if not EXE.is_file():
+    sys.exit(f"RUNTIME: FAIL -- missing {EXE}")
+data = EXE.read_bytes()
+if native_component(data) == GUI:
+    print("RUNTIME: SKIP -- this legacy wizard check does not apply to Rust GUI")
+    sys.exit(2)
+if COOKIE not in data:
+    sys.exit("RUNTIME: FAIL -- unknown GUI format")
+missing, _ = verify(EXE.parent)
+if missing:
+    sys.exit(f"RUNTIME: FAIL -- missing legacy modules: {missing}")
 
 user32 = ctypes.windll.user32
 EnumWindowsProc = ctypes.WINFUNCTYPE(ctypes.c_bool, wt.HWND, wt.LPARAM)

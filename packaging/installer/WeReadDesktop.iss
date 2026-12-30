@@ -1,27 +1,16 @@
-; ============================================================================
+﻿; ============================================================================
 ;  WeReadDownloader —— Inno Setup 6 安装脚本
 ;
-;  设计要点：
-;   * 1.0.4 起只有「主程序 + 下载组件」两件，且都不给用户选。装一个工具不该被问
-;     "你要装哪些组件"——这两件是一起才跑得起来的整体，问出来只会让人以为能只装
-;     一半。用户明确要求去掉组件选择界面，所以 [Types]/[Components] 整段删除。
-;   * 网页版 1.0.5 起已从仓库删除（代码/构建/测试一并移除）：它长期带病（脚本
-;     语法错误导致整页无响应），维护成本高于价值。安装包里只保留主程序与下载组件。
-;   * 安装后的目录结构让 exe 找到 worker。worker_command() 的查找顺序里第二条
-;     是「exe 同级目录/../WeReadWorker/」，所以 worker 放在 exe 的父级：
-;         {app}\WeReadDesktop\WeReadDesktop.exe   ->  {app}\WeReadWorker\
-;   * 桌面快捷方式默认勾选（[Tasks] 的 checkedonce）。
-;   * 安装完成页提供「立即启动」勾选框（[Run] 的 postinstall）。
+;  GUI 和下载组件按相邻的目录安装。只管理安装日志记录的文件，
+;  保留既有导出、旧运行时中的未知文件和用户自建目录。
+;  卸载器保留 Inno 原生的 unins000.* 供升级合并日志，再复制一份中文名副本供
+;  注册表和开始菜单使用；转换失败时退回原生卸载器。
 ;
 ;  构建（产物只落在项目内，不写桌面）：
 ;     "%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe" packaging\installer\WeReadDesktop.iss
 ; ============================================================================
 
 #define MyAppName "WeReadDownloader"
-; 1.0.1 修掉一个发布级缺陷：1.0.0 的首运行向导是空壳（函数体只剩 pass），
-; 而且因为 weread/ 不是包、相对导入被 except 吞掉，first_run 模块根本没被打进
-; 包。结果是全新安装后程序只报 "Credential file not found" 而没有出路。
-; 1.0.4 删掉组件选择界面与网页版：见文件头设计要点。
 #define MyAppVersion "1.0.13"
 #define MyAppPublisher "Kindle 桌面端项目"
 #define MyUninstallerBase "卸载 WeReadDownloader"
@@ -42,6 +31,7 @@ VersionInfoVersion={#MyAppVersion}
 DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
+AllowNoIcons=yes
 PrivilegesRequired=admin
 PrivilegesRequiredOverridesAllowed=commandline
 ArchitecturesAllowed=x64compatible
@@ -75,22 +65,11 @@ VersionInfoProductVersion={#MyAppVersion}
 [Languages]
 Name: "chinesesimplified"; MessagesFile: "ChineseSimplified.isl"
 
-; 1.0.4：网页版从安装包里彻底移除，[Types]/[Components] 一起删掉。
-; 用户装一个工具不该被问"你要装哪些组件"——主程序和下载组件是一起才跑得起来的
-; 整体，问出来只会让人以为能只装一半。原先 1.0.2 把三个组件做成可勾选是过度设计，
-; 用户明确要求去掉这个界面，所以回到"装就是一个完整可用的程序"。
-; 1.0.5：网页版源码与构建脚本一并删除，release-fresh/ 里也不再有 WeReadWeb。
-
-; 桌面图标任务：默认勾上（checkedonce 是 [Tasks] 里唯一能表达"默认勾选"的 flag，
-; checked 不是合法值）。
 [Tasks]
 Name: "desktopicon"; Description: "创建主程序桌面快捷方式"; GroupDescription: "附加任务:"; \
     Flags: checkedonce
 
 [Files]
-; 主程序。源目录是 release-fresh —— 每次发布前重新构建到那里，而不是复用某个
-; 历史 release-* 目录：之前指向 release-qrlogin，那个目录停留在几轮改动之前，
-; 装出来的程序和仓库里的源码根本不是一回事。
 Source: "..\..\release-fresh\WeReadDesktop\*"; DestDir: "{app}\WeReadDesktop"; \
     Flags: ignoreversion recursesubdirs createallsubdirs
 
@@ -112,11 +91,10 @@ Source: "..\assets\weread-app.ico"; DestDir: "{app}\assets"; \
 Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\THIRD_PARTY_LICENSES.txt"; DestDir: "{app}"; Flags: ignoreversion
 
-; 快捷方式必须显式指定图标。不设 IconFilename 时会沿用 PyInstaller exe 内嵌的
-; 通用图标，桌面上会变成一个很难看的默认图标（已实测踩过：IconLocation 为 ",0"）。
-; 名字直接用 WeReadDownloader，不再叫「图形版（二维码登录）」——那是实现细节，
-; 界面上只有一个程序，两个名字只会让人以为是两个软件。
 [Icons]
+Name: "{group}\{#MyUninstallerBase}"; Filename: "{uninstallexe}"; WorkingDir: "{app}"; \
+    IconFilename: "{app}\assets\weread-app.ico"
+
 Name: "{group}\{#MyAppName}"; Filename: "{app}\WeReadDesktop\WeReadDesktop.exe"; \
     WorkingDir: "{app}\WeReadDesktop"; IconFilename: "{app}\assets\weread-app.ico"
 
@@ -130,102 +108,171 @@ Filename: "{app}\WeReadDesktop\WeReadDesktop.exe"; Description: "立即启动 {#
     Flags: nowait postinstall skipifsilent
 
 [UninstallDelete]
-; 正常卸载已由 [Files] 处理；这里兜底清掉可能残留的空目录。
-; WeReadWeb 那行是历史包袱：1.0.2/1.0.3 装过网页版的机器升级到 1.0.4，安装包里
-; 已经没有这个组件了，不写这行卸载时会留一个空目录，而「卸载完了还留一个文件夹」
-; 会被当成没卸干净。
-Type: filesandordirs; Name: "{app}\WeReadDesktop"
-Type: filesandordirs; Name: "{app}\WeReadWeb"
-Type: filesandordirs; Name: "{app}\WeReadWorker"
-Type: files; Name: "{group}\卸载 {#MyAppName}.lnk"
-Type: dirifempty; Name: "{group}"
-
-[InstallDelete]
-; 1.0.0 把程序装在 {autopf}\WeReadDesktop，1.0.1 起目录名与产品名统一为
-; WeReadDownloader。留着旧目录会让人以为还装着另一个版本，所以升级时清掉它。
-; 只删程序目录，不动 %LOCALAPPDATA%\WeReadDesktop（那是用户的导出与凭证）。
-Type: filesandordirs; Name: "{autopf}\WeReadDesktop"
-; 升级时先清空两个 bundle 目录，再整体复制。Inno 只会覆盖同名文件，旧版本里有、
-; 新版本里没有的文件（实测：旧插件目录残留 .git/199 个文件、tests/__pycache__）
-; 会一直留在用户机器上，越升越多。用户数据不在 {app}，删这两个目录是安全的。
-Type: filesandordirs; Name: "{app}\WeReadDesktop"
-; 不再整目录删除 {app}\WeReadWorker：从 PyInstaller 版升级时，旧 worker 的
-; _internal\VCRUNTIME140.dll 常被进程或杀软占用，fileandordirs 删不掉会退化成
-; MoveFile 改名，再失败就弹「错误代码 5 拒绝访问」中断安装。改为覆盖同名文件，
-; 旧 _internal 交由 ssDone 里的 CleanupLegacyWorkerPayload 尽力清理；删不掉也不
-; 阻塞安装（Rust worker 不依赖这些文件），卸载时由 [UninstallDelete] 兜底全清。
-
+Type: dirifempty; Name: "{app}\WeReadWorker\_internal"
+Type: dirifempty; Name: "{app}\WeReadWorker"
+Type: dirifempty; Name: "{app}\WeReadDesktop"
+Type: dirifempty; Name: "{app}\assets"
+Type: dirifempty; Name: "{app}"
 
 [Code]
-// 从 PyInstaller 版升级到 Rust 版后，旧 worker 会留下 _internal 目录（含
-// VCRUNTIME140.dll 等）。这些文件不参与新程序运行，但残留在用户机器上。
-// 这里尽力删除；任何失败都静默跳过，绝不让清理阻塞安装完成。
-procedure CleanupLegacyWorkerPayload();
+const
+  UninstallAppGuid = '{7C4B2E51-9A3D-4C7B-8E15-6F2A9D4B7C30}';
+  UninstallRegKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\' + UninstallAppGuid + '_is1';
+
+function IsOwnUninstallLog(FileName: String): Boolean;
 var
-  InternalDir: String;
+  Data: AnsiString;
+  Size: Int64;
 begin
-  InternalDir := ExpandConstant('{app}\WeReadWorker\_internal');
-  if DirExists(InternalDir) then
-    DelTree(InternalDir, True, True, True);
+  Result := False;
+  if not FileSize64(FileName, Size) or (Size > 4194304)
+    or not LoadStringFromFile(FileName, Data) then Exit;
+  Result := (Copy(Data, 1, 24) = 'Inno Setup Uninstall Log')
+    and (Copy(Data, 65, 38) = UninstallAppGuid);
 end;
 
-// Inno 默认把卸载程序命名为 unins000.exe；用户反馈卸载时看到 un00 字样。
-// 安装收尾（注册表与文件都写完后）改成可读文件名，并同步注册表/快捷方式。
-// 升级时先删旧的重命名文件，再接管本次新生成的 unins000.*，避免残留。
-procedure RenameUninstaller();
+function ExistingLocalizedPairIsOurs(ExePath: String): Boolean;
 var
-  AppDir, UninsPath, NewExe, NewDat, NewMsg, RegSubKey: String;
+  DatPath: String;
 begin
-  AppDir := ExpandConstant('{app}');
-  UninsPath := ExpandConstant('{uninstallexe}');
-  if UninsPath = '' then
-    UninsPath := AppDir + '\unins000.exe';
-  NewExe := AppDir + '\{#MyUninstallerBase}.exe';
-  NewDat := AppDir + '\{#MyUninstallerBase}.dat';
-  NewMsg := AppDir + '\{#MyUninstallerBase}.msg';
-
-  if CompareText(UninsPath, NewExe) = 0 then
-    Exit;
-
-  if FileExists(NewExe) then
-    DeleteFile(NewExe);
-  if FileExists(NewDat) then
-    DeleteFile(NewDat);
-  if FileExists(NewMsg) then
-    DeleteFile(NewMsg);
-
-  if FileExists(UninsPath) then
-    RenameFile(UninsPath, NewExe);
-  if FileExists(ChangeFileExt(UninsPath, '.dat')) then
-    RenameFile(ChangeFileExt(UninsPath, '.dat'), NewDat);
-  if FileExists(ChangeFileExt(UninsPath, '.msg')) then
-    RenameFile(ChangeFileExt(UninsPath, '.msg'), NewMsg);
-
-  RegSubKey := 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{7C4B2E51-9A3D-4C7B-8E15-6F2A9D4B7C30}_is1';
-  RegWriteStringValue(HKA, RegSubKey, 'UninstallString', '"' + NewExe + '"');
-  RegWriteStringValue(HKA, RegSubKey, 'QuietUninstallString', '"' + NewExe + '" /SILENT');
-
-  if not WizardNoIcons then
+  DatPath := ChangeFileExt(ExePath, '.dat');
+  if not FileExists(ExePath) and not FileExists(DatPath)
+    and not FileExists(ChangeFileExt(ExePath, '.msg')) then
   begin
-    ForceDirectories(ExpandConstant('{group}'));
+    Result := True;
+    Exit;
+  end;
+  // Only replace a Chinese-named copy whose uninstall log is ours. A foreign
+  // file with the same name is left in place and the native name is kept.
+  Result := FileExists(DatPath) and IsOwnUninstallLog(DatPath);
+end;
+
+procedure RemoveUninstallerFiles(ExePath: String);
+begin
+  DeleteFile(ChangeFileExt(ExePath, '.msg'));
+  DeleteFile(ChangeFileExt(ExePath, '.dat'));
+  DeleteFile(ExePath);
+end;
+
+function CopyVerified(Source, Dest: String): Boolean;
+begin
+  Result := CopyFile(Source, Dest, False)
+    and (GetSHA256OfFile(Source) = GetSHA256OfFile(Dest));
+  if not Result then
+    DeleteFile(Dest);
+end;
+
+procedure LocalizeUninstaller();
+var
+  SourceExe, SourceDat, SourceMsg: String;
+  TargetExe, TargetDat, TargetMsg: String;
+  StageExe, StageDat, StageMsg: String;
+  HasMsg: Boolean;
+begin
+  SourceExe := ExpandConstant('{uninstallexe}');
+  if SourceExe = '' then Exit;
+  TargetExe := ExpandConstant('{app}\{#MyUninstallerBase}.exe');
+  if CompareText(SourceExe, TargetExe) = 0 then Exit;
+  SourceDat := ChangeFileExt(SourceExe, '.dat');
+  SourceMsg := ChangeFileExt(SourceExe, '.msg');
+  TargetDat := ChangeFileExt(TargetExe, '.dat');
+  TargetMsg := ChangeFileExt(TargetExe, '.msg');
+  StageExe := ChangeFileExt(TargetExe, '.new.exe');
+  StageDat := ChangeFileExt(StageExe, '.dat');
+  StageMsg := ChangeFileExt(StageExe, '.msg');
+
+  if not FileExists(SourceExe) or not FileExists(SourceDat) then Exit;
+  if not IsOwnUninstallLog(SourceDat) then Exit;
+  if not ExistingLocalizedPairIsOurs(TargetExe) then Exit;
+
+  // Build a complete pair first. The canonical unins000.* files are never
+  // touched, so Inno can keep merging upgrade logs.
+  RemoveUninstallerFiles(StageExe);
+  if not CopyVerified(SourceExe, StageExe) then Exit;
+  if not CopyVerified(SourceDat, StageDat) then
+  begin
+    RemoveUninstallerFiles(StageExe);
+    Exit;
+  end;
+  HasMsg := FileExists(SourceMsg);
+  if HasMsg and not CopyVerified(SourceMsg, StageMsg) then
+  begin
+    RemoveUninstallerFiles(StageExe);
+    Exit;
+  end;
+
+  // Keep a working uninstaller registered while swapping the visible copy.
+  RegWriteStringValue(HKA, UninstallRegKey, 'UninstallString', '"' + SourceExe + '"');
+  RegWriteStringValue(HKA, UninstallRegKey, 'QuietUninstallString', '"' + SourceExe + '" /SILENT');
+  RemoveUninstallerFiles(TargetExe);
+  if not RenameFile(StageDat, TargetDat) then
+  begin
+    RemoveUninstallerFiles(StageExe);
+    Exit;
+  end;
+  if HasMsg and not RenameFile(StageMsg, TargetMsg) then
+  begin
+    DeleteFile(TargetDat);
+    RemoveUninstallerFiles(StageExe);
+    Exit;
+  end;
+  if not RenameFile(StageExe, TargetExe) then
+  begin
+    RemoveUninstallerFiles(TargetExe);
+    RemoveUninstallerFiles(StageExe);
+    Exit;
+  end;
+  if not FileExists(TargetExe) or not FileExists(TargetDat)
+    or (GetSHA256OfFile(TargetExe) <> GetSHA256OfFile(SourceExe))
+    or (GetSHA256OfFile(TargetDat) <> GetSHA256OfFile(SourceDat)) then
+  begin
+    RemoveUninstallerFiles(TargetExe);
+    Exit;
+  end;
+
+  RegWriteStringValue(HKA, UninstallRegKey, 'UninstallString', '"' + TargetExe + '"');
+  RegWriteStringValue(HKA, UninstallRegKey, 'QuietUninstallString', '"' + TargetExe + '" /SILENT');
+  if not WizardNoIcons then
     CreateShellLink(
-      ExpandConstant('{group}\卸载 {#MyAppName}.lnk'),
+      ExpandConstant('{group}\{#MyUninstallerBase}.lnk'),
       '卸载 {#MyAppName}',
-      NewExe,
+      TargetExe,
       '',
-      AppDir,
+      ExpandConstant('{app}'),
       ExpandConstant('{app}\assets\weread-app.ico'),
       0,
       SW_SHOWNORMAL);
-  end;
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssDone then
   begin
-    CleanupLegacyWorkerPayload();
-    RenameUninstaller();
+    RemoveDir(ExpandConstant('{app}\WeReadWorker\_internal'));
+    try
+      LocalizeUninstaller();
+    except
+      Log('Uninstaller kept native name: ' + GetExceptionMessage());
+    end;
+  end;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  RunningExe, CanonicalExe, CanonicalDat: String;
+begin
+  if CurUninstallStep <> usUninstall then Exit;
+  RunningExe := ExpandFileName(ParamStr(0));
+  CanonicalExe := ExpandConstant('{app}\unins000.exe');
+  if CompareText(RunningExe, ExpandFileName(CanonicalExe)) = 0 then Exit;
+  CanonicalDat := ChangeFileExt(CanonicalExe, '.dat');
+  // The localized copy is uninstalling; remove the native pair Inno does not
+  // know about so the directory can be removed completely.
+  if FileExists(CanonicalDat) and IsOwnUninstallLog(CanonicalDat) then
+  begin
+    DeleteFile(ChangeFileExt(CanonicalExe, '.msg'));
+    DeleteFile(CanonicalDat);
+    DeleteFile(CanonicalExe);
   end;
 end;
 

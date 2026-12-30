@@ -86,62 +86,11 @@ fn clean_metadata_text(s: &str, max_chars: usize) -> String {
     }
 }
 
+pub use weread_export_layout::html_unescape;
+
 /// Python html.unescape subset: numeric references + the common named refs.
 fn xml_safe_char(c: char) -> bool {
     c == '\t' || c == '\n' || c == '\r' || (c >= ' ' && c != '\u{7f}')
-}
-
-pub fn html_unescape(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = String::with_capacity(s.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'&' {
-            // Look ahead at most 32 bytes for ';': scanning the whole remaining
-            // tail for every '&' made unterminated runs quadratic.
-            let window_end = (i + 33).min(bytes.len());
-            let end_at = bytes[i + 1..window_end]
-                .iter()
-                .position(|&b| b == b';')
-                .map(|off| i + 1 + off);
-            if let Some(end) = end_at {
-                let ent = &s[i + 1..end];
-                let decoded =
-                    if let Some(hex) = ent.strip_prefix("#x").or_else(|| ent.strip_prefix("#X")) {
-                        u32::from_str_radix(hex, 16)
-                            .ok()
-                            .and_then(char::from_u32)
-                            .filter(|c| xml_safe_char(*c))
-                            .map(|c| c.to_string())
-                    } else if let Some(dec) = ent.strip_prefix('#') {
-                        dec.parse::<u32>()
-                            .ok()
-                            .and_then(char::from_u32)
-                            .filter(|c| xml_safe_char(*c))
-                            .map(|c| c.to_string())
-                    } else {
-                        match ent {
-                            "amp" => Some("&".to_string()),
-                            "lt" => Some("<".to_string()),
-                            "gt" => Some(">".to_string()),
-                            "quot" => Some("\"".to_string()),
-                            "apos" => Some("'".to_string()),
-                            "nbsp" => Some("\u{a0}".to_string()),
-                            _ => None,
-                        }
-                    };
-                if let Some(d) = decoded {
-                    out.push_str(&d);
-                    i = end + 1;
-                    continue;
-                }
-            }
-        }
-        let ch = s[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
 }
 
 fn safe_id_fragment(value: &str) -> String {
@@ -427,6 +376,8 @@ pub fn rewrite_badges(
     let expected_uid = safe_id_fragment(chapter_uid);
     let thoughts_file = xml_escape_attr(thoughts_file);
     let mut placed: HashSet<String> = HashSet::new();
+    let source_id = Regex::new(r#"\s+id="(wrthought-[^"]+)""#).unwrap();
+    let mut seen_ids = HashSet::new();
     let mut missing: Vec<String> = Vec::new();
     let mut out = String::with_capacity(xhtml.len());
     let mut last = 0usize;
@@ -462,19 +413,28 @@ pub fn rewrite_badges(
                 continue;
             }
         };
-        let anchor_clean = count_re.replace_all(full, "").into_owned();
+        let mut anchor_clean = count_re.replace_all(full, "").into_owned();
+        // One underline may span multiple fragments. Preserve their text and
+        // distinct source anchors, but give each range just one return target.
+        if let Some(caps) = source_id.captures(start_tag) {
+            if !seen_ids.insert(caps[1].to_owned()) {
+                anchor_clean.replace_range(caps.get(0).unwrap().range(), "");
+            }
+        }
         if known[idx].quote.is_empty() {
             if let Some(uc) = ul_re.captures(&anchor_clean) {
                 let stripped = tag.replace_all(&uc[1], "").trim().to_string();
                 known[idx].quote = stripped;
             }
         }
-        placed.insert(range_key.clone());
+        out.push_str(&anchor_clean);
+        if !placed.insert(range_key.clone()) {
+            continue;
+        }
         let n = known[idx].items.len().max(1);
         let badge = format!(
             "<span class=\"wr-fn-ref\"><a epub:type=\"noteref\" role=\"doc-noteref\" href=\"{}#wrfn-{}-{}\" id=\"wrbadge-{}-{}\">[{}]</a></span>",
             thoughts_file, safe_uid, range_key, safe_uid, range_key, n);
-        out.push_str(&anchor_clean);
         out.push_str(&badge);
     }
     out.push_str(&xhtml[last..]);
@@ -1027,11 +987,25 @@ pub fn apply_translation_mode(body: &str, mode: &str) -> (String, usize) {
     if drop_idx.is_empty() {
         return (body.to_string(), translated);
     }
+    // The TOC and appendix already refer to these IDs. Keep destinations and
+    // generated badges at the original position when filtering out their text.
+    let anchors = Regex::new(
+        r#"(?s)<a class="wr-fn-mark"[^>]*>.*?</a>|<span class="wr-fn-ref">.*?</span>|<[^>]*?\s(id\s*=\s*(?:"[^"]*"|'[^']*'))[^>]*>"#,
+    ).unwrap();
     let mut out = String::with_capacity(body.len());
     let mut cursor = 0usize;
     for i in drop_idx {
         let (start, end, _) = blocks[i];
         out.push_str(&body[cursor..start]);
+        for anchor in anchors.captures_iter(&body[start..end]) {
+            if let Some(id) = anchor.get(1) {
+                out.push_str("<span ");
+                out.push_str(id.as_str());
+                out.push_str("></span>");
+            } else {
+                out.push_str(&anchor[0]);
+            }
+        }
         cursor = end;
     }
     out.push_str(&body[cursor..]);
@@ -1115,7 +1089,7 @@ pub(crate) fn embedded_subheadings(path: &Path) -> Vec<(String, String)> {
             .collect::<Vec<_>>()
             .join(" ");
         if !plain.is_empty() {
-            out.push((id, plain));
+            out.push((html_unescape(&id), plain));
         }
     }
     out
@@ -1471,9 +1445,13 @@ pub fn write_repacked_epub(
                 // 与本章目录标题相同的 <h3 id> 只是重复标题，不重复入目录
                 if sub_title != label {
                     nav_items.push((
-                        format!("{}#{}", href, anchor),
+                        format!(
+                            "{}#{}",
+                            href,
+                            anchor.replace('%', "%25").replace('#', "%23")
+                        ),
                         sub_title,
-                        (level + 1).min(6),
+                        level.saturating_add(1).min(6),
                     ));
                 }
             }

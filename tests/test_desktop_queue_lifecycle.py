@@ -1,6 +1,7 @@
 """Queue recovery must survive worker and delayed-detail boundaries."""
 import pytest
 
+from dialog_helpers import invoke_dialog_button
 from test_desktop_queue import app, _make_gui, _mock_dialogs, _row, _spy_start
 
 
@@ -74,6 +75,8 @@ def test_detail_completion_preserves_both_queue_resume_entries():
         assert instance.pause_button.cget("text") == "继续队列"
         assert instance.pause_button.cget("state") == "normal"
         assert instance.queue_paused and not instance.queue_running
+        root.deiconify()
+        root.update()
         instance._show_queue()
         pending = list(root.winfo_children())
         resume = []
@@ -85,7 +88,8 @@ def test_detail_completion_preserves_both_queue_resume_entries():
         assert len(resume) == 2
         assert all(button.cget("state") == "normal" for button in resume)
         # Invoke the queue-dialog entry, not the main-window button.
-        next(button for button in resume if button is not instance.pause_button).invoke()
+        button = next(button for button in resume if button is not instance.pause_button)
+        assert invoke_dialog_button(button)
         assert instance.queue_running and not instance.queue_paused
         assert calls[-1][0][0] == "111"
     finally:

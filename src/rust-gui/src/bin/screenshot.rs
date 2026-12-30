@@ -7,7 +7,7 @@
 //!   CARGO_TARGET_DIR=/tmp/wrd-rust-target cargo run --bin screenshot
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use eframe::egui;
 use egui::epaint::{ClippedPrimitive, ImageData, Mesh, Primitive, TextureId};
@@ -15,8 +15,12 @@ use egui::{Pos2, Rect, TexturesDelta, Vec2};
 use image::RgbaImage;
 use weread_desktop_lib::app::{self, Page};
 
-const W: u32 = 1120;
-const H: u32 = 640;
+#[derive(Clone, Copy)]
+struct Size {
+    width: u32,
+    height: u32,
+    scale: f32,
+}
 
 fn main() {
     if let Err(err) = run() {
@@ -28,47 +32,99 @@ fn main() {
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     // 设置页显示 core::output_dir()/log_dir()，用中性目录避免把本机用户名与真实路径带进公开截图。
     std::env::set_var("WEREAD_PRIVATE", r"C:\Users\Public\WeReadDemo");
-    let out_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    let mut out_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .and_then(|p| p.parent())
         .ok_or("找不到仓库根目录")?
         .join("docs")
         .join("screenshots");
+    let mut size = Size {
+        width: 1120,
+        height: 680,
+        scale: 1.0,
+    };
+    let mut all = false;
+    let mut custom = false;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--out-dir" => {
+                out_dir = args.next().ok_or("缺少输出目录")?.into();
+                custom = true;
+            }
+            "--width" => size.width = args.next().ok_or("缺少宽度")?.parse()?,
+            "--height" => size.height = args.next().ok_or("缺少高度")?.parse()?,
+            "--scale" => size.scale = args.next().ok_or("缺少缩放倍数")?.parse()?,
+            "--all" => all = true,
+            _ => return Err(format!("未知参数：{arg}").into()),
+        }
+    }
+    if all && !custom {
+        return Err("--all 需要指定 --out-dir".into());
+    }
+    if !(980..=2560).contains(&size.width)
+        || !(580..=1600).contains(&size.height)
+        || !(1.0..=2.0).contains(&size.scale)
+    {
+        return Err("支持逻辑尺寸 980×580 到 2560×1600，缩放 1 到 2 倍".into());
+    }
     std::fs::create_dir_all(&out_dir)?;
 
-    let specs = [
+    let mut specs = vec![
         (Page::Workshop, "01-workflow.png"),
         (Page::Shelf, "02-shelf.png"),
         (Page::Settings, "03-settings.png"),
     ];
 
+    if all {
+        specs.extend([
+            (Page::Downloads, "04-history.png"),
+            (Page::RunLog, "05-log.png"),
+            (Page::Storage, "06-storage.png"),
+            (Page::Workshop, "signed-out.png"),
+            (Page::Workshop, "queue.png"),
+            (Page::Workshop, "search-error.png"),
+            (Page::Workshop, "long.png"),
+        ]);
+    }
     for (page, name) in specs {
-        let image = render(page)?;
+        let image = render(page, size, name.trim_end_matches(".png"))?;
         let path = out_dir.join(name);
         image.save(&path)?;
-        println!("saved {} ({}x{})", path.display(), W, H);
+        println!(
+            "saved {} ({}x{})",
+            path.display(),
+            image.width(),
+            image.height()
+        );
     }
     Ok(())
 }
 
-fn render(page: Page) -> Result<RgbaImage, Box<dyn std::error::Error>> {
+fn render(page: Page, size: Size, scenario: &str) -> Result<RgbaImage, Box<dyn std::error::Error>> {
     let ctx = egui::Context::default();
     let mut app = app::App::demo_app(&ctx, page);
 
-    // 跑两帧：第一帧让字体图集与纹理写入 textures_delta；第二帧用于截图。
+    app.demo_scenario(scenario);
+    // 给对话框、滚动区域和文字布局留出稳定的帧。
     // 每帧都重新应用纹理增量，确保字体图集在 tessellate 前已就绪。
     let mut textures: HashMap<TextureId, ColorImage> = HashMap::new();
     let mut last_shapes = Vec::new();
     let mut last_ppp = 1.0f32;
-    for _ in 0..2 {
-        let raw = egui::RawInput {
+    for frame in 0..4 {
+        let mut raw = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(
                 Pos2::ZERO,
-                Vec2::new(W as f32, H as f32),
+                Vec2::new(size.width as f32, size.height as f32),
             )),
+            time: Some(f64::from(frame) * 0.25),
             max_texture_side: Some(4096),
             ..Default::default()
         };
+        raw.viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .native_pixels_per_point = Some(size.scale);
         let mut output = ctx.run_ui(raw, |ui| app.paint(ui));
         apply_textures(&mut textures, &output.textures_delta);
         // epaint 要求纹理增量被处理后显式清空，否则 drop 时 panic。
@@ -78,8 +134,25 @@ fn render(page: Page) -> Result<RgbaImage, Box<dyn std::error::Error>> {
     }
 
     let primitives = ctx.tessellate(last_shapes, last_ppp);
-    let mut canvas = Canvas::new(W, H);
-    for prim in primitives {
+    if (last_ppp - size.scale).abs() > 0.001 {
+        return Err("渲染比例不一致".into());
+    }
+    let mut canvas = Canvas::new(
+        (size.width as f32 * last_ppp).round() as u32,
+        (size.height as f32 * last_ppp).round() as u32,
+    );
+    let physical = |r: Rect| Rect::from_min_max(r.min * last_ppp, r.max * last_ppp);
+    for mut prim in primitives {
+        prim.clip_rect = physical(prim.clip_rect);
+        match &mut prim.primitive {
+            Primitive::Mesh(m) => {
+                for v in &mut m.vertices {
+                    v.pos *= last_ppp;
+                }
+            }
+            Primitive::Clear(r) => *r = physical(*r),
+            Primitive::Callback(_) => {}
+        }
         draw_primitive(&mut canvas, &textures, prim);
     }
     Ok(canvas.into_image())
@@ -289,37 +362,13 @@ fn raster_mesh(canvas: &mut Canvas, mesh: &Mesh, tex: &ColorImage, clip_rect: Re
     if mesh.vertices.is_empty() {
         return;
     }
-    // 包围盒裁剪，避免全屏扫描。
-    let min_x = mesh
-        .vertices
-        .iter()
-        .map(|v| v.pos.x)
-        .fold(f32::INFINITY, f32::min);
-    let min_y = mesh
-        .vertices
-        .iter()
-        .map(|v| v.pos.y)
-        .fold(f32::INFINITY, f32::min);
-    let max_x = mesh
-        .vertices
-        .iter()
-        .map(|v| v.pos.x)
-        .fold(f32::NEG_INFINITY, f32::max);
-    let max_y = mesh
-        .vertices
-        .iter()
-        .map(|v| v.pos.y)
-        .fold(f32::NEG_INFINITY, f32::max);
-    let bbox = Rect::from_min_max(Pos2::new(min_x, min_y), Pos2::new(max_x, max_y));
-    let clip = intersect_clip(bbox, clip_rect, canvas);
-    if clip.min_x >= clip.max_x || clip.min_y >= clip.max_y {
-        return;
-    }
-
+    // 按三角形计算像素边界，避免每个字形遍历整块文本的像素。
     for tri in mesh.indices.as_chunks::<3>().0 {
         let a = &mesh.vertices[tri[0] as usize];
         let b = &mesh.vertices[tri[1] as usize];
         let c = &mesh.vertices[tri[2] as usize];
+        let bbox = Rect::from_min_max(a.pos.min(b.pos).min(c.pos), a.pos.max(b.pos).max(c.pos));
+        let clip = intersect_clip(bbox, clip_rect, canvas);
         let area = edge(a.pos, b.pos, c.pos);
         if area.abs() < 1e-9 {
             continue;
@@ -364,7 +413,3 @@ fn raster_mesh(canvas: &mut Canvas, mesh: &Mesh, tex: &ColorImage, clip_rect: Re
 fn edge(a: Pos2, b: Pos2, p: Pos2) -> f32 {
     (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x)
 }
-
-// 确保 Path 被使用（保存路径由 image::save 接收 &Path）。
-#[allow(dead_code)]
-fn _path_marker(_: &Path) {}

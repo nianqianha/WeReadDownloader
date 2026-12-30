@@ -48,3 +48,74 @@ def test_nested_archive_is_scanned(tmp_path):
     assert result.returncode == 1, result.stdout + result.stderr
     assert "REVIEW NEEDED" in result.stdout
     assert "bundle.zip:inner.zip:data.txt" in result.stdout
+
+
+def _synthetic_lua():
+    return (
+        "local function retrieve_sample(field) return field end\n"
+        "local wr_ticket = retrieve_sample('demo')\n"
+        "local wr_wrpa = retrieve_sample('test')\n"
+        "local synthetic_result = compute_sample()\n"
+        "item.wr_skey = synthetic_result\n"
+        "item.wr_vid = synthetic_result\n"
+    )
+
+
+def test_lua_expressions_are_distinguished_from_literals(tmp_path):
+    source = tmp_path / "synthetic.lua"
+    source.write_text(_synthetic_lua(), encoding="utf-8")
+    assert _run(tmp_path).returncode == 0
+    source.rename(tmp_path / "synthetic.txt")
+    result = _run(tmp_path)
+    assert result.returncode == 1
+    assert "4 secret-shaped hits" in result.stdout
+
+
+def test_lua_only_exempts_proven_assignment_spans(tmp_path):
+    source = tmp_path / "other.lua"
+    # Use the same identifier as a literal here and as a variable above.
+    quoted_identifier = '"synthetic_result"'
+    unsafe = (
+        f"item.wr_skey = {quoted_identifier}\n"
+        "local wr_ticket = 'retrieve_sample'\n"
+        "item.wr_vid = 12345678\n"
+        "item.wr_wrpa = unknown_identifier\n"
+        "local wr_ticket = undeclared_fn('demo')\n"
+        "local wr_ticket = retrieve_sample('wr_vid=98765432')\n"
+        "local msg = [[\nitem.wr_vid = synthetic_result\n]]\n"
+        "--[=[\nlocal wr_wrpa = retrieve_sample('test')\n]=]\n"
+        "local wr_skey = retrieve_sample('wrk-" + "A" * 16 + "')\n"
+    )
+    source.write_text(_synthetic_lua() + unsafe, encoding="utf-8")
+    result = _run(tmp_path)
+    assert result.returncode == 1
+    assert "9 secret-shaped hits" in result.stdout
+    assert "98765432" not in result.stdout and "synthetic_result" not in result.stdout
+
+
+def test_lua_fake_declarations_do_not_suppress_hits(tmp_path):
+    source = tmp_path / "declarations.lua"
+    source.write_text(
+        "-- local function fictional_source() end\n"
+        "local wr_ticket = fictional_source()\n"
+        "local text = [=[\nlocal synthetic_result = compute_sample()\n]=]\n"
+        "item.wr_skey = synthetic_result\n"
+        "local direct_literal = 'sample'\n"
+        "item.wr_vid = direct_literal\n",
+        encoding="utf-8",
+    )
+    result = _run(tmp_path)
+    assert result.returncode == 1
+    assert "3 secret-shaped hits" in result.stdout
+
+
+def test_reassigned_lua_variable_is_not_exempt(tmp_path):
+    (tmp_path / "shadow.lua").write_text(
+        "local intermediate_value = read_sample()\n"
+        "intermediate_value = 'example'\n"
+        "entry.wr_skey = intermediate_value\n",
+        encoding="utf-8",
+    )
+    result = _run(tmp_path)
+    assert result.returncode == 1
+    assert "1 secret-shaped hits" in result.stdout

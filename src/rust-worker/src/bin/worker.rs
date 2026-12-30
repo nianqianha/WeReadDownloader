@@ -173,7 +173,7 @@ fn run_main_args(args: &[String], warm_lua: Option<&Lua>) -> i32 {
             ));
             if !summary.failed.is_empty() {
                 return Err(EngErr::Msg(format!(
-                    "{} 个 EPUB 校验失败",
+                    "EPUB 校验发现 {} 项问题",
                     summary.failed.len()
                 )));
             }
@@ -436,6 +436,10 @@ fn print_help() {
 }
 
 fn main() {
+    if std::env::args_os().nth(1).is_some_and(|v| v == "--version") {
+        println!(concat!("WeReadWorker@", env!("CARGO_PKG_VERSION"), ";"));
+        return;
+    }
     let args: Vec<String> = std::env::args().collect();
     if args.iter().skip(1).any(|a| a == "--help" || a == "-h") {
         print_help();

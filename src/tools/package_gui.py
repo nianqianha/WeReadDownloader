@@ -11,98 +11,144 @@ Usage:
 """
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
+
+from sync_version import sync
+from verify_bundle import (GUI, LICENSES, MANIFESTS, PLUGIN, check_version,
+                           checked_stat, manifest_for, native_component, verify)
 
 ROOT = Path(__file__).resolve().parents[2]
 CRATE = ROOT / "src" / "rust-gui"
 
 
-def cargo_target_dir() -> Path:
-    override = os.environ.get("WEREAD_GUI_TARGET_DIR", "").strip()
+def cargo_target_dir(variable: str, name: str, crate: Path) -> Path:
+    override = os.environ.get(variable, "").strip() or os.environ.get("CARGO_TARGET_DIR", "").strip()
     if override:
-        return Path(override)
+        return Path(override).absolute()
     if os.name == "nt":
         base = os.environ.get("LOCALAPPDATA") or os.environ.get("TEMP") or str(Path.home())
-        return Path(base) / "WeReadDesktop-build" / "target"
-    return CRATE / "target"
+        return Path(base) / (name + "-build") / "target"
+    return crate / "target"
 
 
-TARGET_DIR = cargo_target_dir()
+TARGET_DIR = cargo_target_dir("WEREAD_GUI_TARGET_DIR", GUI, CRATE)
 RELEASE_EXE = TARGET_DIR / "release" / "WeReadDesktop.exe"
-DIST = ROOT / "release-fresh" / "WeReadDesktop"
-VERSION_FILE = ROOT / "src" / "weread" / "version.py"
+DIST = ROOT / "release-fresh" / GUI
 
 
-def app_version() -> str:
-    try:
-        text = VERSION_FILE.read_text(encoding="utf-8")
-        m = re.search(r'APP_VERSION\s*=\s*["\']([^"\']+)', text)
-        if m:
-            return m.group(1)
-    except OSError:
-        pass
-    return "0.0.0"
-
-
-def sha256(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
+def cargo_build(crate: Path, target: Path, binary: str) -> None:
+    env = dict(os.environ)
+    cargo = shutil.which("cargo")
+    if not cargo:
+        raise SystemExit("cargo not found on PATH")
+    # LuaJIT and the other native dependencies must agree on their CRT.
+    flags = env.get("CL", "")
+    if os.name == "nt" and not re.search(r"(?i)(?:^|\s)[/-]M[DT]d?(?:\s|$)", flags):
+        env["CL"] = (flags + " /MD").strip()
+    env["CARGO_TARGET_DIR"] = str(target)
+    cmd = [cargo, "build", "--release", "--locked",
+           "--manifest-path", str(crate / "Cargo.toml"), "--bin", binary]
+    if env.get("WEREAD_CARGO_OFFLINE", "").strip().lower() in ("1", "true", "yes"):
+        cmd.append("--offline")
+    subprocess.run(cmd, cwd=str(crate), env=env, check=True)
 
 
 def build() -> None:
-    env = dict(os.environ)
-    cargo = shutil.which("cargo") or shutil.which("cargo.exe")
-    if not cargo:
-        raise SystemExit("cargo not found on PATH")
-    env["CARGO_TARGET_DIR"] = str(TARGET_DIR)
-    if os.name == "nt" and not shutil.which("gcc", path=env.get("PATH", "")):
-        for folder in (r"C:\msys64\usr\bin", r"C:\msys64\mingw64\bin", r"C:\msys64\ucrt64\bin"):
-            if Path(folder, "gcc.exe").is_file():
-                env["PATH"] = folder + os.pathsep + env.get("PATH", "")
-                break
-    cmd = [cargo, "build", "--release", "--locked",
-           "--manifest-path", str(CRATE / "Cargo.toml"),
-           "--bin", "WeReadDesktop"]
-    if os.environ.get("WEREAD_CARGO_OFFLINE", "").strip() in ("1", "true", "yes"):
-        cmd.append("--offline")
-    subprocess.run(cmd, cwd=str(CRATE), env=env, check=True)
+    cargo_build(CRATE, TARGET_DIR, GUI)
+
+
+def check_destination(dist: Path) -> None:
+    if not os.path.lexists(dist):
+        return
+    checked_stat(dist)
+    if not any(dist.iterdir()):
+        return
+    try:
+        missing, _ = verify(dist, previous=True)
+        if missing:
+            raise ValueError(", ".join(missing))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"refusing to replace unrecognized directory {dist}: {exc}") from exc
+
+
+def replace_component(staged: Path, dist: Path) -> None:
+    check_destination(dist)
+    if not dist.exists():
+        staged.rename(dist)
+        return
+    # Keep the old tree outside the staging context so a failed rollback
+    # cannot delete the only remaining copy.
+    backup = Path(tempfile.mkdtemp(prefix=".previous-", dir=dist.parent))
+    previous = backup / dist.name
+    try:
+        dist.rename(previous)
+        try:
+            check_destination(previous)
+            staged.rename(dist)
+        except BaseException:
+            if os.path.lexists(dist):
+                raise RuntimeError(f"destination occupied, previous build retained at {previous}")
+            previous.rename(dist)
+            raise
+        shutil.rmtree(previous)
+    finally:
+        if not previous.exists():
+            backup.rmdir()
+
+
+def package_component(exe: Path, dist: Path, plugin: Path | None = None) -> None:
+    name = dist.name
+    checked_stat(exe.parent)
+    checked_stat(exe)
+    data = exe.read_bytes()
+    if native_component(data) != name:
+        raise ValueError(f"invalid native binary: {exe}")
+    check_version(name, data)
+    dist.parent.mkdir(exist_ok=True)
+    checked_stat(dist.parent)
+    check_destination(dist)
+    for source in (exe, plugin):
+        if source is None:
+            continue
+        resolved = source.resolve(strict=True)
+        if resolved.is_relative_to(dist.resolve()) or dist.parent.resolve().is_relative_to(resolved):
+            raise ValueError(f"source overlaps output: {source}")
+
+    with tempfile.TemporaryDirectory(prefix=".package-", dir=dist.parent) as scratch:
+        staged = Path(scratch) / name
+        staged.mkdir()
+        target = staged / (name + ".exe")
+        target.write_bytes(data)
+        if plugin is not None:
+            shutil.copytree(plugin, staged / PLUGIN)
+            for filename in LICENSES:
+                checked_stat(ROOT / filename)
+                shutil.copy2(ROOT / filename, staged / filename)
+        manifest = manifest_for(staged, name, data, packaging=True)
+        (staged / MANIFESTS[name][0]).write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+        missing, _ = verify(staged)
+        if missing:
+            raise ValueError("inconsistent staged files: " + ", ".join(missing))
+        subprocess.run([sys.executable, "-B", str(Path(__file__).with_name("verify_no_credentials.py")),
+                        str(staged)], check=True)
+        replace_component(staged, dist)
+    print(f"Packaged {name} {manifest['version']} ({len(manifest['files'])} files)")
 
 
 def main() -> int:
-    skip_build = "--skip-build" in sys.argv[1:]
-    if not skip_build:
+    if sync(check=True):
+        return 1
+    if "--skip-build" not in sys.argv[1:]:
         build()
-    exe_name = "WeReadDesktop.exe" if os.name == "nt" else "WeReadDesktop"
-    release_exe = TARGET_DIR / "release" / exe_name
-    if not release_exe.is_file():
-        raise SystemExit(f"release binary missing: {release_exe} (run without --skip-build)")
-    if DIST.exists():
-        shutil.rmtree(DIST)
-    DIST.mkdir(parents=True)
-    target_exe = DIST / exe_name
-    shutil.copy2(release_exe, target_exe)
-    manifest = {
-        "product": "WeReadDownloader",
-        "component": "WeReadDesktop (Rust GUI)",
-        "version": app_version(),
-        "executable": exe_name,
-        "sha256": sha256(target_exe),
-        "size": target_exe.stat().st_size,
-    }
-    (DIST / "gui-manifest.json").write_text(
-        json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
-    print(f"[package_gui] {DIST}")
-    print(json.dumps(manifest, ensure_ascii=False))
+    package_component(RELEASE_EXE, DIST)
     return 0
 
 

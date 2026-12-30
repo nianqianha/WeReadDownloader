@@ -18,6 +18,8 @@ from pathlib import Path
 from unittest.mock import patch
 import sys
 
+from dialog_helpers import invoke_dialog_button
+
 # The program modules live in src/weread/ and import each other by bare name.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src" / "weread"))
 SCRIPT = (Path(__file__).resolve().parent.parent / "src" / "weread" / "desktop_app.py")
@@ -304,18 +306,23 @@ def test_real_scope_dialog_can_choose_and_cancel_without_clearing_files():
         _write_credentials()
         original = _CRED.read_bytes()
         for label, expected in (("仅退出会话", "session"), ("彻底清除", "all"), ("取消", None)):
-            def select():
-                pending = list(root.winfo_children())
+            clicked = []
+
+            def wait_for_click(dialog):
+                # CTk pumps events during construction. Find the button only once built.
+                pending = [dialog]
                 while pending:
                     widget = pending.pop()
                     if isinstance(widget, app.ctk.CTkButton) and widget.cget("text") == label:
-                        widget.invoke()
+                        if invoke_dialog_button(widget):
+                            clicked.append(label)
                         return
                     pending.extend(widget.winfo_children())
-                raise AssertionError("scope button missing: " + label)
-            root.after(100, select)
-            answer = app.DesktopApp._ask_choice(instance, "scope", "synthetic",
-                [("仅退出会话", "session"), ("彻底清除", "all")])
+
+            with patch.object(app.ctk.CTkToplevel, "wait_window", wait_for_click):
+                answer = app.DesktopApp._ask_choice(instance, "scope", "synthetic",
+                    [("仅退出会话", "session"), ("彻底清除", "all")])
+            assert clicked == [label], "scope button not activated: " + label
             assert answer == expected
             assert instance._modal_depth == 0
             assert _CRED.read_bytes() == original

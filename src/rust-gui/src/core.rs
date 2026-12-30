@@ -240,8 +240,7 @@ const ERRORS_ZH: &[(&str, &str)] = &[
     ),
 ];
 
-pub const FALLBACK_ZH: &str =
-    "操作没有完成。已有进度已保留；点击“查看技术日志”可查看详细原因和章节编号。";
+pub const FALLBACK_ZH: &str = "操作未完成。请查看技术日志，确认原因后再试。";
 
 fn secret_patterns() -> &'static Vec<Regex> {
     static PATTERNS: OnceLock<Vec<Regex>> = OnceLock::new();
@@ -398,6 +397,11 @@ pub fn book_detail_lines(data: &Map<String, Value>) -> Vec<String> {
 }
 
 pub fn friendly_error(text: &str) -> String {
+    for prefix in ["WorkerExit ", "WorkerProtocol "] {
+        if let Some(reason) = text.strip_prefix(prefix) {
+            return clean_field(&redact_secrets(reason), 300);
+        }
+    }
     for (needle, message) in ERRORS_ZH {
         if text.contains(needle) {
             return (*message).to_string();
@@ -542,24 +546,12 @@ pub fn load_ui_prefs_from(path: &Path) -> Map<String, Value> {
     }
 }
 
-pub fn save_ui_prefs(prefs: &Map<String, Value>) {
-    save_ui_prefs_to(&prefs_path(), prefs);
+pub fn save_ui_prefs_to(path: &Path, prefs: &Map<String, Value>) -> std::io::Result<()> {
+    let data = serde_json::to_vec_pretty(prefs).map_err(std::io::Error::other)?;
+    write_private_atomic(path, &data)
 }
 
-pub fn save_ui_prefs_to(path: &Path, prefs: &Map<String, Value>) {
-    let _ = save_ui_prefs_result(path, prefs);
-}
-
-fn save_ui_prefs_result(path: &Path, prefs: &Map<String, Value>) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let temp = path.with_extension("json.part");
-    let text = serde_json::to_string_pretty(&Value::Object(prefs.clone()))
-        .map_err(std::io::Error::other)?;
-    fs::write(&temp, text)?;
-    fs::rename(&temp, path)
-}
+pub(crate) use weread_export_layout::access::write_private_atomic;
 
 // ----------------------------------------------------------------- worker resolution
 
@@ -602,6 +594,10 @@ pub fn worker_command_from(
     } else {
         exe_dir.join("WeReadWorker")
     };
+    let dir_meta = fs::symlink_metadata(&worker_dir).ok()?;
+    if !dir_meta.is_dir() || is_reparse_or_symlink(&dir_meta) {
+        return None;
+    }
     let candidate = worker_dir.join(WORKER_NAME);
     let meta = fs::symlink_metadata(&candidate).ok()?;
     if !meta.file_type().is_file() || is_reparse_or_symlink(&meta) {
@@ -687,6 +683,10 @@ mod tests {
         assert!(friendly_error("426 Client Error: Upgrade Required").contains("访问频率限制"));
         assert!(friendly_error("empty body despite catalog wordCount=10").contains("空正文"));
         assert_eq!(friendly_error("something else"), FALLBACK_ZH);
+        assert_eq!(
+            friendly_error("WorkerExit 下载组件退出，退出码 23。"),
+            "下载组件退出，退出码 23。"
+        );
     }
 
     #[test]
@@ -713,7 +713,15 @@ mod tests {
         let mut prefs = Map::new();
         prefs.insert("annotation_mode".into(), Value::String("注释和想法".into()));
         prefs.insert("open_output_when_done".into(), Value::Bool(true));
-        save_ui_prefs_to(&path, &prefs);
+        save_ui_prefs_to(&path, &prefs).unwrap();
+        let old_tmp = path.with_extension("json.part");
+        fs::write(&old_tmp, "keep").unwrap();
+        save_ui_prefs_to(&path, &prefs).unwrap();
+        assert_eq!(fs::read_to_string(&old_tmp).unwrap(), "keep");
+        let occupied = path.with_extension(format!("json.{}.tmp", std::process::id()));
+        fs::write(&occupied, "foreign").unwrap();
+        assert!(save_ui_prefs_to(&path, &Map::new()).is_err());
+        assert_eq!(fs::read_to_string(occupied).unwrap(), "foreign");
         let loaded = load_ui_prefs_from(&path);
         assert_eq!(loaded.get("annotation_mode").unwrap(), "注释和想法");
         assert_eq!(loaded.get("open_output_when_done").unwrap(), true);
@@ -755,6 +763,21 @@ mod tests {
         let cmd = worker_command_from(&gui, None, &args).unwrap();
         assert_eq!(cmd[0], worker.to_string_lossy());
         assert_eq!(cmd[1], "--serve");
+        #[cfg(windows)]
+        {
+            let moved = root.join("external");
+            fs::rename(&worker_dir, &moved).unwrap();
+            let junction = std::process::Command::new("cmd.exe")
+                .args(["/d", "/c", "mklink", "/J"])
+                .arg(&worker_dir)
+                .arg(&moved)
+                .output()
+                .unwrap();
+            assert!(junction.status.success());
+            assert!(worker_command_from(&gui, None, &args).is_none());
+            fs::remove_dir(&worker_dir).unwrap();
+            assert!(moved.join(WORKER_NAME).is_file());
+        }
         let _ = fs::remove_dir_all(&root);
     }
 

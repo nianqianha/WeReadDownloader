@@ -3,7 +3,6 @@
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -129,43 +128,12 @@ pub fn load_session_payload(path: Option<&Path>) -> Value {
 
 pub fn save_session_payload(payload: &Value, path: Option<&Path>) -> Result<(), String> {
     let target = path.map(PathBuf::from).unwrap_or_else(cookie_state_path);
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
     let raw = serde_json::to_vec_pretty(payload).map_err(|e| e.to_string())?;
     let stored = dpapi::seal(&raw)?;
     static SAVE_LOCK: Mutex<()> = Mutex::new(());
     let _guard = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let temp = target.with_extension(format!("json.{}.{}.tmp", std::process::id(), nanos));
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut temp_file = options.open(&temp).map_err(|e| e.to_string())?;
-    if !crate::util::restrict_acl(&temp, false) {
-        let _ = fs::remove_file(&temp);
-        return Err("could not restrict credential temp-file permissions".to_string());
-    }
-    temp_file.write_all(&stored).map_err(|e| e.to_string())?;
-    temp_file.flush().map_err(|e| e.to_string())?;
-    drop(temp_file);
-    fs::rename(&temp, &target).map_err(|e| e.to_string())?;
-    if !crate::util::restrict_acl(&target, false) {
-        return Err("could not restrict credential file permissions".to_string());
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&target, fs::Permissions::from_mode(0o600));
-    }
-    Ok(())
+    weread_export_layout::access::write_private_atomic(&target, &stored)
+        .map_err(|e| format!("Could not save session: {e}"))
 }
 
 #[derive(Clone, Debug, PartialEq)]

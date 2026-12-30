@@ -3,6 +3,554 @@ use crate::images::{drop_unresolved_images, normalize_like_lxml, rewrite_images}
 use crate::util::{body_fragment, safe_name};
 use std::collections::HashMap;
 
+mod export_safety {
+    use crate::engine::{
+        checkpoint_compatible, discover_checkpoint_files, resolve_export_workspace,
+    };
+    use crate::export::paths::{package_manifest, workspace_state};
+    use serde_json::json;
+    use std::fs;
+    use std::path::Path;
+
+    fn prepare_workspace(
+        work: &Path,
+        package: &Path,
+        id: &str,
+    ) -> crate::error::EResult<(crate::export::paths::Checkpoint, crate::engine::ExportLock)> {
+        crate::export::paths::prepare_workspace(
+            work,
+            package,
+            id,
+            &json!({"version":1,"book_id":id,"chapter_uids":["61"],"total":1,"completed":0}),
+        )
+    }
+    fn fixture(test: impl FnOnce(&Path)) {
+        let root = std::env::temp_dir().join(format!(
+            "worker-paths-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&root).unwrap();
+        test(&root);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    const STATE: &str = r#"{"book_id":"42","want_thoughts":true,"want_underlines":false}"#;
+    const MANIFEST: &str = r#"{"version":1,"book_id":"42","chapters":[],"review_file":"reviews.jsonl","epub":"book.epub"}"#;
+
+    #[test]
+    fn first_workspace_and_interrupted_atomic_writes_are_retryable() {
+        fixture(|root| {
+            let work = root.join("Title-42.work");
+            let package = root.join("Title-42");
+            drop(prepare_workspace(&work, &package, "42").unwrap());
+            let state = workspace_state(&work, "42").unwrap().unwrap().state;
+            assert_eq!(state["completed"], 0);
+            fs::create_dir(work.join("appendix-bodies")).unwrap();
+            for name in [
+                ".export.lock.tmp-12-34-0",
+                "appendix-bodies/.chapter-61.body.tmp-12-34-1",
+            ] {
+                fs::write(work.join(name), "partial").unwrap();
+            }
+            drop(prepare_workspace(&work, &package, "42").unwrap());
+            for name in [
+                "appendix-bodies/.chapter-62.body.tmp-12-34-1",
+                "appendix-bodies/.chapter-61.body.tmp-1-a-2",
+                ".export.lock.tmp-12-3",
+                "export.lock",
+            ] {
+                let path = work.join(name);
+                fs::write(&path, "partial").unwrap();
+                assert!(prepare_workspace(&work, &package, "42").is_err());
+                assert_eq!(fs::read_to_string(&path).unwrap(), "partial");
+                fs::remove_file(path).unwrap();
+            }
+            let existing = work.join("export.lock");
+            fs::write(&existing, "other").unwrap();
+            let temp = work.join(".export.lock.tmp-1-2-3");
+            fs::write(&temp, "ours").unwrap();
+            assert!(crate::util::publish_new(&temp, &existing).is_err());
+            assert_eq!(fs::read_to_string(existing).unwrap(), "other");
+        });
+    }
+
+    #[test]
+    fn retry_checks_epub_content_and_pending_replacement() {
+        fixture(|root| {
+            use crate::export::paths::{file_digest, stage_replacement};
+            let book = root.join("Book");
+            fs::create_dir(&book).unwrap();
+            let path = book.join("book.epub");
+            let mut m: serde_json::Value = serde_json::from_str(MANIFEST).unwrap();
+            m["epub_size"] = json!(24);
+            fs::write(book.join("manifest.json"), m.to_string()).unwrap();
+            for bad in [
+                &b"personal document 123456"[..],
+                b"PK\x03\x041234567890123456789",
+            ] {
+                fs::write(&path, bad).unwrap();
+                assert!(package_manifest(&book, "42").is_err());
+                assert_eq!(fs::read(&path).unwrap(), bad);
+            }
+            fs::write(&path, b"PK\x03\x0412345678901234567890").unwrap();
+            let old = package_manifest(&book, "42").unwrap().unwrap();
+            let temp = root.join("new");
+            fs::write(&temp, b"PK\x03\x0412345678901234567890extra").unwrap();
+            let mut next = old.clone();
+            next["epub_size"] = json!(29);
+            next["epub_sha256"] = json!(file_digest(&temp).unwrap());
+            stage_replacement(&book, &old, &next).unwrap();
+            assert!(package_manifest(&book, "42").is_ok());
+            fs::rename(temp, &path).unwrap();
+            let interrupted = package_manifest(&book, "42").unwrap().unwrap();
+            stage_replacement(&book, &interrupted, &next).unwrap();
+            assert!(package_manifest(&book, "42").is_ok());
+            fs::write(&path, b"PK\x03\x0412345678901234567890other").unwrap();
+            assert!(package_manifest(&book, "42").is_err());
+        });
+    }
+
+    #[test]
+    fn downloaded_images_are_published_after_identity_and_never_overwrite() {
+        use crate::export::assets::{save_downloads, Downloads};
+        fixture(|root| {
+            let work = root.join("first.work");
+            drop(prepare_workspace(&work, &root.join("first"), "42").unwrap());
+            fs::create_dir(work.join("images")).unwrap();
+            let state_path = work.join("state.json");
+            let mut state = workspace_state(&work, "42").unwrap().unwrap().state;
+            let mut imgs = crate::images::ImageState::new(&work, &work.join("dead-images.json"));
+            let stage = Downloads::begin(&work, &mut imgs).unwrap();
+            let name = "61-book.png";
+            let data = b"\x89PNG\r\n\x1a\nbook";
+            let private = imgs.root.join("images").join(name);
+            fs::write(&private, data).unwrap();
+            assert!(workspace_state(&work, "42").is_ok());
+            imgs.digests
+                .insert(crate::appendix::sha256_hex(data), name.into());
+            save_downloads(&imgs, &mut state, &state_path).unwrap();
+            assert!(!private.exists());
+            assert_eq!(workspace_state(&work, "42").unwrap().unwrap().state, state);
+            fs::write(&private, data).unwrap();
+            let dest = work.join("images").join(name);
+            fs::write(&dest, "personal").unwrap();
+            assert!(save_downloads(&imgs, &mut state, &state_path).is_err());
+            assert!(workspace_state(&work, "42").is_err());
+            drop(stage);
+            assert_eq!(fs::read(&private).unwrap(), data);
+            assert_eq!(fs::read(&dest).unwrap(), b"personal");
+        });
+    }
+
+    #[test]
+    fn legacy_images_require_actual_references_and_packaging_is_isolated() {
+        use crate::export::{assets::Assets, layout};
+        fixture(|root| {
+            let work = root.join("old.work");
+            let images = work.join("images");
+            fs::create_dir_all(&images).unwrap();
+            fs::write(work.join("state.json"), STATE).unwrap();
+            fs::write(work.join("chapter-00001.json"), r#"{"chapter_uid":"61"}"#).unwrap();
+            let body = work.join("chapter-00001.body");
+            fs::write(&body,r#"<img alt="illustration" src='../images/61-book.png'/>../images/61-photo.png<img data-src="../images/61-photo.png"/>"#).unwrap();
+            fs::write(images.join("61-book.png"), b"\x89PNG\r\n\x1a\nbook").unwrap();
+            let state = workspace_state(&work, "42").unwrap().unwrap().state;
+            fs::write(work.join("state.json"), state.to_string()).unwrap();
+            assert!(workspace_state(&work, "42").is_ok());
+            let unknown = images.join("61-photo.png");
+            fs::write(&unknown, b"\x89PNG\r\n\x1a\npersonal").unwrap();
+            let badge = images.join("note-badge.png");
+            fs::write(&badge, b"personal").unwrap();
+            for data in [serde_json::from_str(STATE).unwrap(), state.clone()] {
+                let rules = layout::Workspace::read(&work, &data).unwrap();
+                assert!(rules.allows(&work, "images", "61-book.png"));
+                assert!(!rules.allows(&work, "images", "61-photo.png"));
+                assert!(!rules.allows(&work, "images", "note-badge.png"));
+            }
+            assert!(prepare_workspace(&work, &root.join("old"), "42").is_err());
+            let assets =
+                Assets::prepare(&images, std::slice::from_ref(&body), &state, false).unwrap();
+            let output = root.join("test.epub");
+            crate::appendix::write_repacked_epub(
+                &output,
+                &json!({"bookId":"42","title":"Test"}),
+                &[json!({"chapterUid":"61","title":"Example"})],
+                std::slice::from_ref(&body),
+                "",
+                &assets.dir,
+                None,
+                None,
+                "off",
+            )
+            .unwrap();
+            let archive = zip::ZipArchive::new(fs::File::open(output).unwrap()).unwrap();
+            assert_eq!(
+                archive
+                    .file_names()
+                    .filter(|n| n.starts_with("OEBPS/images/"))
+                    .collect::<Vec<_>>(),
+                ["OEBPS/images/61-book.png"]
+            );
+            let stage = assets.dir.clone();
+            drop(assets);
+            assert!(!stage.exists());
+            assert_eq!(fs::read(&unknown).unwrap(), b"\x89PNG\r\n\x1a\npersonal");
+            assert_eq!(fs::read(&badge).unwrap(), b"personal");
+            fs::write(images.join("61-book.png"), b"\x89PNG\r\n\x1a\nswap").unwrap();
+            assert!(Assets::prepare(&images, &[body], &state, true).is_err());
+        });
+    }
+    #[test]
+    fn long_titles_round_trip_and_legacy_names_require_matching_title() {
+        use crate::export::layout::{safe_name, valid_manifest};
+        let title = "字".repeat(119);
+        for value in [
+            format!("{title} - full"),
+            format!("{title}.end"),
+            format!("NUL.{} .x", "a".repeat(114)),
+        ] {
+            let name = safe_name(&value);
+            assert_eq!(safe_name(&name), name);
+            assert!(!name.ends_with(['.', ' ']));
+        }
+        let mut manifest: serde_json::Value = serde_json::from_str(MANIFEST).unwrap();
+        manifest["epub"] = json!(format!("{title} .epub"));
+        manifest["title"] = json!(title);
+        assert!(valid_manifest(Path::new("."), &manifest));
+        manifest["title"] = json!("other");
+        assert!(!valid_manifest(Path::new("."), &manifest));
+    }
+
+    #[test]
+    fn legacy_nested_checkpoint_is_reusable() {
+        fixture(|root| {
+            let dir = root.join("old/Title-42.work");
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("state.json"), STATE).unwrap();
+            fs::write(dir.join("chapter-00001.json"), r#"{"chapter_uid":"61"}"#).unwrap();
+            fs::write(dir.join("chapter-00001.body"), "saved").unwrap();
+            fs::write(dir.join("chapter-00001.css"), "").unwrap();
+            assert_eq!(
+                resolve_export_workspace(root, "42", "Other-42").unwrap(),
+                dir
+            );
+            let old = workspace_state(&dir, "42").unwrap().unwrap();
+            assert!(checkpoint_compatible(
+                &old.state,
+                &json!({"book_id":"42","want_thoughts":true,"want_underlines":false,"underline_marks":true})
+            ));
+            let found = discover_checkpoint_files(&dir, &[json!({"chapterUid":61})]);
+            assert_eq!(found["61"].0, dir.join("chapter-00001.body"));
+        });
+    }
+
+    #[test]
+    fn late_unowned_files_survive_publication_and_unlock() {
+        fixture(|root| {
+            let work = root.join("Book-42.work");
+            let package = root.join("Book-42");
+            let (_, guard) = prepare_workspace(&work, &package, "42").unwrap();
+            fs::create_dir(work.join("publish")).unwrap();
+            let note = work.join("publish/personal.txt");
+            fs::write(&note, "keep").unwrap();
+            assert!(crate::export::paths::publish_manifest(&work, &package, MANIFEST).is_err());
+            assert!(!package.exists());
+            assert_eq!(fs::read_to_string(note).unwrap(), "keep");
+            fs::write(work.join("export.lock"), "replacement").unwrap();
+            drop(guard);
+            assert_eq!(
+                fs::read_to_string(work.join("export.lock")).unwrap(),
+                "replacement"
+            );
+        });
+    }
+
+    #[test]
+    fn publish_interruption_preserves_identity_and_allows_repeat_export() {
+        fixture(|root| {
+            let work = root.join("Renamed.work");
+            let package = root.join("Renamed");
+            fs::create_dir_all(work.join("publish")).unwrap();
+            fs::write(
+                work.join("state.json"),
+                r#"{"version":1,"book_id":"42","chapter_uids":["61"],"total":1,"completed":1}"#,
+            )
+            .unwrap();
+            fs::write(work.join("publish/manifest.json"), MANIFEST).unwrap();
+            fs::write(work.join("reviews.jsonl.part"), "").unwrap();
+            fs::write(
+                work.join("book.epub.part"),
+                b"PK\x03\x0412345678901234567890",
+            )
+            .unwrap();
+            assert_eq!(
+                resolve_export_workspace(root, "42", "Title-42").unwrap(),
+                work
+            );
+            let (_, guard) = prepare_workspace(&work, &package, "42").unwrap();
+            crate::export::paths::publish_manifest(&work, &package, MANIFEST).unwrap();
+            drop(guard);
+            // Simulate a stop immediately after the directory became visible.
+            let (_, guard) = prepare_workspace(&work, &package, "42").unwrap();
+            fs::rename(work.join("book.epub.part"), package.join("book.epub")).unwrap();
+            fs::rename(
+                work.join("reviews.jsonl.part"),
+                package.join("reviews.jsonl"),
+            )
+            .unwrap();
+            drop(guard);
+            let (_, guard) = prepare_workspace(&work, &package, "42").unwrap();
+            assert!(package.join("book.epub").is_file());
+            drop(guard);
+            fs::write(package.join("bundle.json"), r#"{"reviews":"personal"}"#).unwrap();
+            assert!(prepare_workspace(&work, &package, "42").is_err());
+        });
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn interrupted_process_releases_guard_and_leaves_recoverable_lock() {
+        use std::os::windows::process::CommandExt;
+        use std::time::Duration;
+        const CHILD: &str = "WEREAD_TEST_GUARD_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let dir = std::env::current_dir().unwrap();
+            let _guard = crate::engine::acquire_export_lock(&dir, "42").unwrap();
+            println!("worker-lock-ready");
+            std::thread::sleep(Duration::from_secs(20));
+            return;
+        }
+        fixture(|root| {
+            let work = root.join("Pause-42.work");
+            fs::create_dir(&work).unwrap();
+            fs::write(
+                work.join("state.json"),
+                r#"{"version":1,"book_id":"42","chapter_uids":["61"],"total":1,"completed":0}"#,
+            )
+            .unwrap();
+            let mut child=std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact","tests::export_safety::interrupted_process_releases_guard_and_leaves_recoverable_lock","--nocapture"])
+                .creation_flags(0x08000000).current_dir(&work).env(CHILD,"1")
+                .stdout(std::process::Stdio::piped()).spawn().unwrap();
+            use std::io::BufRead;
+            let ready = std::io::BufReader::new(child.stdout.take().unwrap())
+                .lines()
+                .map_while(Result::ok)
+                .any(|s| s.contains("worker-lock-ready"));
+            let busy = prepare_workspace(&work, &root.join("Pause-42"), "42").is_err();
+            let _ = child.kill();
+            child.wait().unwrap();
+            assert!(ready && busy && work.join("export.lock").is_file());
+            let (_, guard) = prepare_workspace(&work, &root.join("Pause-42"), "42").unwrap();
+            drop(guard);
+            assert!(!work.join("export.lock").exists());
+        });
+    }
+
+    #[test]
+    fn interrupted_checkpoint_only_marks_known_chapters_for_refresh() {
+        fixture(|root| {
+            let work = root.join("Title-42.work");
+            fs::create_dir(&work).unwrap();
+            fs::write(
+                work.join("state.json"),
+                r#"{"version":1,"book_id":"42","chapter_uids":["61"],"total":1,"completed":0}"#,
+            )
+            .unwrap();
+            for dir in ["images", "incoming", "appendix-bodies"] {
+                fs::create_dir(work.join(dir)).unwrap();
+            }
+            for name in [
+                "chapter-uid-61.body",
+                "chapter-uid-61.css.part",
+                "images/61-photo.jpg",
+                "images/note-badge.png",
+                "incoming/61.archive.part",
+                "appendix-bodies/chapter-61.body",
+                "book.epub.part",
+                "reviews.jsonl.part",
+                ".export-lock-guard",
+            ] {
+                fs::write(work.join(name), "").unwrap();
+            }
+            fs::write(
+                work.join("chapter-uid-61.body"),
+                r#"<img src="../images/61-photo.jpg"/>"#,
+            )
+            .unwrap();
+            fs::write(
+                work.join("images/note-badge.png"),
+                crate::export::layout::note_badge(),
+            )
+            .unwrap();
+            let checkpoint = workspace_state(&work, "42").unwrap().unwrap();
+            assert_eq!(checkpoint.chapters, [work.join("chapter-uid-61.body")]);
+        });
+    }
+
+    #[test]
+    fn reject_unowned_or_mixed_siblings_before_writing() {
+        fixture(|root| {
+            let work = root.join("Title-42.work");
+            let package = root.join("Title-42");
+            fs::create_dir(&package).unwrap();
+            let refused = || assert!(prepare_workspace(&work, &package, "42").is_err());
+            refused();
+            fs::write(package.join("manifest.json"), MANIFEST.replace("42", "43")).unwrap();
+            refused();
+            fs::write(
+                package.join("manifest.json"),
+                MANIFEST.replace("book.epub", "../book.epub"),
+            )
+            .unwrap();
+            refused();
+            fs::write(package.join("manifest.json"), MANIFEST).unwrap();
+            fs::write(package.join("other.epub"), "user").unwrap();
+            refused();
+            assert!(!work.exists());
+            assert_eq!(
+                fs::read_to_string(package.join("other.epub")).unwrap(),
+                "user"
+            );
+            fs::remove_file(package.join("other.epub")).unwrap();
+            assert!(package_manifest(&package, "42").unwrap().is_some());
+            fs::write(&work, "user").unwrap();
+            assert!(resolve_export_workspace(root, "42", "Title-42").is_err());
+            fs::remove_file(&work).unwrap();
+            fs::create_dir(&work).unwrap();
+            for state in ["", "{}", r#"{"book_id":"42"}"#, &STATE.replace("42", "43")] {
+                fs::write(work.join("state.json"), state).unwrap();
+                refused();
+            }
+            fs::write(work.join("state.json"), STATE).unwrap();
+            fs::create_dir(work.join("images")).unwrap();
+            for name in [
+                "chapter-personal.body",
+                "chapter-00099.body",
+                "chapter-uid-99.json",
+                "notes.txt",
+                "images/family.jpg",
+                "export.lock",
+            ] {
+                let path = work.join(name);
+                fs::write(&path, "user").unwrap();
+                refused();
+                assert_eq!(fs::read_to_string(&path).unwrap(), "user");
+                fs::remove_file(path).unwrap();
+            }
+            fs::write(root.join("outside"), "user").unwrap();
+            fs::hard_link(root.join("outside"), work.join("cover.image")).unwrap();
+            refused();
+            assert!(!work.join(".export-lock-guard").exists());
+        });
+    }
+
+    #[cfg(windows)]
+    fn powershell(root: &Path, script: &str) -> String {
+        use std::os::windows::process::CommandExt;
+        let output = std::process::Command::new("pwsh.exe")
+            .creation_flags(0x08000000)
+            .current_dir(root)
+            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn junctions_are_never_export_targets() {
+        fixture(|root| {
+            let work = root.join("Title-42.work");
+            let package = root.join("Title-42");
+            fs::create_dir(root.join("outside")).unwrap();
+            fs::write(root.join("outside/state.json"), STATE).unwrap();
+            fs::write(root.join("outside/manifest.json"), MANIFEST).unwrap();
+            powershell(root, "$ErrorActionPreference='Stop'; New-Item -ItemType Junction -Path Title-42.work -Target (Resolve-Path outside) | Out-Null");
+            assert!(resolve_export_workspace(root, "42", "Title-42").is_err());
+            assert!(crate::util::prepare_output(&work).is_err());
+            assert!(crate::util::prepare_output(&work.join("nested")).is_err());
+            assert!(!root.join("outside/nested").exists());
+            fs::remove_dir(&work).unwrap();
+            fs::create_dir(&work).unwrap();
+            fs::write(work.join("state.json"), STATE).unwrap();
+            powershell(root, "$ErrorActionPreference='Stop'; foreach ($p in 'Title-42','Title-42.work/images') { New-Item -ItemType Junction -Path $p -Target (Resolve-Path outside) | Out-Null }");
+            assert!(workspace_state(&work, "42").is_err());
+            assert!(package_manifest(&package, "42").is_err());
+            fs::remove_dir(work.join("images")).unwrap();
+            fs::remove_dir(package).unwrap();
+            assert_eq!(
+                fs::read_to_string(root.join("outside/state.json")).unwrap(),
+                STATE
+            );
+        });
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn preserve_shared_acl_and_protect_new_exports() {
+        fixture(|root| {
+            let output = root.join("shared");
+            fs::create_dir(&output).unwrap();
+            fs::write(output.join("keep.txt"), "user").unwrap();
+            let acl = "(Get-Acl shared).Sddl; (Get-Acl shared/keep.txt).Sddl";
+            let before = powershell(
+                root,
+                &format!(
+                    r#"
+                $ErrorActionPreference='Stop'
+                icacls shared /grant '*S-1-1-0:(OI)(CI)R' | Out-Null
+                if ($LASTEXITCODE) {{exit 1}}
+                {acl}
+            "#
+                ),
+            );
+            assert!(before.contains(";;;WD)"));
+            crate::util::prepare_output(&output).unwrap();
+            let work = output.join("Title-42.work");
+            let package = output.join("Title-42");
+            prepare_workspace(&work, &package, "42").unwrap();
+            crate::util::atomic_text(&work.join("state.json"), STATE).unwrap();
+            fs::create_dir(&package).unwrap();
+            powershell(
+                root,
+                r#"
+                icacls shared/Title-42 /grant '*S-1-1-0:(OI)(CI)R' | Out-Null
+                if ($LASTEXITCODE -or !(Get-Acl shared/Title-42).Sddl.Contains(';;;WD)')) {exit 1}
+            "#,
+            );
+            crate::util::secure_dir(&package).unwrap();
+            crate::util::atomic_text(&package.join("manifest.json"), MANIFEST).unwrap();
+            let session = output.join("synthetic.json");
+            crate::creds::save_session_payload(&json!({"cookies": {}}), Some(&session)).unwrap();
+            crate::util::prepare_output(&root.join("new")).unwrap();
+            assert_eq!(before, powershell(root, acl));
+            powershell(
+                root,
+                r#"
+                $ErrorActionPreference='Stop'
+                $private = 'new','shared/Title-42.work','shared/Title-42','shared/synthetic.json'
+                foreach ($p in $private + @('shared/Title-42.work/state.json','shared/Title-42/manifest.json')) {
+                    $a = Get-Acl $p
+                    if ($a.Sddl.Contains(';;;WD)') -or ($p -in $private -and !$a.AreAccessRulesProtected)) {
+                        throw $p
+                    }
+                }
+            "#,
+            );
+        });
+    }
+}
+
 #[test]
 fn safe_name_matches_python_rules() {
     assert_eq!(safe_name("a/b:c*?\"<>|d"), "a_b_c_d");

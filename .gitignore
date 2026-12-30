@@ -5,13 +5,18 @@ debug*/
 dist/
 *.manifest
 
-# Python bytecode
+# Local Python environment and bytecode
+.venv/
 __pycache__/
 *.py[cod]
 .pytest_cache/
 
-# Rust worker build output
+# Rust build output and local toolchain settings
 src/rust-worker/target/
+src/rust-gui/target/
+src/rust-gui/.cargo/
+src/rust-layout/target/
+src/rust-layout/Cargo.lock
 
 # Local scratch
 *.log
@@ -43,5 +48,3 @@ credentials.json
 #   *.spec / packaging\installer\*.iss / packaging\installer\*.isl  - reproducible build + installer definition
 #   packaging\assets\ (icons) / docs\screenshots\ (README 用的对外截图，需随界面更新)
 #   *.py / *.lua / *.html / *.md                 - source and its tests
-src/rust-gui/target/
-src/rust-gui/.cargo/
