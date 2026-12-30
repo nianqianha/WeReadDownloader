@@ -3,6 +3,8 @@
 ;
 ;  GUI 和下载组件按相邻的目录安装。只管理安装日志记录的文件，
 ;  保留既有导出、旧运行时中的未知文件和用户自建目录。
+;  卸载器保留 Inno 原生的 unins000.* 供升级合并日志，再复制一份中文名副本供
+;  注册表和开始菜单使用；转换失败时退回原生卸载器。
 ;
 ;  构建（产物只落在项目内，不写桌面）：
 ;     "%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe" packaging\installer\WeReadDesktop.iss
@@ -107,54 +109,170 @@ Filename: "{app}\WeReadDesktop\WeReadDesktop.exe"; Description: "立即启动 {#
 
 [UninstallDelete]
 Type: dirifempty; Name: "{app}\WeReadWorker\_internal"
+Type: dirifempty; Name: "{app}\WeReadWorker"
+Type: dirifempty; Name: "{app}\WeReadDesktop"
+Type: dirifempty; Name: "{app}\assets"
+Type: dirifempty; Name: "{app}"
 
 [Code]
-// 旧版把卸载器改成中文文件名并手写卸载项。新版保留 Inno 的原生文件名和日志。
-// 仅迁移同目录、卸载项及日志头均匹配的旧版，保留其他同名文件。
-var
-  LegacyExe, LegacyDat, LegacyExeHash, LegacyDatHash: String;
+const
+  UninstallAppGuid = '{7C4B2E51-9A3D-4C7B-8E15-6F2A9D4B7C30}';
+  UninstallRegKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\' + UninstallAppGuid + '_is1';
 
-procedure CheckLegacyUninstaller();
+function IsOwnUninstallLog(FileName: String): Boolean;
 var
-  RegKey, Registered, Location: String;
   Data: AnsiString;
   Size: Int64;
 begin
-  RegKey := 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{7C4B2E51-9A3D-4C7B-8E15-6F2A9D4B7C30}_is1';
-  LegacyExe := ExpandConstant('{app}\{#MyUninstallerBase}.exe');
-  LegacyDat := ChangeFileExt(LegacyExe, '.dat');
-  if not RegQueryStringValue(HKA, RegKey, 'InstallLocation', Location)
-    or (CompareText(AddBackslash(Location), AddBackslash(ExpandConstant('{app}'))) <> 0)
-    or not RegQueryStringValue(HKA, RegKey, 'UninstallString', Registered)
-    or (CompareText(Registered, '"' + LegacyExe + '"') <> 0)
-    or not FileExists(LegacyExe)
-    or not FileSize64(LegacyDat, Size) or (Size > 4194304)
-    or not LoadStringFromFile(LegacyDat, Data) then Exit;
-  if (Copy(Data, 1, 24) <> 'Inno Setup Uninstall Log')
-    or (Copy(Data, 65, 38) <> '{7C4B2E51-9A3D-4C7B-8E15-6F2A9D4B7C30}') then Exit;
-  LegacyExeHash := GetSHA256OfFile(LegacyExe);
-  LegacyDatHash := GetSHA256OfFile(LegacyDat);
+  Result := False;
+  if not FileSize64(FileName, Size) or (Size > 4194304)
+    or not LoadStringFromFile(FileName, Data) then Exit;
+  Result := (Copy(Data, 1, 24) = 'Inno Setup Uninstall Log')
+    and (Copy(Data, 65, 38) = UninstallAppGuid);
+end;
+
+function ExistingLocalizedPairIsOurs(ExePath: String): Boolean;
+var
+  DatPath: String;
+begin
+  DatPath := ChangeFileExt(ExePath, '.dat');
+  if not FileExists(ExePath) and not FileExists(DatPath)
+    and not FileExists(ChangeFileExt(ExePath, '.msg')) then
+  begin
+    Result := True;
+    Exit;
+  end;
+  // Only replace a Chinese-named copy whose uninstall log is ours. A foreign
+  // file with the same name is left in place and the native name is kept.
+  Result := FileExists(DatPath) and IsOwnUninstallLog(DatPath);
+end;
+
+procedure RemoveUninstallerFiles(ExePath: String);
+begin
+  DeleteFile(ChangeFileExt(ExePath, '.msg'));
+  DeleteFile(ChangeFileExt(ExePath, '.dat'));
+  DeleteFile(ExePath);
+end;
+
+function CopyVerified(Source, Dest: String): Boolean;
+begin
+  Result := CopyFile(Source, Dest, False)
+    and (GetSHA256OfFile(Source) = GetSHA256OfFile(Dest));
+  if not Result then
+    DeleteFile(Dest);
+end;
+
+procedure LocalizeUninstaller();
+var
+  SourceExe, SourceDat, SourceMsg: String;
+  TargetExe, TargetDat, TargetMsg: String;
+  StageExe, StageDat, StageMsg: String;
+  HasMsg: Boolean;
+begin
+  SourceExe := ExpandConstant('{uninstallexe}');
+  if SourceExe = '' then Exit;
+  TargetExe := ExpandConstant('{app}\{#MyUninstallerBase}.exe');
+  if CompareText(SourceExe, TargetExe) = 0 then Exit;
+  SourceDat := ChangeFileExt(SourceExe, '.dat');
+  SourceMsg := ChangeFileExt(SourceExe, '.msg');
+  TargetDat := ChangeFileExt(TargetExe, '.dat');
+  TargetMsg := ChangeFileExt(TargetExe, '.msg');
+  StageExe := ChangeFileExt(TargetExe, '.new.exe');
+  StageDat := ChangeFileExt(StageExe, '.dat');
+  StageMsg := ChangeFileExt(StageExe, '.msg');
+
+  if not FileExists(SourceExe) or not FileExists(SourceDat) then Exit;
+  if not IsOwnUninstallLog(SourceDat) then Exit;
+  if not ExistingLocalizedPairIsOurs(TargetExe) then Exit;
+
+  // Build a complete pair first. The canonical unins000.* files are never
+  // touched, so Inno can keep merging upgrade logs.
+  RemoveUninstallerFiles(StageExe);
+  if not CopyVerified(SourceExe, StageExe) then Exit;
+  if not CopyVerified(SourceDat, StageDat) then
+  begin
+    RemoveUninstallerFiles(StageExe);
+    Exit;
+  end;
+  HasMsg := FileExists(SourceMsg);
+  if HasMsg and not CopyVerified(SourceMsg, StageMsg) then
+  begin
+    RemoveUninstallerFiles(StageExe);
+    Exit;
+  end;
+
+  // Keep a working uninstaller registered while swapping the visible copy.
+  RegWriteStringValue(HKA, UninstallRegKey, 'UninstallString', '"' + SourceExe + '"');
+  RegWriteStringValue(HKA, UninstallRegKey, 'QuietUninstallString', '"' + SourceExe + '" /SILENT');
+  RemoveUninstallerFiles(TargetExe);
+  if not RenameFile(StageDat, TargetDat) then
+  begin
+    RemoveUninstallerFiles(StageExe);
+    Exit;
+  end;
+  if HasMsg and not RenameFile(StageMsg, TargetMsg) then
+  begin
+    DeleteFile(TargetDat);
+    RemoveUninstallerFiles(StageExe);
+    Exit;
+  end;
+  if not RenameFile(StageExe, TargetExe) then
+  begin
+    RemoveUninstallerFiles(TargetExe);
+    RemoveUninstallerFiles(StageExe);
+    Exit;
+  end;
+  if not FileExists(TargetExe) or not FileExists(TargetDat)
+    or (GetSHA256OfFile(TargetExe) <> GetSHA256OfFile(SourceExe))
+    or (GetSHA256OfFile(TargetDat) <> GetSHA256OfFile(SourceDat)) then
+  begin
+    RemoveUninstallerFiles(TargetExe);
+    Exit;
+  end;
+
+  RegWriteStringValue(HKA, UninstallRegKey, 'UninstallString', '"' + TargetExe + '"');
+  RegWriteStringValue(HKA, UninstallRegKey, 'QuietUninstallString', '"' + TargetExe + '" /SILENT');
+  if not WizardNoIcons then
+    CreateShellLink(
+      ExpandConstant('{group}\{#MyUninstallerBase}.lnk'),
+      '卸载 {#MyAppName}',
+      TargetExe,
+      '',
+      ExpandConstant('{app}'),
+      ExpandConstant('{app}\assets\weread-app.ico'),
+      0,
+      SW_SHOWNORMAL);
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
-  try
-    if CurStep = ssInstall then
-      CheckLegacyUninstaller()
-    else if CurStep = ssDone then
-    begin
-      RemoveDir(ExpandConstant('{app}\WeReadWorker\_internal'));
-      if (LegacyDatHash <> '') and FileExists(ExpandConstant('{uninstallexe}'))
-        and (CompareText(ExpandConstant('{uninstallexe}'), LegacyExe) <> 0)
-        and (GetSHA256OfFile(LegacyExe) = LegacyExeHash)
-        and (GetSHA256OfFile(LegacyDat) = LegacyDatHash) then
-      begin
-        if DeleteFile(LegacyExe) then
-          DeleteFile(LegacyDat);
-      end;
+  if CurStep = ssDone then
+  begin
+    RemoveDir(ExpandConstant('{app}\WeReadWorker\_internal'));
+    try
+      LocalizeUninstaller();
+    except
+      Log('Uninstaller kept native name: ' + GetExceptionMessage());
     end;
-  except
-    Log('Legacy uninstaller left in place: ' + GetExceptionMessage());
+  end;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  RunningExe, CanonicalExe, CanonicalDat: String;
+begin
+  if CurUninstallStep <> usUninstall then Exit;
+  RunningExe := ExpandFileName(ParamStr(0));
+  CanonicalExe := ExpandConstant('{app}\unins000.exe');
+  if CompareText(RunningExe, ExpandFileName(CanonicalExe)) = 0 then Exit;
+  CanonicalDat := ChangeFileExt(CanonicalExe, '.dat');
+  // The localized copy is uninstalling; remove the native pair Inno does not
+  // know about so the directory can be removed completely.
+  if FileExists(CanonicalDat) and IsOwnUninstallLog(CanonicalDat) then
+  begin
+    DeleteFile(ChangeFileExt(CanonicalExe, '.msg'));
+    DeleteFile(CanonicalDat);
+    DeleteFile(CanonicalExe);
   end;
 end;
 

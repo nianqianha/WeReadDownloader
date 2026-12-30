@@ -554,8 +554,17 @@ def test_installer_leaves_unknown_files_in_place() -> None:
     assert r"RemoveDir(ExpandConstant('{app}\WeReadWorker\_internal'))" in active
     assert r"{autopf}\WeReadDesktop" not in active
     assert 'Filename: "{uninstallexe}"' in active
-    assert "RegWriteStringValue" not in active and "RenameFile(" not in active
-    assert "GetSHA256OfFile(LegacyDat) = LegacyDatHash" in active
+    # The native Inno pair stays canonical for upgrade-log merging; only a
+    # verified copy may carry the Chinese display name.
+    assert "IsOwnUninstallLog(SourceDat)" in active
+    assert "ExistingLocalizedPairIsOurs(TargetExe)" in active
+    assert "CopyVerified(SourceExe, StageExe)" in active
+    assert "CopyVerified(SourceDat, StageDat)" in active
+    assert active.index("RenameFile(StageDat, TargetDat)") < active.index("RenameFile(StageExe, TargetExe)")
+    assert "RegWriteStringValue(HKA, UninstallRegKey, 'UninstallString', '\"' + TargetExe + '\"')" in active
+    assert "RenameFile(SourceExe" not in active
+    assert "DeleteFile(SourceExe" not in active
+    assert "RemoveUninstallerFiles(SourceExe" not in active
 
 
 # -----------------------------------------------------------------------------
