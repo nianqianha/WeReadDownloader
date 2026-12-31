@@ -1,6 +1,7 @@
 //! Identify exports by Worker metadata. A displayable book is not necessarily
 //! safe to remove. Never recursively remove an arbitrary output subdirectory.
 use crate::core;
+use crate::local_list::ReadRequest;
 use layout::{metadata_json, plain, single_link};
 use serde_json::Value;
 use std::fs::{self, File};
@@ -134,14 +135,27 @@ pub(crate) fn completed_epub(path: &Path, root: &Path, book_id: &str) -> Option<
         .then_some(path)
 }
 
-// Shelf refresh uses the recorded file metadata. Re-read the contents under
-// the cleanup guard before removing anything, including an entire checkpoint.
+// A refresh can be interrupted even inside a large checkpoint. Cleanup
+// always re-reads contents under the guard and cannot be interrupted here.
+#[derive(Clone, Copy)]
+enum Inspection<'a> {
+    Scan(&'a ReadRequest),
+    Cleanup,
+}
+
+impl Inspection<'_> {
+    fn cancelled(self) -> bool {
+        matches!(self, Self::Scan(request) if request.cancelled())
+    }
+}
+
 fn snapshot(
     dir: &Path,
     kind: ExportKind,
     marker: &Value,
-    verify_digests: bool,
+    mode: Inspection<'_>,
 ) -> Option<Arc<[Entry]>> {
+    let verify_digests = matches!(mode, Inspection::Cleanup);
     let workspace = if kind == ExportKind::Done {
         if !layout::valid_manifest(dir, marker) {
             return None;
@@ -154,6 +168,9 @@ fn snapshot(
     let mut pending = vec![String::new()];
     while let Some(parent) = pending.pop() {
         for entry in fs::read_dir(dir.join(&parent)).ok()? {
+            if mode.cancelled() {
+                return None;
+            }
             let entry = entry.ok()?;
             let name = entry.file_name().into_string().ok()?;
             // FindFirstFile can cache the creation timestamp for a recently
@@ -211,11 +228,7 @@ fn work_sibling(path: &Path) -> PathBuf {
     PathBuf::from(work)
 }
 
-fn inspect(path: &Path) -> Option<ExportRow> {
-    inspect_inner(path, false)
-}
-
-fn inspect_inner(path: &Path, locked: bool) -> Option<ExportRow> {
+fn inspect_inner(path: &Path, mode: Inspection<'_>) -> Option<ExportRow> {
     let meta = fs::symlink_metadata(path).ok()?;
     if !plain(&meta) || !meta.is_dir() {
         return None;
@@ -233,6 +246,9 @@ fn inspect_inner(path: &Path, locked: bool) -> Option<ExportRow> {
     let mut has_epub = false;
     let mut matching = false;
     for item in fs::read_dir(path).ok()?.take(MAX_FILES) {
+        if mode.cancelled() {
+            return None;
+        }
         let file = item.ok()?;
         let m = fs::symlink_metadata(file.path()).ok()?;
         if plain(&m) && m.is_file() {
@@ -266,12 +282,16 @@ fn inspect_inner(path: &Path, locked: bool) -> Option<ExportRow> {
         if kind == ExportKind::Incomplete {
             return None;
         }
-        let _guard = if locked {
-            None
-        } else {
-            lock_if_present(&lock_dir, id).ok()?
+        let _guard = match mode {
+            Inspection::Cleanup => None,
+            Inspection::Scan(request) => {
+                let permit = request.enter_guard()?;
+                lock_if_present(&lock_dir, id)
+                    .ok()?
+                    .map(|file| (file, permit))
+            }
         };
-        snapshot(path, kind, marker.as_ref()?, locked)
+        snapshot(path, kind, marker.as_ref()?, mode)
     });
     if let Some(entries) = &files {
         size = entries.iter().map(|e| e.len).sum();
@@ -291,14 +311,17 @@ fn inspect_inner(path: &Path, locked: bool) -> Option<ExportRow> {
 // A user may group finished exports or resumable downloads one level down.
 // Only descend into ordinary containers. Never treat their contents as ours
 // unless the inner directory has Worker metadata.
-fn container(path: &Path) -> bool {
-    if !plain_dir(path) {
+fn container(path: &Path, mode: Inspection<'_>) -> bool {
+    if mode.cancelled() || !plain_dir(path) {
         return false;
     }
     let Ok(items) = fs::read_dir(path) else {
         return false;
     };
     for item in items {
+        if mode.cancelled() {
+            return false;
+        }
         let Ok(item) = item else {
             return false;
         };
@@ -320,21 +343,36 @@ fn nested_book(path: &Path) -> bool {
     metadata_json(&path.join("state.json")).is_some_and(|m| marker_id(&m).is_some())
 }
 
-pub(crate) fn scan_exports(root: &Path) -> Vec<ExportRow> {
+pub(crate) fn scan_exports(root: &Path, cancel: &ReadRequest) -> Result<Vec<ExportRow>, String> {
+    let mode = Inspection::Scan(cancel);
     let mut rows = Vec::new();
     if !plain_root(root) {
-        return rows;
+        // The default directory is created on the first download.
+        if root == core::default_output_dir()
+            && fs::symlink_metadata(root).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+        {
+            return Ok(rows);
+        }
+        return Err("无法访问下载目录，请在设置中检查路径及目录权限。".into());
     }
-    for entry in fs::read_dir(root).into_iter().flatten().flatten() {
+    let failed = |e: io::Error| format!("无法读取下载目录：{e}");
+    for entry in fs::read_dir(root).map_err(failed)? {
+        if mode.cancelled() {
+            return Ok(Vec::new());
+        }
+        let entry = entry.map_err(failed)?;
         let path = entry.path();
-        if let Some(row) = inspect(&path) {
+        if let Some(row) = inspect_inner(&path, mode) {
             rows.push(row);
-        } else if container(&path) {
+        } else if container(&path, mode) {
             for item in fs::read_dir(&path).into_iter().flatten().flatten() {
+                if mode.cancelled() {
+                    return Ok(Vec::new());
+                }
                 if !nested_book(&item.path()) {
                     continue;
                 }
-                if let Some(mut row) = inspect(&item.path()) {
+                if let Some(mut row) = inspect_inner(&item.path(), mode) {
                     row.name = format!("{}/{}", entry.file_name().to_string_lossy(), row.name);
                     rows.push(row);
                 }
@@ -342,7 +380,7 @@ pub(crate) fn scan_exports(root: &Path) -> Vec<ExportRow> {
         }
     }
     rows.sort_by_key(|r| std::cmp::Reverse(r.mtime));
-    rows
+    Ok(rows)
 }
 
 fn lock_if_present(dir: &Path, id: &str) -> io::Result<Option<File>> {
@@ -406,7 +444,7 @@ pub(crate) fn remove_export(root: &Path, row: &ExportRow, thoughts_only: bool) -
             return Err(changed());
         }
         let group = pin_dir(parent)?;
-        if !container(parent) || !nested_book(&row.path) {
+        if !container(parent, Inspection::Cleanup) || !nested_book(&row.path) {
             return Err(changed());
         }
         Some(group)
@@ -418,7 +456,7 @@ pub(crate) fn remove_export(root: &Path, row: &ExportRow, thoughts_only: bool) -
         row.path.clone()
     };
     let guard = lock_if_present(&workspace, &row.book_id)?;
-    let now = inspect_inner(&row.path, true).ok_or_else(changed)?;
+    let now = inspect_inner(&row.path, Inspection::Cleanup).ok_or_else(changed)?;
     if now.kind != row.kind
         || now.book_id != row.book_id
         || now.mtime != row.mtime
@@ -525,6 +563,14 @@ pub(crate) fn remove_export(root: &Path, row: &ExportRow, thoughts_only: bool) -
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn scan(root: &Path) -> Vec<ExportRow> {
+        scan_exports(root, &ReadRequest::default()).unwrap()
+    }
+
+    fn inspect(path: &Path) -> Option<ExportRow> {
+        inspect_inner(path, Inspection::Scan(&ReadRequest::default()))
+    }
 
     struct Fixture(PathBuf);
     impl Fixture {
@@ -677,7 +723,7 @@ mod tests {
             "{}".to_owned(),
         ] {
             fs::write(&lock, data).unwrap();
-            assert!(scan_exports(&fx.0).iter().all(|r| !r.removable()));
+            assert!(scan(&fx.0).iter().all(|r| !r.removable()));
         }
         fs::write(&lock, payload("77", 99999999)).unwrap();
         let row = inspect(&work).unwrap();
@@ -688,7 +734,7 @@ mod tests {
             .open(work.join(GUARD))
             .unwrap();
         guard.try_lock().unwrap();
-        assert!(scan_exports(&fx.0).iter().all(|r| !r.removable()));
+        assert!(scan(&fx.0).iter().all(|r| !r.removable()));
         assert!(remove_export(&fx.0, &row, false).is_err());
         drop(guard);
         remove_export(&fx.0, &row, false).unwrap();
@@ -732,7 +778,7 @@ mod tests {
         let other = group.join("个人藏书");
         fs::create_dir(&other).unwrap();
         fs::write(other.join("个人.epub"), "keep").unwrap();
-        let rows = scan_exports(&fx.0);
+        let rows = scan(&fx.0);
         assert_eq!(rows.len(), 2);
         for row in rows {
             assert_eq!(row.book_id, "77");
@@ -795,7 +841,7 @@ mod tests {
         fs::write(root.join("a.txt"), "root").unwrap();
         let work = fx.work();
         let done = fx.done();
-        let rows = scan_exports(root);
+        let rows = scan(root);
         let reclaimable: Vec<_> = rows.iter().filter(|r| r.reclaimable()).collect();
         assert_eq!(reclaimable.len(), 1);
         remove_export(root, reclaimable[0], false).unwrap();
@@ -837,7 +883,7 @@ mod tests {
         let fx = Fixture::new();
         let work = fx.work();
         let done = fx.done();
-        let rows = scan_exports(&fx.0);
+        let rows = scan(&fx.0);
         assert_eq!(rows.len(), 2);
         let guard = File::options()
             .write(true)
@@ -850,7 +896,7 @@ mod tests {
         }
         drop(guard);
         fs::write(work.join("export.lock"), "{}").unwrap();
-        for row in scan_exports(&fx.0) {
+        for row in scan(&fx.0) {
             assert!(!row.removable());
         }
         assert!(done.join("测试.epub").is_file());
@@ -910,7 +956,7 @@ mod tests {
             .output()
             .unwrap();
         assert!(result.status.success());
-        assert!(scan_exports(&root).is_empty());
+        assert!(scan_exports(&root, &ReadRequest::default()).is_err());
         assert!(contained_export_path(&dir, &root).is_none());
         assert!(remove_export(&root, &row, false).is_err());
         assert!(real.join("output/Title-77.work/state.json").is_file());

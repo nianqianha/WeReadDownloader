@@ -1,4 +1,4 @@
-use crate::{core, exports::export_book_id};
+use crate::{core, exports::export_book_id, local_list::ReadRequest};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 const IMPORTED: &str = "history-imported.json";
 
+#[cfg_attr(test, derive(Default))]
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct HistoryEntry {
     pub stamp: String,
@@ -41,11 +42,11 @@ pub(crate) fn default_history_path() -> PathBuf {
     core::private_dir().join("history-export.json")
 }
 
-pub(crate) fn read_history() -> Result<Vec<HistoryEntry>, String> {
-    load(&core::private_dir())
+pub(crate) fn read_history(cancel: &ReadRequest) -> Result<Vec<HistoryEntry>, String> {
+    read(&core::private_dir(), cancel)
 }
 
-pub(crate) fn export_history_to(path: &Path) -> Result<usize, String> {
+pub(crate) fn export_history_to(path: &Path) -> Result<Vec<HistoryEntry>, String> {
     export(&core::private_dir(), path)
 }
 
@@ -169,7 +170,7 @@ fn parse_done(body: &str, log_id: &str) -> Option<HistoryEntry> {
     })
 }
 
-fn logs(root: &Path) -> io::Result<Vec<HistoryEntry>> {
+fn logs(root: &Path, cancel: &ReadRequest) -> io::Result<Vec<HistoryEntry>> {
     let entries = match fs::read_dir(root.join("logs")) {
         Ok(entries) => entries,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -177,6 +178,9 @@ fn logs(root: &Path) -> io::Result<Vec<HistoryEntry>> {
     };
     let mut files = Vec::new();
     for entry in entries {
+        if cancel.cancelled() {
+            return Ok(Vec::new());
+        }
         let entry = entry?;
         let name = entry.file_name();
         let Some(id) = name
@@ -199,6 +203,9 @@ fn logs(root: &Path) -> io::Result<Vec<HistoryEntry>> {
     let mut rows = Vec::new();
     let mut counts = HashMap::new();
     for (_, path, id) in files {
+        if cancel.cancelled() {
+            return Ok(Vec::new());
+        }
         let Ok(bytes) = fs::read(path) else {
             continue;
         };
@@ -311,7 +318,14 @@ fn imported(root: &Path) -> Result<Vec<HistoryEntry>, String> {
 }
 
 fn load(root: &Path) -> Result<Vec<HistoryEntry>, String> {
-    let mut rows = logs(root).map_err(|e| format!("无法读取下载日志：{e}"))?;
+    read(root, &ReadRequest::default())
+}
+
+fn read(root: &Path, cancel: &ReadRequest) -> Result<Vec<HistoryEntry>, String> {
+    let mut rows = logs(root, cancel).map_err(|e| format!("无法读取下载日志：{e}"))?;
+    if cancel.cancelled() {
+        return Ok(Vec::new());
+    }
     rows.extend(imported(root)?);
     let mut seen = HashSet::new();
     rows.retain(|row| seen.insert(row.clone()));
@@ -334,7 +348,7 @@ fn save(path: &Path, rows: &[HistoryEntry]) -> Result<(), String> {
     core::write_private_atomic(path, &data).map_err(|e| format!("无法保存下载记录：{e}"))
 }
 
-fn export(root: &Path, path: &Path) -> Result<usize, String> {
+fn export(root: &Path, path: &Path) -> Result<Vec<HistoryEntry>, String> {
     if path
         .file_name()
         .is_some_and(|n| n.eq_ignore_ascii_case(IMPORTED))
@@ -350,7 +364,7 @@ fn export(root: &Path, path: &Path) -> Result<usize, String> {
         return Err("没有可导出的记录，已保留原文件。".into());
     }
     save(path, &rows)?;
-    Ok(rows.len())
+    Ok(rows)
 }
 
 fn import(root: &Path, path: &Path) -> Result<ImportSummary, String> {
@@ -359,7 +373,7 @@ fn import(root: &Path, path: &Path) -> Result<ImportSummary, String> {
     }
     let (incoming, invalid) = read_json(path, Source::Incoming)?;
     let mut merged = imported(root)?;
-    let mut seen: HashSet<_> = logs(root)
+    let mut seen: HashSet<_> = logs(root, &ReadRequest::default())
         .map_err(|e| format!("无法读取下载日志：{e}"))?
         .into_iter()
         .collect();
@@ -427,7 +441,7 @@ mod tests {
                 }
             );
             assert_eq!(load(root).unwrap().len(), count);
-            assert_eq!(export(root, &output).unwrap(), count);
+            assert_eq!(export(root, &output).unwrap().len(), count);
             assert_eq!(
                 import(root, &output).unwrap(),
                 ImportSummary {
@@ -455,7 +469,7 @@ mod tests {
         assert_eq!(rows[1].line, "书名 · 导入包");
         assert!(rows.iter().all(|r| r.book_id == "12000001"));
         let copy = root.join("out.json");
-        assert_eq!(export(root, &copy).unwrap(), 4);
+        assert_eq!(export(root, &copy).unwrap().len(), 4);
         assert_eq!(import(root, &copy).unwrap().duplicate, 4);
         let other = root.join("other");
         assert_eq!(import(&other, &copy).unwrap().added, 4);
@@ -481,7 +495,7 @@ mod tests {
         ]}).to_string()).unwrap();
         assert_eq!(import(root, &input).unwrap().invalid, 1);
         let output = root.join("copy.json");
-        assert_eq!(export(root, &output).unwrap(), 2);
+        assert_eq!(export(root, &output).unwrap().len(), 2);
         for path in [output, root.join(IMPORTED)] {
             assert!(!fs::read_to_string(path).unwrap().contains("hidden"));
         }

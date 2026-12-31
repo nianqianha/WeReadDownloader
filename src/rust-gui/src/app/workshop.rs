@@ -51,7 +51,6 @@ impl App {
     }
 
     pub(super) fn workshop_page(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
-        self.ensure_exports_loaded();
         ui.horizontal(|ui| {
             ui.label(RichText::new("下载工坊").color(INK).size(18.0).strong());
             ui.add_space(16.0);
@@ -488,7 +487,8 @@ impl App {
         let state_tint = match state {
             BookState::Done => ACCENT,
             BookState::Partial => AMBER,
-            BookState::Missing => FAINT,
+            BookState::Unknown => RED,
+            BookState::Missing | BookState::Checking | BookState::Deferred => FAINT,
         };
         ui.horizontal_top(|ui| {
             cover_box(ui, cover.as_ref(), Vec2::new(72.0, 88.0));

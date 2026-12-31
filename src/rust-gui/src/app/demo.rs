@@ -5,6 +5,10 @@ impl App {
     /// 不读取真实凭证、不扫描本机目录、不启动 worker、不发任何网络请求。
     pub fn demo_app(ctx: &egui::Context, page: Page) -> Self {
         setup_fonts(ctx);
+        Self::demo_with_current_fonts(ctx, page)
+    }
+
+    pub(super) fn demo_with_current_fonts(ctx: &egui::Context, page: Page) -> Self {
         setup_visuals(ctx);
         let (tx, rx) = std::sync::mpsc::channel();
         drop(tx); // 事件队列恒为空，drain_events 在截图帧里是空操作。
@@ -115,6 +119,7 @@ impl App {
             next_job: 1,
             jobs: HashMap::new(),
             current_export_job: None,
+            pending_export: None,
             progress: 0.0,
             prefs: Map::new(),
             annotation_mode: "注释和想法".to_string(),
@@ -135,12 +140,11 @@ impl App {
             creds_api_input: String::new(),
             creds_skey_input: String::new(),
 
-            exports,
-            exports_dirty: false,
+            exports: LocalList::loaded(exports),
             output_dir,
             output_dir_input: String::new(),
             output_dir_error: String::new(),
-            history: Some(Ok(Vec::new())),
+            history: LocalList::loaded(Vec::new()),
             history_page: 0,
             history_path_input: String::new(),
             history_error: String::new(),

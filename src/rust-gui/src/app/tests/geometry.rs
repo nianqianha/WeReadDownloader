@@ -27,12 +27,6 @@ fn collect(shape: &egui::Shape, clip: egui::Rect, labels: &mut Vec<Label>) {
 #[test]
 fn core_actions_stay_visible() {
     for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
-        let ctx = egui::Context::default();
-        let mut app = App::demo_app(&ctx, Page::Workshop);
-        // 使用 egui 内置字体，检查排版边界而非本机字形像素。
-        ctx.set_fonts(egui::FontDefinitions::default());
-        app.run_log.push("demo progress".into());
-        let mut time = 0.0;
         for (page, scenario, required) in [
             (
                 Page::Workshop,
@@ -51,11 +45,35 @@ fn core_actions_stay_visible() {
             (
                 Page::Shelf,
                 "",
-                &["刷新书架", "本机已导出", "校验 EPUB", "打开"],
+                &["刷新书架", "刷新本机", "本机已导出", "校验 EPUB", "打开"],
             ),
-            (Page::Downloads, "", &["导入记录", "导出记录"]),
+            (Page::Downloads, "", &["刷新记录", "导入记录", "导出记录"]),
+            (
+                Page::Downloads,
+                "history-pages",
+                &[
+                    "上一页",
+                    "下一页",
+                    "第 2 / 3 页",
+                    "完成时间",
+                    "书名",
+                    "书籍 ID",
+                    "导入记录",
+                    "导出记录",
+                ],
+            ),
+            (
+                Page::Downloads,
+                "history-error",
+                &["重试", "上一页", "下一页", "第 2 / 3 页"],
+            ),
             (Page::RunLog, "", &["demo progress"]),
-            (Page::Storage, "", &["已完成的书", "可回收"]),
+            (Page::Storage, "", &["已完成的书", "可回收", "刷新本机"]),
+            (
+                Page::Shelf,
+                "refreshing",
+                &["正在刷新，当前显示上次结果…", "刷新本机", "打开"],
+            ),
             (
                 Page::Settings,
                 "",
@@ -88,12 +106,24 @@ fn core_actions_stay_visible() {
                 &["登录微信读书", "保存并使用", "取消"],
             ),
         ] {
-            app.page = page;
-            app.modal = Modal::None;
+            // 各场景独立，使用 egui 内置字体检查排版边界。
+            let ctx = egui::Context::default();
+            let mut app = App::demo_with_current_fonts(&ctx, page);
+            let mut time = 0.0;
+            app.run_log.push("demo progress".into());
             match scenario {
                 // 仅绘制弹窗，不能调用会启动扫码服务的 open_login_modal。
                 "login-dialog" => app.modal = Modal::Login,
                 "manual-dialog" => app.open_manual_login(),
+                "history-pages" | "history-error" => {
+                    app.history = LocalList::loaded(vec![HistoryEntry::default(); 120]);
+                    app.history_page = 1;
+                    if scenario == "history-error" {
+                        app.history.invalidate();
+                        app.history.error = Some("读取记录失败，请检查目录权限。".repeat(12));
+                    }
+                }
+                "refreshing" => app.exports.invalidate(),
                 _ => app.demo_scenario(scenario),
             }
             for (w, h) in [(1120., 680.), (980., 580.)] {

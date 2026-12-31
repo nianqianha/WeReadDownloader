@@ -177,6 +177,170 @@ fn render_app_frames(app: &mut App, ctx: &egui::Context) -> String {
     text
 }
 
+fn press_key(app: &mut App, ctx: &egui::Context, key: egui::Key) {
+    for pressed in [true, false] {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1120., 720.),
+            )),
+            events: vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        ctx.run_ui(raw, |ui| app.paint(ui)).textures_delta.clear();
+    }
+}
+
+#[test]
+fn history_keeps_the_page_across_navigation_and_clamps_after_refresh() {
+    let ctx = egui::Context::default();
+    let mut app = App::demo_app(&ctx, Page::Downloads);
+    app.history = LocalList::loaded(vec![HistoryEntry::default(); 101]);
+    app.history.rows[100].title = "末页记录".into();
+    app.history_page = 2;
+    app.switch_page(Page::Storage);
+    app.switch_page(Page::Downloads);
+    let text = render_app_frames(&mut app, &ctx);
+    assert!(text.contains("第 3 / 3 页") && text.contains("末页记录"));
+    press_key(&mut app, &ctx, egui::Key::F5);
+    assert!(
+        app.history.ready() && app.exports.ready(),
+        "demo refresh must stay offline"
+    );
+    app.history.invalidate();
+    assert!(render_app_frames(&mut app, &ctx).contains("末页记录"));
+    assert_eq!(app.history_page, 2);
+    app.history = LocalList::loaded(vec![HistoryEntry::default(); 100]);
+    assert!(render_app_frames(&mut app, &ctx).contains("第 2 / 2 页"));
+    app.history = LocalList::loaded(Vec::new());
+    assert!(render_app_frames(&mut app, &ctx).contains("还没有下载记录"));
+    assert_eq!(app.history_page, 0);
+}
+
+#[test]
+fn workshop_shelf_and_storage_share_a_lazy_scan_until_refresh() {
+    let ctx = egui::Context::default();
+    let mut app = App::demo_with_current_fonts(&ctx, Page::Workshop);
+    (app.backend, app.rx) = service::create_backend(Arc::new(|| {}));
+    app.creds_ok = false;
+    let selected = std::mem::take(&mut app.selection);
+    let dir = std::env::temp_dir().join(format!("weread-views-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    app.change_output_dir(dir.clone());
+    app.start_local_reads(&ctx);
+    assert!(
+        !app.exports.reading(),
+        "an empty workshop has no need to scan"
+    );
+    app.selection = selected;
+    app.start_local_reads(&ctx);
+    assert!(app.exports.reading());
+    app.exports.wait_for_read();
+    fs::remove_dir(&dir).unwrap();
+
+    // The missing directory must only become visible after an explicit refresh.
+    for page in [Page::Shelf, Page::Storage] {
+        app.switch_page(page);
+        app.start_local_reads(&ctx);
+        assert!(app.exports.ready() && !app.exports.reading());
+    }
+    app.current_export_job = Some(1);
+    press_key(&mut app, &ctx, egui::Key::F5);
+    assert!(app.exports.pending() && !app.exports.reading());
+    assert!(app.history.pending() && !app.history.reading());
+    app.current_export_job = None;
+    render_app_frames(&mut app, &ctx);
+    app.exports.wait_for_read();
+    assert!(app.exports.error.is_some());
+    assert!(app.jobs.is_empty());
+}
+
+#[test]
+fn changing_directories_discards_an_old_scan_and_distinguishes_failure_from_empty() {
+    let ctx = egui::Context::default();
+    let mut app = App::demo_app(&ctx, Page::Shelf);
+    let old = app.exports.rows.clone();
+    app.exports.invalidate();
+    app.exports.start(&ctx, move |_| Ok(old));
+    app.change_output_dir("new".into());
+    app.change_output_dir("newer".into());
+    app.exports.wait_for_read();
+    assert!(app.exports.rows.is_empty());
+    assert_eq!(app.book_state("12000001"), BookState::Checking);
+    app.exports.start(&ctx, |_| Err("无法访问下载目录".into()));
+    app.exports.wait_for_read();
+    assert_eq!(app.book_state("12000001"), BookState::Unknown);
+    let text = render_app_frames(&mut app, &ctx);
+    assert!(text.contains("重试") && !text.contains("当前下载目录没有"));
+    app.switch_page(Page::Storage);
+    assert!(!render_app_frames(&mut app, &ctx).contains("已完成的书"));
+    app.exports.invalidate();
+    app.exports.start(&ctx, |_| Ok(Vec::new()));
+    app.exports.wait_for_read();
+    assert_eq!(app.book_state("12000001"), BookState::Missing);
+    app.switch_page(Page::Shelf);
+    let text = render_app_frames(&mut app, &ctx);
+    assert!(text.contains("刷新本机") && text.contains("当前下载目录没有"));
+}
+
+#[test]
+fn a_queue_can_pause_before_the_scan_has_released_the_checkpoint_lock() {
+    let ctx = egui::Context::default();
+    let mut app = App::demo_app(&ctx, Page::Workshop);
+    let (locked, acquired) = std::sync::mpsc::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    app.exports.invalidate();
+    app.exports.start(&ctx, move |request| {
+        let _guard = request.enter_guard().unwrap();
+        locked.send(()).unwrap();
+        wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        Ok(Vec::new())
+    });
+    acquired.recv_timeout(Duration::from_secs(5)).unwrap();
+    app.start_queue(&ctx);
+    app.try_start_export(&ctx);
+    assert!(app.pending_export.is_some());
+    assert!(app.status.contains("等待本机文件检查"));
+    app.pause_or_stop(&ctx);
+    assert!(app.queue.paused() && app.current_export_job.is_none());
+    assert!(app.pending_export.is_none());
+    app.start_queue(&ctx);
+    assert!(app.pending_export.is_some());
+    release.send(()).unwrap();
+    app.exports.wait_for_read();
+    app.try_start_export(&ctx);
+    assert!(app.pending_export.is_none());
+    assert!(app.current_export_job.is_some() && app.exports.pending());
+    assert!(app.status.contains("正在下载"));
+    assert_eq!(app.book_state("12000001"), BookState::Deferred);
+}
+
+#[test]
+fn a_slow_read_outside_the_checkpoint_lock_does_not_delay_the_queue() {
+    let ctx = egui::Context::default();
+    let mut app = App::demo_app(&ctx, Page::Workshop);
+    let (release, wait) = std::sync::mpsc::channel();
+    let (report, denied) = std::sync::mpsc::channel();
+    app.exports.invalidate();
+    app.exports.start(&ctx, move |request| {
+        wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        report.send(request.enter_guard().is_none()).unwrap();
+        Ok(Vec::new())
+    });
+    app.start_queue(&ctx);
+    assert!(app.current_export_job.is_some() && app.pending_export.is_none());
+    release.send(()).unwrap();
+    assert!(denied.recv_timeout(Duration::from_secs(5)).unwrap());
+    app.exports.wait_for_read();
+    assert!(app.exports.pending());
+}
+
 #[test]
 fn queue_failed_dialog_renders_retry_and_close() {
     let ctx = egui::Context::default();
@@ -282,7 +446,7 @@ fn book_state_uses_book_id_and_renders_stateful_button() {
     let mut app = App::demo_app(&ctx, Page::Workshop);
     assert_eq!(app.book_state("12000001"), BookState::Done);
     assert_eq!(app.book_state("99999999"), BookState::Missing);
-    app.exports.push(ExportRow {
+    app.exports.rows.push(ExportRow {
         name: "山海旧闻-12000003.work".into(),
         book_id: "12000003".into(),
         size_mb: 1.0,

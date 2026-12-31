@@ -2,6 +2,9 @@ use super::*;
 
 impl App {
     pub(super) fn select_book(&mut self, row: BookRow) {
+        if !self.backend.is_dry() {
+            self.exports.refresh_if_stale();
+        }
         self.selection.select(&row);
         if self.selection.details.is_some() || self.selection.request.is_some() {
             return;
@@ -95,11 +98,32 @@ impl App {
         self.retry_book = None;
         let job = self.alloc_job(JobAction::Export, &book.book_id, &book.title);
         self.current_export_job = Some(job);
-        self.set_status(format!("正在下载《{}》…", book.title));
-        self.add_raw(format!("[START] {} ({})", book.title, book.book_id));
-        self.backend.spawn_job(job, command);
+        self.pending_export = Some(command);
+        self.try_start_export(ctx);
+        if self.pending_export.is_some() {
+            self.set_status("正在等待本机文件检查结束…");
+        }
         ctx.request_repaint();
         Ok(())
+    }
+
+    pub(super) fn try_start_export(&mut self, ctx: &egui::Context) {
+        let (Some(job), Some(command)) = (self.current_export_job, self.pending_export.take())
+        else {
+            return;
+        };
+        if !self.exports.cancel_for_write() {
+            self.pending_export = Some(command);
+            // The guard can be released before the reader finishes its I/O.
+            ctx.request_repaint_after(Duration::from_millis(100));
+            return;
+        }
+        if let Some(meta) = self.jobs.get(&job) {
+            let status = format!("正在下载《{}》…", meta.title);
+            self.add_raw(format!("[START] {} ({})", meta.title, meta.book_id));
+            self.set_status(status);
+        }
+        self.backend.spawn_job(job, command);
     }
 
     pub(super) fn pause_or_stop(&mut self, ctx: &egui::Context) {
@@ -115,7 +139,11 @@ impl App {
         } else {
             self.set_status("正在暂停下载…");
         }
-        self.backend.kill_job(job);
+        if self.pending_export.take().is_some() {
+            self.handle_job_end(job, -1, ctx);
+        } else {
+            self.backend.kill_job(job);
+        }
         ctx.request_repaint();
     }
 
@@ -160,7 +188,7 @@ impl App {
 
     fn finish_export(&mut self, meta: JobMeta, code: i32, ctx: &egui::Context) {
         self.current_export_job = None;
-        self.exports_dirty = true;
+        self.exports.invalidate();
         let artifact = meta.artifact(code, &self.output_dir);
         let mut note = describe_omissions(meta.export.omissions.as_ref(), true);
         let mut history_warning = None;
@@ -177,7 +205,7 @@ impl App {
                 history_warning = Some(warning);
             }
             self.append_run_log(0, &line);
-            self.history = None;
+            self.history.invalidate();
             if !note.is_empty() {
                 self.add_raw(format!("[OMISSIONS] {} | {}", meta.title, note));
             }
@@ -427,6 +455,7 @@ impl App {
                 }
             }
             JobAction::Verify => {
+                self.exports.invalidate();
                 let (title, count, details) =
                     meta.verification.report(code, meta.failure.as_deref());
                 self.set_status(format!("{title} · {count}"));
