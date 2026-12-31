@@ -155,6 +155,7 @@ impl App {
             login_otp: String::new(),
             login_handle: None,
             login_manual: false,
+            focus_login_input: false,
             login_manual_status: String::new(),
             update_latest: None,
             update_checking: false,

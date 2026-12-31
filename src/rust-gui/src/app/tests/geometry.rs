@@ -87,7 +87,14 @@ fn core_actions_stay_visible() {
             (
                 Page::Workshop,
                 "long",
-                &["下一页", "重新下载", "先检查第一章", "打开下载目录"],
+                &[
+                    "下一页",
+                    "重新下载",
+                    "先检查第一章",
+                    "打开下载目录",
+                    "书籍 ID：12000001",
+                    "暂无简介。",
+                ],
             ),
             (Page::Workshop, "search-error", &["重新搜索", "搜索"]),
             (
@@ -102,6 +109,17 @@ fn core_actions_stay_visible() {
             ),
             (
                 Page::Workshop,
+                "otp-dialog",
+                &[
+                    "登录微信读书",
+                    "重新获取二维码",
+                    "4 位验证码",
+                    "提交验证码",
+                    "关闭",
+                ],
+            ),
+            (
+                Page::Workshop,
                 "manual-dialog",
                 &["登录微信读书", "保存并使用", "取消"],
             ),
@@ -113,7 +131,22 @@ fn core_actions_stay_visible() {
             app.run_log.push("demo progress".into());
             match scenario {
                 // 仅绘制弹窗，不能调用会启动扫码服务的 open_login_modal。
-                "login-dialog" => app.modal = Modal::Login,
+                "login-dialog" => {
+                    app.modal = Modal::Login;
+                    app.login_qr = Some(ctx.load_texture(
+                        "test",
+                        egui::ColorImage::filled([2, 2], CARD),
+                        Default::default(),
+                    ));
+                    app.login_status = "请用手机微信读书「扫一扫」扫描上方二维码。".into();
+                }
+                "otp-dialog" => {
+                    app.modal = Modal::Login;
+                    app.handle_login_event(
+                        LoginEvent::Otp("请检查手机上的验证码".repeat(50)),
+                        &ctx,
+                    );
+                }
                 "manual-dialog" => app.open_manual_login(),
                 "history-pages" | "history-error" => {
                     app.history = LocalList::loaded(vec![HistoryEntry::default(); 120]);

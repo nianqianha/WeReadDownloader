@@ -342,6 +342,63 @@ fn a_slow_read_outside_the_checkpoint_lock_does_not_delay_the_queue() {
 }
 
 #[test]
+fn login_replaces_expired_codes_and_validates_the_otp_on_enter() {
+    let ctx = egui::Context::default();
+    let mut app = App::demo_app(&ctx, Page::Workshop);
+    app.modal = Modal::Login;
+    for event in [
+        LoginEvent::Qr(PathBuf::new()),
+        LoginEvent::Failed("扫码已过期".into()),
+        LoginEvent::Otp("手机验证码".into()),
+    ] {
+        app.login_qr = Some(ctx.load_texture(
+            "test",
+            egui::ColorImage::filled([2, 2], CARD),
+            Default::default(),
+        ));
+        app.login_otp = "1234".into();
+        app.handle_login_event(event, &ctx);
+        assert!(app.login_qr.is_none() && app.login_otp.is_empty());
+        assert_eq!(
+            render_app_frames(&mut app, &ctx)
+                .matches(&app.login_status)
+                .count(),
+            1
+        );
+    }
+    app.login_otp = "1".into();
+    press_key(&mut app, &ctx, egui::Key::Enter);
+    assert!(app.login_status.contains("4 位验证码"));
+    press_key(&mut app, &ctx, egui::Key::Escape);
+    assert!(app.login_otp.is_empty() && matches!(app.modal, Modal::None));
+}
+
+#[test]
+fn manual_login_moves_focus_on_enter_and_clears_inputs_on_escape() {
+    let ctx = egui::Context::default();
+    let mut app = App::demo_app(&ctx, Page::Workshop);
+    app.open_manual_login();
+    render_app_frames(&mut app, &ctx);
+    let focus = || ctx.memory(|m| m.focused());
+    let first = focus().expect("API Key should receive focus");
+    app.creds_api_input = "invalid".into();
+    press_key(&mut app, &ctx, egui::Key::Enter);
+    assert!(focus().is_some_and(|id| id != first));
+    assert!(app.login_manual_status.is_empty());
+    press_key(&mut app, &ctx, egui::Key::Enter);
+    assert!(app.login_manual_status.contains("wr_skey"));
+    app.creds_skey_input = "invalid".into();
+    press_key(&mut app, &ctx, egui::Key::Enter);
+    assert!(app.login_manual_status.contains("API Key"));
+    assert_eq!(focus(), Some(first));
+    press_key(&mut app, &ctx, egui::Key::F5);
+    assert!(app.history.ready() && app.exports.ready());
+    press_key(&mut app, &ctx, egui::Key::Escape);
+    assert!(matches!(app.modal, Modal::None));
+    assert!(app.creds_api_input.is_empty() && app.creds_skey_input.is_empty());
+}
+
+#[test]
 fn queue_failed_dialog_renders_retry_and_close() {
     let ctx = egui::Context::default();
     let mut app = App::demo_app(&ctx, Page::Workshop);

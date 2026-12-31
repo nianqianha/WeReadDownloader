@@ -218,6 +218,7 @@ pub struct App {
     login_otp: String,
     login_handle: Option<service::LoginHandle>,
     login_manual: bool,
+    focus_login_input: bool,
     login_manual_status: String,
 
     update_latest: Option<updater::Release>,
@@ -317,6 +318,7 @@ impl App {
             login_otp: String::new(),
             login_handle: None,
             login_manual: false,
+            focus_login_input: false,
             login_manual_status: String::new(),
             update_latest: None,
             update_checking: false,
@@ -868,7 +870,7 @@ impl App {
                                 .color(if active { Color32::WHITE } else { SIDE_TXT })
                                 .size(13.0);
                             let text = if active { text.strong() } else { text };
-                            ui.label(text);
+                            ui.add(egui::Label::new(text).selectable(false));
                         },
                     )
                     .response;
@@ -877,6 +879,14 @@ impl App {
                     ui.scope_id().with(("nav", page as usize)),
                     egui::Sense::click(),
                 );
+                full.widget_info(|| {
+                    egui::WidgetInfo::selected(
+                        egui::Role::Button,
+                        ui.is_enabled(),
+                        active,
+                        page.title(),
+                    )
+                });
                 if full.has_focus() {
                     ui.painter().rect_stroke(
                         row_rect,
