@@ -1,10 +1,23 @@
 use super::*;
 
+const API_INPUT: &str = "login-api";
+const SKEY_INPUT: &str = "login-skey";
+const OTP_INPUT: &str = "login-otp";
+
+fn focus_input(ctx: &egui::Context, field: &str) {
+    ctx.memory_mut(|memory| memory.request_focus(egui::Id::unique(field)));
+}
+
 impl App {
     pub(super) fn handle_login_event(&mut self, ev: LoginEvent, ctx: &egui::Context) {
         if !matches!(self.modal, Modal::Login) || self.login_manual {
             return;
         }
+        // Every new login step supersedes the previous code, even if a
+        // replacement image cannot be decoded.
+        self.login_qr = None;
+        self.login_otp.clear();
+        self.login_otp_needed = false;
         match ev {
             LoginEvent::Qr(path) => {
                 match contained_qr_path(&path)
@@ -25,14 +38,13 @@ impl App {
                         self.login_status = "二维码图片读取失败。".into();
                     }
                 }
-                self.login_otp_needed = false;
             }
             LoginEvent::Otp(msg) => {
                 self.login_status = clean_worker_text(&msg, 500);
                 self.login_otp_needed = true;
+                self.focus_login_input = true;
             }
             LoginEvent::Ok(account) => {
-                self.login_otp_needed = false;
                 // The worker writes the DPAPI-sealed session overlay. The base
                 // Lua file only carries the api_key; never write session cookies
                 // into that plaintext file.
@@ -43,7 +55,6 @@ impl App {
                     .unwrap_or("")
                     .to_string();
                 self.login_handle = None;
-                self.login_qr = None;
                 let saved = !api_key.is_empty()
                     && settings::write_settings(&settings::settings_path(), &api_key).is_ok();
                 self.refresh_credentials();
@@ -55,7 +66,6 @@ impl App {
                 }
                 self.creds_api_input.clear();
                 self.creds_skey_input.clear();
-                self.login_otp.clear();
                 self.modal = Modal::None;
                 let account = clean_worker_text(&account, 120);
                 let who = if account.is_empty() {
@@ -70,26 +80,26 @@ impl App {
             }
             LoginEvent::Failed(msg) => {
                 self.login_status = clean_worker_text(&msg, 500);
-                self.login_otp_needed = false;
                 self.login_handle = None;
             }
         }
     }
 
     pub(super) fn open_manual_login(&mut self) {
+        self.login_handle = None;
+        self.login_qr = None;
+        self.login_otp.clear();
+        self.login_otp_needed = false;
         self.login_manual = true;
         self.login_manual_status.clear();
         self.modal = Modal::Login;
+        self.focus_login_input = true;
     }
 
     pub(super) fn open_login_modal(&mut self, ctx: &egui::Context) {
         self.modal = Modal::Login;
-        self.login_qr = None;
-        self.login_status = "正在获取二维码…".into();
-        self.login_otp = String::new();
-        self.login_otp_needed = false;
         self.login_manual = false;
-        self.login_manual_status = String::new();
+        self.login_manual_status.clear();
         self.start_qr_login(ctx);
     }
 
@@ -119,6 +129,7 @@ impl App {
         let mut submit_otp = false;
         let mut save_manual = false;
         egui::Window::new("登录微信读书")
+            .title_bar(false)
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
@@ -129,7 +140,7 @@ impl App {
                 ui.label(RichText::new("登录微信读书").color(INK).size(22.0).strong());
                 ui.add_space(2.0);
                 ui.label(
-                    RichText::new("扫码后凭证只保存在本机，不进入日志或安装包。")
+                    RichText::new("凭证只保存在本机，不进入日志或安装包。")
                         .color(MUTED)
                         .size(12.0),
                 );
@@ -153,10 +164,7 @@ impl App {
                 ui.add_space(8.0);
                 if self.login_manual != was_manual {
                     if self.login_manual {
-                        self.login_handle = None;
-                        self.login_qr = None;
-                        self.login_otp.clear();
-                        self.login_otp_needed = false;
+                        self.open_manual_login();
                     } else {
                         self.creds_api_input.clear();
                         self.creds_skey_input.clear();
@@ -164,52 +172,48 @@ impl App {
                     }
                 }
                 if !self.login_manual {
-                    ui.vertical_centered(|ui| {
-                        egui::Frame::NONE
-                            .fill(CARD)
-                            .stroke(Stroke::new(1.0, HAIRLINE))
-                            .corner_radius(egui::CornerRadius::same(8))
-                            .inner_margin(egui::Margin::same(8))
-                            .show(ui, |ui| {
-                                ui.allocate_ui_with_layout(
-                                    Vec2::new(248.0, 248.0),
-                                    Layout::centered_and_justified(egui::Direction::TopDown),
-                                    |ui| {
-                                        if let Some(tex) = &self.login_qr {
-                                            ui.add(egui::Image::new(
-                                                egui::load::SizedTexture::new(
-                                                    tex.id(),
-                                                    Vec2::new(248.0, 248.0),
-                                                ),
-                                            ));
-                                        } else {
-                                            ui.label(
-                                                RichText::new(&self.login_status)
-                                                    .color(FAINT)
-                                                    .size(12.0),
-                                            );
-                                        }
-                                    },
-                                );
+                    if let Some(tex) = &self.login_qr {
+                        ui.vertical_centered(|ui| {
+                            egui::Frame::NONE
+                                .fill(CARD)
+                                .stroke(Stroke::new(1.0, HAIRLINE))
+                                .corner_radius(egui::CornerRadius::same(8))
+                                .inner_margin(egui::Margin::same(8))
+                                .show(ui, |ui| {
+                                    ui.add(egui::Image::new(egui::load::SizedTexture::new(
+                                        tex.id(),
+                                        Vec2::splat(248.0),
+                                    )));
+                                });
+                            ui.add_space(4.0);
+                        });
+                    }
+                    let status = match self.login_status.as_str() {
+                        "" if self.login_otp_needed => "请输入手机上的 4 位验证码。",
+                        "" => "请稍候…",
+                        text => text,
+                    };
+                    egui::ScrollArea::vertical()
+                        .id_salt("login-status")
+                        .max_height(132.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.vertical_centered(|ui| {
+                                ui.label(RichText::new(status).color(MUTED).size(13.0));
                             });
-                        ui.add_space(4.0);
-                        let status = if self.login_status.is_empty() {
-                            "请稍候"
-                        } else {
-                            self.login_status.as_str()
-                        };
-                        ui.label(RichText::new(status).color(MUTED).size(12.0));
-                    });
+                        });
                     if self.login_otp_needed {
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
                             ui.add_space(((ui.available_width() - 274.0) / 2.0).max(0.0));
                             let resp = ui.add(
                                 egui::TextEdit::singleline(&mut self.login_otp)
+                                    .id(egui::Id::unique(OTP_INPUT))
                                     .hint_text("4 位验证码")
                                     .desired_width(140.0)
                                     .char_limit(4),
                             );
+                            self.focus_first_input(&resp);
                             if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                                 submit_otp = true;
                             }
@@ -237,10 +241,11 @@ impl App {
                     self.manual_form(ui, &mut save_manual, &mut close);
                 }
             });
-        if submit_otp {
+        if submit_otp && !close {
             let code = self.login_otp.trim().to_string();
             if code.len() != 4 || !code.bytes().all(|b| b.is_ascii_digit()) {
                 self.login_status = "请先输入手机上的 4 位验证码。".into();
+                focus_input(ctx, OTP_INPUT);
             } else if let Some(handle) = &self.login_handle {
                 handle.send_otp(&code);
                 self.login_otp.clear();
@@ -248,17 +253,20 @@ impl App {
                 self.login_status = "正在校验验证码…".into();
             }
         }
-        if save_manual {
+        if save_manual && !close {
             let api_key = self.creds_api_input.trim().to_string();
             let skey = self.creds_skey_input.trim().to_string();
             if api_key.is_empty() {
                 self.login_manual_status = "请填写 API Key。".into();
+                focus_input(ctx, API_INPUT);
             } else if skey.is_empty() {
                 self.login_manual_status = "请填写 wr_skey。缺少它无法下载章节正文。".into();
+                focus_input(ctx, SKEY_INPUT);
             } else {
                 let problem = settings::validate_creds(&api_key, &skey);
                 if !problem.is_empty() {
                     self.login_manual_status = problem;
+                    focus_input(ctx, API_INPUT);
                 } else {
                     match settings::write_manual_credentials(&api_key, &skey) {
                         Ok(()) => {
@@ -276,7 +284,7 @@ impl App {
                 }
             }
         }
-        if restart {
+        if restart && !close {
             self.start_qr_login(ctx);
         }
         if close {
@@ -291,6 +299,14 @@ impl App {
             self.modal = Modal::None;
         } else {
             self.modal = Modal::Login;
+        }
+    }
+
+    fn focus_first_input(&mut self, input: &egui::Response) {
+        // Window sizing can create a disabled input before the first usable frame.
+        if self.focus_login_input && input.enabled() {
+            input.request_focus();
+            self.focus_login_input = false;
         }
     }
 
@@ -316,12 +332,14 @@ impl App {
                     .size(11.0),
                 );
                 ui.add_space(6.0);
-                ui.add(
+                let api = ui.add(
                     egui::TextEdit::singleline(&mut self.creds_api_input)
+                        .id(egui::Id::unique(API_INPUT))
                         .hint_text("粘贴 API Key")
                         .password(true)
                         .desired_width(ui.available_width()),
                 );
+                self.focus_first_input(&api);
                 ui.add_space(10.0);
                 ui.label(
                     RichText::new("wr_skey（必填）")
@@ -335,12 +353,20 @@ impl App {
                         .size(11.0),
                 );
                 ui.add_space(6.0);
-                ui.add(
+                let skey = ui.add(
                     egui::TextEdit::singleline(&mut self.creds_skey_input)
+                        .id(egui::Id::unique(SKEY_INPUT))
                         .hint_text("wr_skey 的值")
                         .password(true)
                         .desired_width(ui.available_width()),
                 );
+                if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    if api.lost_focus() {
+                        skey.request_focus();
+                    } else if skey.lost_focus() {
+                        *save_manual = true;
+                    }
+                }
                 if !self.login_manual_status.is_empty() {
                     ui.add_space(4.0);
                     ui.label(

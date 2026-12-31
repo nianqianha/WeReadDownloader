@@ -17,6 +17,7 @@ use crate::exports::{remove_export, scan_exports, ExportKind, ExportRow};
 use crate::history::{
     default_history_path, export_history_to, import_history_from, read_history, HistoryEntry,
 };
+use crate::local_list::LocalList;
 use crate::protocol::{JobAction, JobMeta};
 use crate::queue::{DownloadQueue, Next};
 use crate::selection::Selection;
@@ -91,6 +92,9 @@ impl Page {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum BookState {
+    Checking,
+    Deferred,
+    Unknown,
     Missing,
     Partial,
     Done,
@@ -99,6 +103,9 @@ enum BookState {
 impl BookState {
     fn detail_label(self) -> &'static str {
         match self {
+            BookState::Checking => "正在检查本机文件…",
+            BookState::Deferred => "下载结束后更新本机状态",
+            BookState::Unknown => "无法读取本机文件",
             BookState::Missing => "未下载",
             BookState::Partial => "部分下载",
             BookState::Done => "已下载",
@@ -106,6 +113,7 @@ impl BookState {
     }
     fn download_label(self) -> &'static str {
         match self {
+            BookState::Checking | BookState::Deferred | BookState::Unknown => "下载",
             BookState::Missing => "立即下载",
             BookState::Partial => "继续下载",
             BookState::Done => "重新下载",
@@ -113,7 +121,9 @@ impl BookState {
     }
     fn short_download_label(self) -> &'static str {
         match self {
-            BookState::Missing => "下载",
+            BookState::Missing | BookState::Checking | BookState::Deferred | BookState::Unknown => {
+                "下载"
+            }
             BookState::Partial => "继续",
             BookState::Done => "重新下载",
         }
@@ -168,6 +178,7 @@ pub struct App {
     next_job: u64,
     jobs: HashMap<u64, JobMeta>,
     current_export_job: Option<u64>,
+    pending_export: Option<Vec<String>>,
     progress: f32,
     prefs: Map<String, Value>,
     annotation_mode: String,
@@ -191,12 +202,11 @@ pub struct App {
     creds_api_input: String,
     creds_skey_input: String,
 
-    exports: Vec<ExportRow>,
-    exports_dirty: bool,
+    exports: LocalList<ExportRow>,
     output_dir: PathBuf,
     output_dir_input: String,
     output_dir_error: String,
-    history: Option<Result<Vec<HistoryEntry>, String>>,
+    history: LocalList<HistoryEntry>,
     history_page: usize,
     history_path_input: String,
     history_error: String,
@@ -208,6 +218,7 @@ pub struct App {
     login_otp: String,
     login_handle: Option<service::LoginHandle>,
     login_manual: bool,
+    focus_login_input: bool,
     login_manual_status: String,
 
     update_latest: Option<updater::Release>,
@@ -271,6 +282,7 @@ impl App {
             next_job: 1,
             jobs: HashMap::new(),
             current_export_job: None,
+            pending_export: None,
             progress: 0.0,
             prefs,
             annotation_mode,
@@ -291,12 +303,11 @@ impl App {
             creds_api_input: String::new(),
             creds_skey_input: String::new(),
 
-            exports: Vec::new(),
-            exports_dirty: true,
+            exports: LocalList::new(),
             output_dir,
             output_dir_input: String::new(),
             output_dir_error: String::new(),
-            history: None,
+            history: LocalList::new(),
             history_page: 0,
             history_path_input: String::new(),
             history_error: String::new(),
@@ -307,6 +318,7 @@ impl App {
             login_otp: String::new(),
             login_handle: None,
             login_manual: false,
+            focus_login_input: false,
             login_manual_status: String::new(),
             update_latest: None,
             update_checking: false,
@@ -434,12 +446,29 @@ impl App {
             })
     }
 
-    fn ensure_exports_loaded(&mut self) {
-        if self.exports_dirty {
-            if !self.backend.is_dry() {
-                self.exports = scan_exports(&self.output_dir);
-            }
-            self.exports_dirty = false;
+    fn change_output_dir(&mut self, path: PathBuf) {
+        if self.output_dir == path {
+            self.exports.invalidate();
+            return;
+        }
+        self.output_dir = path;
+        self.exports.change_source();
+    }
+
+    fn start_local_reads(&mut self, ctx: &egui::Context) {
+        if self.backend.is_dry() {
+            return;
+        }
+        // Scans and the Worker can both acquire the same checkpoint lock.
+        let need_exports = matches!(self.page, Page::Shelf | Page::Storage)
+            || (self.page == Page::Workshop && self.selection.book.is_some());
+        if need_exports && self.current_export_job.is_none() && self.exports.pending() {
+            let root = self.output_dir.clone();
+            self.exports
+                .start(ctx, move |cancel| scan_exports(&root, cancel));
+        }
+        if self.page == Page::Downloads {
+            self.history.start(ctx, read_history);
         }
     }
 
@@ -447,8 +476,18 @@ impl App {
         if book_id.is_empty() {
             return BookState::Missing;
         }
+        if self.exports.error.is_some() {
+            return BookState::Unknown;
+        }
+        if self.exports.pending() {
+            return if self.current_export_job.is_some() {
+                BookState::Deferred
+            } else {
+                BookState::Checking
+            };
+        }
         let mut partial = false;
-        for row in &self.exports {
+        for row in &self.exports.rows {
             if row.book_id == book_id {
                 if row.kind == ExportKind::Done {
                     return BookState::Done;
@@ -608,12 +647,7 @@ impl App {
     }
 
     fn start_verify_exports(&mut self, ctx: &egui::Context) {
-        self.exports_dirty = true;
-        self.ensure_exports_loaded();
-        if !self.exports.iter().any(|r| r.verifiable) {
-            self.set_status("还没有已导出的 EPUB 可以校验。");
-            return;
-        }
+        // The Worker enumerates the current directory and reports empty results too.
         if self.files_busy() {
             self.set_status("当前有任务正在运行，请等待它结束。");
             return;
@@ -836,7 +870,7 @@ impl App {
                                 .color(if active { Color32::WHITE } else { SIDE_TXT })
                                 .size(13.0);
                             let text = if active { text.strong() } else { text };
-                            ui.label(text);
+                            ui.add(egui::Label::new(text).selectable(false));
                         },
                     )
                     .response;
@@ -845,6 +879,14 @@ impl App {
                     ui.scope_id().with(("nav", page as usize)),
                     egui::Sense::click(),
                 );
+                full.widget_info(|| {
+                    egui::WidgetInfo::selected(
+                        egui::Role::Button,
+                        ui.is_enabled(),
+                        active,
+                        page.title(),
+                    )
+                });
                 if full.has_focus() {
                     ui.painter().rect_stroke(
                         row_rect,
@@ -871,9 +913,11 @@ impl App {
             self.switch_page(Page::Workshop);
         } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::J)) {
             self.open_queue_modal();
-        } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F5)) {
-            self.exports_dirty = true;
-            self.history = None;
+        } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F5))
+            && !self.backend.is_dry()
+        {
+            self.exports.invalidate();
+            self.history.invalidate();
             if self.page == Page::Shelf && self.creds_ok {
                 self.start_shelf();
             }
@@ -883,22 +927,24 @@ impl App {
     fn switch_page(&mut self, page: Page) {
         self.page = page;
         self.focus_search = page == Page::Workshop;
-        if page == Page::Downloads {
-            self.history = None;
-            self.history_page = 0;
+        if !self.backend.is_dry() {
+            match page {
+                Page::Downloads => self.history.refresh_if_stale(),
+                Page::Shelf | Page::Storage | Page::Workshop => self.exports.refresh_if_stale(),
+                _ => {}
+            }
         }
         if page == Page::Shelf && self.creds_ok && !self.shelf_loaded && !self.shelf_loading {
             self.start_shelf();
-        }
-        if matches!(page, Page::Shelf | Page::Storage) {
-            self.exports_dirty = true;
-            self.ensure_exports_loaded();
         }
     }
 
     /// 渲染一帧界面。eframe 主程序与离屏截图工具共用这条路径，保证截图与正式界面一致。
     pub fn paint(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        self.exports.poll();
+        self.try_start_export(&ctx);
+        self.history.poll();
         self.drain_events(&ctx);
         self.maybe_periodic_auth_check(&ctx);
         let modal_open = !matches!(self.modal, Modal::None);
@@ -909,10 +955,6 @@ impl App {
         let compact = ui.available_width() < 1100.0;
         let margin = if compact { 14 } else { 20 };
         let sidebar = if compact { 158.0 } else { 186.0 };
-        let workshop = self.page == Page::Workshop;
-        if workshop {
-            self.ensure_exports_loaded();
-        }
         egui::Panel::left("sidebar")
             .exact_size(sidebar)
             .show_separator_line(false)
@@ -923,7 +965,7 @@ impl App {
                 }
                 self.sidebar(ui)
             });
-        if workshop && self.creds_ok {
+        if self.page == Page::Workshop && self.creds_ok {
             egui::Panel::bottom("workshop-footer")
                 .resizable(false)
                 .show_separator_line(false)
@@ -1010,6 +1052,7 @@ impl App {
                 }
             });
         self.show_modals(&ctx);
+        self.start_local_reads(&ctx);
     }
 }
 

@@ -2,6 +2,7 @@ pub mod app;
 pub mod core;
 mod exports;
 mod history;
+mod local_list;
 mod protocol;
 mod queue;
 mod selection;

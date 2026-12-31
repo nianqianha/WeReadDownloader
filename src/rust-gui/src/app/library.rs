@@ -1,9 +1,75 @@
 use super::*;
 
+fn local_header<T>(
+    ui: &mut egui::Ui,
+    title: &str,
+    refresh: &str,
+    list: &LocalList<T>,
+    deferred: bool,
+) -> bool {
+    let refresh_clicked = ui
+        .horizontal(|ui| {
+            ui.label(RichText::new(title).color(INK).size(18.0).strong());
+            ui.add_space(8.0);
+            if let Some(reason) = &list.error {
+                let message = if list.rows.is_empty() {
+                    reason.clone()
+                } else {
+                    format!("刷新失败，仍显示上次结果。{reason}")
+                };
+                bounded_label(ui, &message, ui.available_width() - 110.0, RED);
+            } else if deferred {
+                ui.label(
+                    RichText::new("下载结束后将更新本机文件列表")
+                        .size(12.0)
+                        .color(MUTED),
+                );
+            } else if list.pending() {
+                let message = if list.rows.is_empty() {
+                    "正在读取…"
+                } else {
+                    "正在刷新，当前显示上次结果…"
+                };
+                ui.label(RichText::new(message).size(12.0).color(MUTED));
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let label = if list.error.is_some() {
+                    "重试"
+                } else {
+                    refresh
+                };
+                ui.add_enabled(
+                    !deferred && !list.pending(),
+                    quiet_button(label, 88.0, 30.0),
+                )
+                .clicked()
+            })
+            .inner
+        })
+        .inner;
+    ui.add_space(8.0);
+    hairline(ui, HAIRLINE);
+    ui.add_space(10.0);
+    refresh_clicked
+}
+
 impl App {
+    fn exports_header(&mut self, ui: &mut egui::Ui) {
+        if local_header(
+            ui,
+            self.page.title(),
+            "刷新本机",
+            &self.exports,
+            self.current_export_job.is_some(),
+        ) && !self.backend.is_dry()
+        {
+            self.exports.invalidate();
+            ui.ctx().request_repaint();
+        }
+    }
+
     pub(super) fn shelf_page(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
-        page_header(ui, "我的书架");
-        self.ensure_exports_loaded();
+        self.exports_header(ui);
         egui::ScrollArea::vertical()
             .id_salt("shelf-page-scroll")
             .auto_shrink([false, false])
@@ -11,9 +77,7 @@ impl App {
                 card_frame().show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     self.online_shelf(ui, ctx);
-                    if !self.exports.is_empty() {
-                        self.local_exports(ui, ctx);
-                    }
+                    self.local_exports(ui, ctx);
                 });
             });
     }
@@ -23,9 +87,15 @@ impl App {
             ui.label(RichText::new("微信书架").color(INK).size(13.0).strong());
             ui.add_space(10.0);
             ui.label(
-                RichText::new("点书名查看详情，点右侧按钮下载")
-                    .color(FAINT)
-                    .size(11.0),
+                RichText::new(if self.shelf_loading {
+                    "正在同步微信书架…"
+                } else if self.creds_ok {
+                    "点书名查看详情，点右侧按钮下载"
+                } else {
+                    "未登录"
+                })
+                .color(FAINT)
+                .size(11.0),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui
@@ -178,17 +248,28 @@ impl App {
         ui.add_space(14.0);
         hairline(ui, HAIRLINE);
         ui.add_space(10.0);
+        let busy = self.files_busy() || !self.exports.ready();
         ui.horizontal(|ui| {
             ui.label(RichText::new("本机已导出").color(INK).size(13.0).strong());
             ui.add_space(10.0);
             ui.label(
-                RichText::new("仅清理已确认归属的文件，删除后无法恢复")
-                    .color(FAINT)
-                    .size(11.0),
+                RichText::new(if self.exports.rows.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "共 {} 项 · 仅清理已确认归属的文件，删除后无法恢复",
+                        self.exports.rows.len()
+                    )
+                })
+                .color(FAINT)
+                .size(11.0),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui
-                    .add_enabled(!self.files_busy(), quiet_button("校验 EPUB", 100.0, 30.0))
+                    .add_enabled(
+                        !busy && self.exports.rows.iter().any(|r| r.verifiable),
+                        quiet_button("校验 EPUB", 100.0, 30.0),
+                    )
                     .on_hover_text("逐个检查 EPUB 的结构、目录、图片和附录链接，包含改名文件")
                     .clicked()
                 {
@@ -197,8 +278,20 @@ impl App {
             });
         });
 
-        let busy = self.files_busy();
-        let reclaimable = self.exports.iter().filter(|row| row.reclaimable());
+        if self.exports.rows.is_empty() {
+            let message = if self.current_export_job.is_some() {
+                "下载任务进行中，可在下载工坊查看进度。"
+            } else if self.exports.pending() {
+                "正在扫描下载目录…"
+            } else if self.exports.error.is_some() {
+                "未能读取本机文件，请检查下载目录后重试。"
+            } else {
+                "当前下载目录没有可识别的成品或断点。"
+            };
+            ui.label(RichText::new(message).size(13.0).color(MUTED));
+            return;
+        }
+        let reclaimable = self.exports.rows.iter().filter(|row| row.reclaimable());
         let count = reclaimable.clone().count();
         if count > 0 {
             let reclaim_mb: f64 = reclaimable.map(|r| r.size_mb).sum();
@@ -226,6 +319,7 @@ impl App {
                                 self.modal = Modal::DeleteExports {
                                     rows: self
                                         .exports
+                                        .rows
                                         .iter()
                                         .filter(|r| r.reclaimable())
                                         .cloned()
@@ -243,8 +337,8 @@ impl App {
                 .id_salt("local-exports-scroll")
                 .max_height(220.0)
                 .auto_shrink([false, false])
-                .show_rows(ui, 44.0, self.exports.len(), |ui, range| {
-                    for row in &self.exports[range] {
+                .show_rows(ui, 44.0, self.exports.rows.len(), |ui, range| {
+                    for row in &self.exports.rows[range] {
                         Self::local_row(ui, row, busy, &mut self.modal);
                     }
                 });
@@ -320,126 +414,114 @@ impl App {
     }
 
     pub(super) fn downloads_page(&mut self, ui: &mut egui::Ui) {
-        page_header(ui, "下载记录");
-        egui::ScrollArea::vertical()
-            .id_salt("downloads-page-scroll")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                let history = self.history.get_or_insert_with(|| {
-                    if self.backend.is_dry() {
-                        Ok(Vec::new())
-                    } else {
-                        read_history()
-                    }
-                });
-                let rows = match history {
-                    Ok(rows) => rows,
-                    Err(reason) => {
-                        ui.label(RichText::new(format!("读取下载记录失败：{reason}")).color(RED));
-                        if ui.button("重试").clicked() {
-                            self.history = None;
-                        }
-                        return;
-                    }
+        const PAGE_SIZE: usize = 50;
+        if local_header(ui, "下载记录", "刷新记录", &self.history, false) && !self.backend.is_dry()
+        {
+            self.history.invalidate();
+            ui.ctx().request_repaint();
+        }
+        let count = self.history.rows.len();
+        let pages = count.div_ceil(PAGE_SIZE).max(1);
+        self.history_page = self.history_page.min(pages - 1);
+        let ready = self.history.ready();
+        card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let summary = if ready || count > 0 {
+                    format!("共 {count} 条 · 导出包含全部页面，记录不代表文件仍在本机")
+                } else {
+                    "下载记录来自本机日志和导入的记录".to_string()
                 };
-                let count = rows.len();
-                let pages = count.div_ceil(50).max(1);
-                self.history_page = self.history_page.min(pages - 1);
-                card_frame().show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(format!(
-                                "共 {count} 条下载记录 · 导出包含全部页面，记录不代表文件仍在本机"
-                            ))
-                            .color(FAINT)
-                            .size(11.0),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.add(quiet_button("导入记录", 84.0, 30.0)).clicked() {
-                                self.history_path_input =
-                                    default_history_path().to_string_lossy().to_string();
-                                self.history_error.clear();
-                                self.modal = Modal::History { export: false };
-                            }
-                            ui.add_space(6.0);
-                            if ui.add(quiet_button("导出记录", 84.0, 30.0)).clicked() {
-                                self.history_path_input =
-                                    default_history_path().to_string_lossy().to_string();
-                                self.history_error.clear();
-                                self.modal = Modal::History { export: true };
-                            }
-                        });
-                    });
-                    ui.add_space(8.0);
-                    if rows.is_empty() {
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(ui.available_width(), 220.0),
-                            Layout::centered_and_justified(egui::Direction::TopDown),
-                            |ui| {
-                                ui.label(
-                                    RichText::new(
-                                        "还没有下载记录。\n\n每次完成的下载会在这里留一条。",
-                                    )
-                                    .color(FAINT)
-                                    .size(13.0),
-                                );
-                            },
-                        );
-                    } else {
-                        if pages > 1 {
-                            ui.horizontal(|ui| {
-                                if ui
-                                    .add_enabled(
-                                        self.history_page > 0,
-                                        quiet_button("上一页", 74.0, 28.0),
-                                    )
-                                    .clicked()
-                                {
-                                    self.history_page -= 1;
-                                }
-                                ui.label(format!("第 {} / {} 页", self.history_page + 1, pages));
-                                if ui
-                                    .add_enabled(
-                                        self.history_page + 1 < pages,
-                                        quiet_button("下一页", 74.0, 28.0),
-                                    )
-                                    .clicked()
-                                {
-                                    self.history_page += 1;
-                                }
-                            });
-                            ui.add_space(8.0);
-                        }
-                        for entry in rows.iter().skip(self.history_page * 50).take(50) {
-                            ui.horizontal(|ui| {
-                                let stamp = chrono::DateTime::parse_from_rfc3339(&entry.stamp)
-                                    .map(|t| {
-                                        t.with_timezone(&Local)
-                                            .format("%Y-%m-%d %H:%M:%S")
-                                            .to_string()
-                                    })
-                                    .unwrap_or_else(|_| entry.stamp.clone());
-                                bounded_label(ui, &stamp, 190.0, ACCENT);
-                                let title = if entry.title.is_empty() {
-                                    &entry.line
-                                } else {
-                                    &entry.title
-                                };
-                                bounded_label(ui, title, ui.available_width() - 205.0, INK);
-                                if !entry.book_id.is_empty() {
-                                    bounded_label(
-                                        ui,
-                                        &format!("ID {}", entry.book_id),
-                                        186.0,
-                                        MUTED,
-                                    );
-                                }
-                            });
+                ui.label(RichText::new(summary).color(FAINT).size(12.0));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    for (export, label) in [(false, "导入记录"), (true, "导出记录")] {
+                        if ui
+                            .add_enabled(ready, quiet_button(label, 84.0, 30.0))
+                            .clicked()
+                        {
+                            self.history_path_input =
+                                default_history_path().to_string_lossy().into_owned();
+                            self.history_error.clear();
+                            self.modal = Modal::History { export };
                         }
                     }
                 });
             });
+            ui.add_space(8.0);
+            if count == 0 {
+                if ready {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(ui.available_width(), 160.0),
+                        Layout::centered_and_justified(egui::Direction::TopDown),
+                        |ui| {
+                            ui.label(
+                                RichText::new(
+                                    "还没有下载记录。下载完成后会自动记录，也可以导入以前的记录。",
+                                )
+                                .color(MUTED)
+                                .size(13.0),
+                            );
+                        },
+                    );
+                }
+                return;
+            }
+
+            // Keep paging controls visible while the rows scroll.
+            if pages > 1 {
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(self.history_page > 0, quiet_button("上一页", 74.0, 28.0))
+                        .clicked()
+                    {
+                        self.history_page -= 1;
+                    }
+                    ui.label(format!("第 {} / {} 页", self.history_page + 1, pages));
+                    if ui
+                        .add_enabled(
+                            self.history_page + 1 < pages,
+                            quiet_button("下一页", 74.0, 28.0),
+                        )
+                        .clicked()
+                    {
+                        self.history_page += 1;
+                    }
+                });
+                ui.add_space(6.0);
+            }
+            let columns = |ui: &mut egui::Ui, time: &str, title: &str, id: &str, heading: bool| {
+                ui.horizontal(|ui| {
+                    let color = if heading { MUTED } else { INK };
+                    bounded_label(ui, time, 168.0, if heading { MUTED } else { ACCENT });
+                    bounded_label(ui, title, ui.available_width() - 170.0, color);
+                    bounded_label(ui, id, 148.0, MUTED);
+                });
+            };
+            columns(ui, "完成时间", "书名", "书籍 ID", true);
+            hairline(ui, HAIRLINE);
+            let first = self.history_page * PAGE_SIZE;
+            let entries = &self.history.rows[first..count.min(first + PAGE_SIZE)];
+            egui::ScrollArea::vertical()
+                .id_salt(("history-rows", self.history_page))
+                .auto_shrink([false, true])
+                .show_rows(ui, 24.0, entries.len(), |ui, range| {
+                    for entry in &entries[range] {
+                        let stamp = chrono::DateTime::parse_from_rfc3339(&entry.stamp)
+                            .map(|t| {
+                                t.with_timezone(&Local)
+                                    .format("%Y-%m-%d %H:%M:%S")
+                                    .to_string()
+                            })
+                            .unwrap_or_else(|_| entry.stamp.clone());
+                        let title = if entry.title.is_empty() {
+                            &entry.line
+                        } else {
+                            &entry.title
+                        };
+                        columns(ui, &stamp, title, &entry.book_id, false);
+                    }
+                });
+        });
     }
 
     pub(super) fn runlog_page(&mut self, ui: &mut egui::Ui) {
@@ -484,8 +566,10 @@ impl App {
     }
 
     pub(super) fn storage_page(&mut self, ui: &mut egui::Ui) {
-        self.ensure_exports_loaded();
-        page_header(ui, "存储占用");
+        self.exports_header(ui);
+        if self.exports.rows.is_empty() && !self.exports.ready() {
+            return;
+        }
         egui::ScrollArea::vertical()
             .id_salt("storage-page-scroll")
             .auto_shrink([false, false])
@@ -497,7 +581,7 @@ impl App {
                     let mut total_mb = 0.0;
                     let mut reclaim_mb = 0.0;
                     let mut thoughts_mb = 0.0;
-                    for row in &self.exports {
+                    for row in &self.exports.rows {
                         total_mb += row.size_mb;
                         if row.kind == ExportKind::Done {
                             count += 1;
@@ -547,6 +631,8 @@ impl App {
                     }
                     ui.add_space(8.0);
                     ui.label(RichText::new(note).color(FAINT).size(12.0));
+                    ui.add_space(4.0);
+                    bounded_label(ui, &format!("下载目录：{}", self.output_dir.display()), ui.available_width(), MUTED);
                 });
             });
     }

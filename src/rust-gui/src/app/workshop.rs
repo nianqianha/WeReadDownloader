@@ -51,7 +51,6 @@ impl App {
     }
 
     pub(super) fn workshop_page(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
-        self.ensure_exports_loaded();
         ui.horizontal(|ui| {
             ui.label(RichText::new("下载工坊").color(INK).size(18.0).strong());
             ui.add_space(16.0);
@@ -488,14 +487,26 @@ impl App {
         let state_tint = match state {
             BookState::Done => ACCENT,
             BookState::Partial => AMBER,
-            BookState::Missing => FAINT,
+            BookState::Unknown => RED,
+            BookState::Missing | BookState::Checking | BookState::Deferred => FAINT,
         };
         ui.horizontal_top(|ui| {
             cover_box(ui, cover.as_ref(), Vec2::new(72.0, 88.0));
             ui.add_space(16.0);
             ui.vertical(|ui| {
                 if self.selection.book.is_some() {
-                    ui.label(RichText::new(&title).color(INK).size(18.0).strong());
+                    // Keep the book ID and introduction in view. egui shows
+                    // the full text on hover when a label is truncated.
+                    let text = egui::WidgetText::from(
+                        RichText::new(&title).color(INK).size(18.0).strong(),
+                    );
+                    let mut job = Arc::unwrap_or_clone(text.into_layout_job(
+                        ui.style(),
+                        egui::FontSelection::Default,
+                        ui.text_valign(),
+                    ));
+                    job.wrap.max_rows = 2;
+                    ui.add(egui::Label::new(job).wrap());
                 } else {
                     ui.label(
                         RichText::new(&title)
@@ -505,11 +516,16 @@ impl App {
                 }
                 ui.add_space(4.0);
                 if !author.is_empty() {
-                    ui.label(RichText::new(&author).color(MUTED).size(12.0));
+                    ui.add(
+                        egui::Label::new(RichText::new(&author).color(MUTED).size(12.0)).truncate(),
+                    );
                     ui.add_space(2.0);
                 }
                 if !category.is_empty() {
-                    ui.label(RichText::new(&category).color(MUTED).size(12.0));
+                    ui.add(
+                        egui::Label::new(RichText::new(&category).color(MUTED).size(12.0))
+                            .truncate(),
+                    );
                     ui.add_space(2.0);
                 }
                 if !rating.is_empty() {

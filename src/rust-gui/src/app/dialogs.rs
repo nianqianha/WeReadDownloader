@@ -80,9 +80,7 @@ impl App {
                 });
             match result {
                 Ok(path) => {
-                    self.output_dir = path;
-                    self.exports.clear();
-                    self.exports_dirty = true;
+                    self.change_output_dir(path);
                     self.output_dir_error.clear();
                     self.set_status(format!("已切换下载目录至 {}", self.output_dir.display()));
                     self.modal = Modal::None;
@@ -98,9 +96,7 @@ impl App {
                 self.modal = Modal::OutputDir;
                 return;
             }
-            self.output_dir = core::default_output_dir();
-            self.exports.clear();
-            self.exports_dirty = true;
+            self.change_output_dir(core::default_output_dir());
             self.output_dir_input = self.output_dir.to_string_lossy().to_string();
             self.output_dir_error.clear();
             self.set_status(format!("下载目录已恢复默认：{}", self.output_dir.display()));
@@ -176,8 +172,11 @@ impl App {
         if submit {
             let result = normalize_user_path(&self.history_path_input).and_then(|path| {
                 if export {
-                    export_history_to(&path)
-                        .map(|n| format!("已导出 {n} 条下载记录到：{}", path.display()))
+                    export_history_to(&path).map(|rows| {
+                        let n = rows.len();
+                        self.history = LocalList::loaded(rows);
+                        format!("已导出 {n} 条下载记录到：{}", path.display())
+                    })
                 } else {
                     import_history_from(&path).map(|n| n.to_string())
                 }
@@ -185,8 +184,10 @@ impl App {
             match result {
                 Ok(message) => {
                     self.history_error.clear();
-                    self.history = None;
-                    self.history_page = 0;
+                    if !export {
+                        self.history.invalidate();
+                        self.history_page = 0;
+                    }
                     self.set_status(message.clone());
                     self.modal = Modal::Notice {
                         title: "下载记录".into(),
@@ -345,8 +346,7 @@ impl App {
                     ),
                 );
             }
-            self.exports_dirty = true;
-            self.ensure_exports_loaded();
+            self.exports.clear();
             if !failed.is_empty() {
                 let summary = format!(
                     "已删除 {} 项，另有 {} 项清理未完成。",
@@ -417,7 +417,7 @@ impl App {
                     Err(e) => self.set_status(format!("无法删除想法数据：{e}")),
                 }
             }
-            self.exports_dirty = true;
+            self.exports.clear();
         } else if !close {
             self.modal = Modal::DeleteThoughts { row };
         }
