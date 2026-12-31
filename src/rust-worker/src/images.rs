@@ -246,9 +246,41 @@ pub fn extract_images(
         return Err(crate::http_client::status_error(resp.status, &tar_url, ""));
     }
     if resp.body.len() > ARCHIVE_LIMIT {
-        return Err(EngErr::Msg("chapter image archive exceeds 128 MiB".into()));
+        return Err(EngErr::Msg(format!(
+            "chapter image archive exceeds {} MiB",
+            ARCHIVE_LIMIT / (1024 * 1024)
+        )));
     }
-    let body = resp.body;
+    extract_archive(&resp.body, &uid, state, ARCHIVE_LIMITS)
+}
+
+#[derive(Clone, Copy)]
+struct ArchiveLimits {
+    entry: usize,
+    total: usize,
+    entries: usize,
+    tar_overhead: usize,
+}
+
+const ARCHIVE_LIMITS: ArchiveLimits = ArchiveLimits {
+    entry: ARCHIVE_ENTRY_LIMIT,
+    total: ARCHIVE_TOTAL_LIMIT,
+    entries: ARCHIVE_MAX_ENTRIES,
+    tar_overhead: ARCHIVE_TAR_OVERHEAD_LIMIT,
+};
+
+impl ArchiveLimits {
+    fn exceeded(self, used: usize, size: u64) -> bool {
+        size > self.entry as u64 || used.saturating_add(size as usize) > self.total
+    }
+}
+
+fn extract_archive(
+    body: &[u8],
+    uid: &str,
+    state: &mut ImageState,
+    limits: ArchiveLimits,
+) -> EResult<(HashMap<String, String>, Vec<String>)> {
     let mut mapped: HashMap<String, String> = HashMap::new();
     let mut dropped: Vec<String> = Vec::new();
 
@@ -257,17 +289,13 @@ pub fn extract_images(
                         state: &mut ImageState,
                         mapped: &mut HashMap<String, String>,
                         dropped: &mut Vec<String>| {
-        if data.len() > ARCHIVE_ENTRY_LIMIT {
-            dropped.push(format!("oversize {entry_name}"));
-            mapped.insert(entry_name, String::new());
-            return;
-        }
         if ext_with_dot(data).is_none() {
             return;
         }
-        match save_image_data(data, state, &entry_name, &uid) {
-            Err(_len) => {
-                dropped.push(format!("oversize {entry_name} (66.0 MiB)"));
+        match save_image_data(data, state, &entry_name, uid) {
+            Err(len) => {
+                let mib = len as f64 / (1024.0 * 1024.0);
+                dropped.push(format!("oversize {entry_name} ({mib:.1} MiB)"));
                 mapped.insert(entry_name, String::new());
             }
             Ok(Some(target)) => {
@@ -278,187 +306,89 @@ pub fn extract_images(
         }
     };
 
-    let mut zip_ok = false;
     let mut total_uncompressed = 0usize;
-    let mut entry_count = 0usize;
-    if let Ok(mut archive) = zip::ZipArchive::new(std::io::Cursor::new(&body[..])) {
-        zip_ok = true;
+    if let Ok(mut archive) = zip::ZipArchive::new(std::io::Cursor::new(body)) {
         for i in 0..archive.len() {
-            entry_count += 1;
-            if entry_count > ARCHIVE_MAX_ENTRIES {
+            if i >= limits.entries {
                 dropped.push("archive-entry-limit".into());
                 break;
             }
-            let size;
-            let entry_name;
-            let mut data = Vec::new();
-            {
-                let mut entry = match archive.by_index(i) {
-                    Ok(e) => e,
-                    Err(_) => continue,
-                };
-                if entry.is_dir() {
-                    continue;
-                }
-                entry_name = basename(entry.name());
-                size = entry.size();
-                if size as usize > ARCHIVE_ENTRY_LIMIT
-                    || total_uncompressed.saturating_add(size as usize) > ARCHIVE_TOTAL_LIMIT
-                {
-                    dropped.push(format!("oversize {entry_name}"));
-                    mapped.insert(entry_name, String::new());
-                    continue;
-                }
-                let mut limited = (&mut entry).take((ARCHIVE_ENTRY_LIMIT as u64) + 1);
-                if limited.read_to_end(&mut data).is_err() {
-                    continue;
-                }
+            let Ok(entry) = archive.by_index(i) else {
+                continue;
+            };
+            if entry.is_dir() {
+                continue;
             }
-            if data.len() > ARCHIVE_ENTRY_LIMIT
-                || total_uncompressed.saturating_add(data.len()) > ARCHIVE_TOTAL_LIMIT
-            {
+            let entry_name = basename(entry.name());
+            if limits.exceeded(total_uncompressed, entry.size()) {
                 dropped.push(format!("oversize {entry_name}"));
                 mapped.insert(entry_name, String::new());
                 continue;
             }
-            total_uncompressed = total_uncompressed.saturating_add(data.len());
+            let mut data = Vec::new();
+            if entry
+                .take(limits.entry as u64 + 1)
+                .read_to_end(&mut data)
+                .is_err()
+            {
+                continue;
+            }
+            if limits.exceeded(total_uncompressed, data.len() as u64) {
+                dropped.push(format!("oversize {entry_name}"));
+                mapped.insert(entry_name, String::new());
+                continue;
+            }
+            total_uncompressed += data.len();
             handle_entry(entry_name, &data, state, &mut mapped, &mut dropped);
         }
-    }
-    if !zip_ok {
-        let gz = body.len() >= 2 && body[0] == 0x1f && body[1] == 0x8b;
-        let mut tar_err: Option<String> = None;
-        let tar_limit = ARCHIVE_TOTAL_LIMIT.saturating_add(ARCHIVE_TAR_OVERHEAD_LIMIT);
-        if gz {
-            let decoder = BoundedReader::new(
-                flate2::read::GzDecoder::new(std::io::Cursor::new(&body[..])),
-                tar_limit,
-            );
-            let mut archive = tar::Archive::new(decoder);
-            match archive.entries() {
-                Ok(entries) => {
-                    for entry in entries {
-                        let mut entry = match entry {
-                            Ok(e) => e,
-                            Err(e) => {
-                                tar_err = Some(e.to_string());
-                                break;
-                            }
-                        };
-                        entry_count += 1;
-                        if entry_count > ARCHIVE_MAX_ENTRIES {
-                            dropped.push("archive-entry-limit".into());
-                            break;
-                        }
-                        let path = entry
-                            .path()
-                            .map(|p| p.to_string_lossy().to_string())
-                            .unwrap_or_default();
-                        let size = entry.size();
-                        if !entry.header().entry_type().is_file() {
-                            if size as usize > ARCHIVE_ENTRY_LIMIT
-                                || total_uncompressed.saturating_add(size as usize)
-                                    > ARCHIVE_TOTAL_LIMIT
-                            {
-                                dropped.push("archive-nonfile-oversize".into());
-                                break;
-                            }
-                            total_uncompressed = total_uncompressed.saturating_add(size as usize);
-                            continue;
-                        }
-                        let entry_name = basename(&path);
-                        let mut data = Vec::new();
-                        if size as usize > ARCHIVE_ENTRY_LIMIT
-                            || total_uncompressed.saturating_add(size as usize)
-                                > ARCHIVE_TOTAL_LIMIT
-                        {
-                            dropped.push(format!("oversize {entry_name}"));
-                            mapped.insert(entry_name, String::new());
-                            break;
-                        }
-                        let mut limited = (&mut entry).take((ARCHIVE_ENTRY_LIMIT as u64) + 1);
-                        if limited.read_to_end(&mut data).is_err() {
-                            tar_err = Some("tar entry read failed".into());
-                            break;
-                        }
-                        if data.len() > ARCHIVE_ENTRY_LIMIT
-                            || total_uncompressed.saturating_add(data.len()) > ARCHIVE_TOTAL_LIMIT
-                        {
-                            dropped.push(format!("oversize {entry_name}"));
-                            mapped.insert(entry_name, String::new());
-                            continue;
-                        }
-                        total_uncompressed = total_uncompressed.saturating_add(data.len());
-                        handle_entry(entry_name, &data, state, &mut mapped, &mut dropped);
-                    }
-                }
-                Err(e) => tar_err = Some(e.to_string()),
-            }
+    } else {
+        let source: Box<dyn Read + '_> = if body.starts_with(b"\x1f\x8b") {
+            Box::new(flate2::read::GzDecoder::new(body))
         } else {
-            let decoder = BoundedReader::new(std::io::Cursor::new(&body[..]), tar_limit);
-            let mut archive = tar::Archive::new(decoder);
-            match archive.entries() {
-                Ok(entries) => {
-                    for entry in entries {
-                        let mut entry = match entry {
-                            Ok(e) => e,
-                            Err(e) => {
-                                tar_err = Some(e.to_string());
-                                break;
-                            }
-                        };
-                        entry_count += 1;
-                        if entry_count > ARCHIVE_MAX_ENTRIES {
-                            dropped.push("archive-entry-limit".into());
-                            break;
-                        }
-                        let path = entry
-                            .path()
-                            .map(|p| p.to_string_lossy().to_string())
-                            .unwrap_or_default();
-                        let size = entry.size();
-                        if !entry.header().entry_type().is_file() {
-                            if size as usize > ARCHIVE_ENTRY_LIMIT
-                                || total_uncompressed.saturating_add(size as usize)
-                                    > ARCHIVE_TOTAL_LIMIT
-                            {
-                                dropped.push("archive-nonfile-oversize".into());
-                                break;
-                            }
-                            total_uncompressed = total_uncompressed.saturating_add(size as usize);
-                            continue;
-                        }
-                        let entry_name = basename(&path);
-                        let mut data = Vec::new();
-                        if size as usize > ARCHIVE_ENTRY_LIMIT
-                            || total_uncompressed.saturating_add(size as usize)
-                                > ARCHIVE_TOTAL_LIMIT
-                        {
-                            dropped.push(format!("oversize {entry_name}"));
-                            mapped.insert(entry_name, String::new());
-                            break;
-                        }
-                        let mut limited = (&mut entry).take((ARCHIVE_ENTRY_LIMIT as u64) + 1);
-                        if limited.read_to_end(&mut data).is_err() {
-                            tar_err = Some("tar entry read failed".into());
-                            break;
-                        }
-                        if data.len() > ARCHIVE_ENTRY_LIMIT
-                            || total_uncompressed.saturating_add(data.len()) > ARCHIVE_TOTAL_LIMIT
-                        {
-                            dropped.push(format!("oversize {entry_name}"));
-                            mapped.insert(entry_name, String::new());
-                            continue;
-                        }
-                        total_uncompressed = total_uncompressed.saturating_add(data.len());
-                        handle_entry(entry_name, &data, state, &mut mapped, &mut dropped);
-                    }
-                }
-                Err(e) => tar_err = Some(e.to_string()),
+            Box::new(body)
+        };
+        // Bound the decoded stream, including headers and skipped entries.
+        let tar_limit = limits.total.saturating_add(limits.tar_overhead);
+        let mut archive = tar::Archive::new(BoundedReader::new(source, tar_limit));
+        let unreadable = |error| EngErr::Msg(format!("image archive unreadable: {error}"));
+        for (i, entry) in archive.entries().map_err(unreadable)?.enumerate() {
+            let entry = entry.map_err(unreadable)?;
+            if i >= limits.entries {
+                dropped.push("archive-entry-limit".into());
+                break;
             }
-        }
-        if let Some(e) = tar_err {
-            return Err(EngErr::Msg(format!("image archive unreadable: {e}")));
+            let size = entry.size();
+            if !entry.header().entry_type().is_file() {
+                if limits.exceeded(total_uncompressed, size) {
+                    dropped.push("archive-nonfile-oversize".into());
+                    break;
+                }
+                total_uncompressed += size as usize;
+                continue;
+            }
+            let entry_name = entry
+                .path()
+                .map(|p| basename(&p.to_string_lossy()))
+                .unwrap_or_default();
+            if limits.exceeded(total_uncompressed, size) {
+                dropped.push(format!("oversize {entry_name}"));
+                mapped.insert(entry_name, String::new());
+                break;
+            }
+            let mut data = Vec::new();
+            entry
+                .take(limits.entry as u64 + 1)
+                .read_to_end(&mut data)
+                .map_err(|_| {
+                    EngErr::Msg("image archive unreadable: tar entry read failed".into())
+                })?;
+            if limits.exceeded(total_uncompressed, data.len() as u64) {
+                dropped.push(format!("oversize {entry_name}"));
+                mapped.insert(entry_name, String::new());
+                continue;
+            }
+            total_uncompressed += data.len();
+            handle_entry(entry_name, &data, state, &mut mapped, &mut dropped);
         }
     }
     Ok((mapped, dropped))
@@ -1160,5 +1090,207 @@ mod tests {
         assert_eq!(basename("..\\..\\evil.png"), "evil.png");
         assert_eq!(basename("/abs/path/img.jpg"), "img.jpg");
         assert_eq!(basename("folder/sub/img.png"), "img.png");
+    }
+}
+
+#[cfg(test)]
+mod archive_tests {
+    use super::*;
+    use flate2::{write::GzEncoder, Compression};
+    use std::io::Write;
+    use tar::{EntryType, Header};
+
+    fn header(path: &str, kind: EntryType, size: usize) -> Header {
+        let mut h = Header::new_gnu();
+        h.set_path(path).unwrap();
+        h.set_entry_type(kind);
+        h.set_size(size as u64);
+        h.set_cksum();
+        h
+    }
+
+    fn gzip(data: &[u8]) -> Vec<u8> {
+        let mut out = GzEncoder::new(Vec::new(), Compression::fast());
+        out.write_all(data).unwrap();
+        out.finish().unwrap()
+    }
+
+    fn extract(data: &[u8]) -> EResult<(HashMap<String, String>, Vec<String>)> {
+        extract_with(data, ARCHIVE_LIMITS)
+    }
+
+    fn extract_with(
+        data: &[u8],
+        limits: ArchiveLimits,
+    ) -> EResult<(HashMap<String, String>, Vec<String>)> {
+        let root = crate::util::unique_temp_sibling(&std::env::temp_dir().join("archive-test"));
+        fs::create_dir(&root).unwrap();
+        let mut state = ImageState::new(&root, &root.join("dead.json"));
+        let result = extract_archive(data, "77", &mut state, limits);
+        fs::remove_dir_all(root).unwrap();
+        result
+    }
+
+    #[test]
+    fn both_tar_formats_map_images_and_deduplicate_bytes() {
+        let mut tar = tar::Builder::new(Vec::new());
+        for (name, data) in [
+            ("a/pic.gif", b"GIF89a-one".as_slice()),
+            ("b/copy.gif", b"GIF89a-one"),
+            ("c/pic.gif", b"GIF89a-two"),
+            ("not-an-image.gif", b"plain text"),
+        ] {
+            tar.append(&header(name, EntryType::Regular, data.len()), data)
+                .unwrap();
+        }
+        let tar = tar.into_inner().unwrap();
+        for body in [&tar, &gzip(&tar)] {
+            let (mapped, dropped) = extract(body).unwrap();
+            assert!(dropped.is_empty());
+            assert_eq!(mapped["copy.gif"], "../images/77-pic.gif");
+            assert_eq!(mapped["pic.gif"], "../images/77-pic-2.gif");
+            assert_eq!(mapped["77-pic.gif"], mapped["copy.gif"]);
+            assert!(!mapped.contains_key("not-an-image.gif"));
+        }
+    }
+
+    #[test]
+    fn both_tar_formats_stop_at_oversized_headers_and_entry_limit() {
+        for kind in [EntryType::Regular, EntryType::Directory] {
+            let h = header("a/file", kind, ARCHIVE_ENTRY_LIMIT + 1);
+            for data in [h.as_bytes().as_slice(), &gzip(h.as_bytes())] {
+                let (mapped, dropped) = extract(data).unwrap();
+                if kind.is_file() {
+                    assert_eq!(mapped["file"], "");
+                    assert_eq!(dropped, ["oversize file"]);
+                } else {
+                    assert!(mapped.is_empty());
+                    assert_eq!(dropped, ["archive-nonfile-oversize"]);
+                }
+            }
+        }
+        let h = header("dir", EntryType::Directory, 0);
+        let mut tar = tar::Builder::new(Vec::new());
+        for _ in 1..ARCHIVE_MAX_ENTRIES {
+            tar.append(&h, std::io::empty()).unwrap();
+        }
+        for name in ["last.gif", "excess.gif"] {
+            tar.append(&header(name, EntryType::Regular, 6), b"GIF89a".as_slice())
+                .unwrap();
+        }
+        let tar = tar.into_inner().unwrap();
+        for data in [&tar, &gzip(&tar)] {
+            let (mapped, dropped) = extract(data).unwrap();
+            assert_eq!(mapped["last.gif"], "../images/77-last.gif");
+            assert!(!mapped.contains_key("excess.gif"));
+            assert_eq!(dropped, ["archive-entry-limit"]);
+        }
+    }
+
+    #[test]
+    fn broken_tar_fails_even_after_a_valid_image() {
+        let mut tar = header("ok.gif", EntryType::Regular, 6).as_bytes().to_vec();
+        tar.extend_from_slice(b"GIF89a");
+        tar.resize(1024, 0);
+        tar.extend_from_slice(header("missing.gif", EntryType::Regular, 24).as_bytes());
+        tar.extend_from_slice(b"short");
+        for data in [&tar, &gzip(&tar)] {
+            // tar may detect the short payload only when advancing to the next header.
+            let err = extract(data).unwrap_err();
+            assert!(err.to_string().starts_with("image archive unreadable:"));
+            // Allow the first header and part of the payload, then fail inside read_to_end.
+            let limits = ArchiveLimits {
+                total: 32,
+                tar_overhead: 512 - 32 + 4,
+                ..ARCHIVE_LIMITS
+            };
+            assert_eq!(
+                extract_with(data, limits).unwrap_err().to_string(),
+                "image archive unreadable: tar entry read failed"
+            );
+        }
+        for data in [b"bad tar".as_slice(), b"\x1f\x8bbad gzip"] {
+            assert!(extract(data)
+                .unwrap_err()
+                .to_string()
+                .starts_with("image archive unreadable:"));
+        }
+    }
+
+    #[test]
+    fn tar_counts_skipped_data_and_bounds_the_decoded_stream() {
+        let mut tar = tar::Builder::new(Vec::new());
+        for (name, kind) in [
+            ("other", EntryType::Symlink),
+            ("one.gif", EntryType::Regular),
+            ("two.gif", EntryType::Regular),
+        ] {
+            tar.append(&header(name, kind, 6), b"GIF89a".as_slice())
+                .unwrap();
+        }
+        let tar = tar.into_inner().unwrap();
+        for body in [&tar, &gzip(&tar)] {
+            let limits = ArchiveLimits {
+                entry: 6,
+                total: 12,
+                ..ARCHIVE_LIMITS
+            };
+            let (mapped, dropped) = extract_with(body, limits).unwrap();
+            assert_eq!(mapped["one.gif"], "../images/77-one.gif");
+            assert_eq!(mapped["two.gif"], "");
+            assert_eq!(dropped, ["oversize two.gif"]);
+            let tight = ArchiveLimits {
+                tar_overhead: 500,
+                ..limits
+            };
+            let err = extract_with(body, tight).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("archive decompression exceeds limit"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn zip_skips_oversize_and_damaged_entries_and_keeps_later_images() {
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let stored = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        for (name, data) in [
+            ("big.gif", "GIF89a-long"),
+            ("broken.gif", "GIF89a-bad"),
+            ("good.gif", "GIF89a-img"),
+            ("over-total.gif", "GIF89a-end"),
+            ("small.gif", "GIF87a"),
+            ("excess.gif", "GIF89a"),
+        ] {
+            zip.start_file(name, stored).unwrap();
+            zip.write_all(data.as_bytes()).unwrap();
+        }
+        let mut data = zip.finish().unwrap().into_inner();
+        let bad = data.windows(10).position(|v| v == b"GIF89a-bad").unwrap();
+        data[bad + 9] ^= 1;
+        let limits = ArchiveLimits {
+            entry: 10,
+            total: 16,
+            entries: 5,
+            ..ARCHIVE_LIMITS
+        };
+        let (mapped, dropped) = extract_with(&data, limits).unwrap();
+        assert_eq!(mapped["big.gif"], "");
+        assert!(!mapped.contains_key("broken.gif"));
+        assert_eq!(mapped["good.gif"], "../images/77-good.gif");
+        assert_eq!(mapped["over-total.gif"], "");
+        assert_eq!(mapped["small.gif"], "../images/77-small.gif");
+        assert!(!mapped.contains_key("excess.gif"));
+        assert_eq!(
+            dropped,
+            [
+                "oversize big.gif",
+                "oversize over-total.gif",
+                "archive-entry-limit"
+            ]
+        );
     }
 }
