@@ -599,6 +599,8 @@ fn queue_preserves_selection_and_failed_book_across_a_pause_and_a_single_downloa
     let second = job_id(&app, JobAction::Export);
     assert_eq!(app.jobs[&second].book_id, b.book_id);
     assert_eq!(app.queue.failed(), 1);
+    app.handle_line(second, "[2/8] Fetching chapter UID 37");
+    assert_eq!(app.progress, 0.25);
     app.pause_or_stop(&ctx);
     end(&mut app, &ctx, second, -1);
     assert!(app.queue.paused());
@@ -618,6 +620,11 @@ fn queue_preserves_selection_and_failed_book_across_a_pause_and_a_single_downloa
     app.start_queue(&ctx);
     let resumed = job_id(&app, JobAction::Export);
     assert_eq!(app.jobs[&resumed].book_id, b.book_id);
+    assert_eq!(app.progress, 0.0);
+    app.handle_line(second, "[8/8] Fetching chapter UID 50");
+    assert_eq!(app.progress, 0.0, "ignore events from the paused job");
+    app.handle_line(resumed, "[3/8] Fetching chapter UID 38");
+    assert_eq!(app.progress, 0.375);
     assert_eq!(app.queue.failed(), 1);
     let root = std::env::temp_dir().join(format!(
         "weread-test-queue-{}-{}",

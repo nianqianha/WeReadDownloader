@@ -16,7 +16,7 @@ use crate::lua_rt;
 use crate::util::{atomic_text, body_fragment, join_url, json_dumps_py, read_text, safe_name};
 use regex::Regex;
 use serde_json::{json, Map, Value};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -63,8 +63,8 @@ fn download_one(
     body_path: &Path,
     review_path: &Path,
     css_path: &Path,
-    images_state: &Mutex<ImageState>,
-    state: &Mutex<Value>,
+    images_state: &mut ImageState,
+    state: &mut Value,
     state_path: &Path,
     want_thoughts: bool,
     want_underlines: bool,
@@ -168,31 +168,26 @@ fn download_one(
     }
     let referer = api.reader_url(book_id, Some(&uid)).map_err(EngErr::Msg)?;
     let ((mut image_map, mut archive_dropped), (processed, remote_map, remote_dropped)) = {
-        let mut imgs = images_state
-            .lock()
-            .map_err(|_| EngErr::Msg("image state lock poisoned".into()))?;
         let result = (|| -> EResult<_> {
             let ext = images::extract_images(
                 chapter,
                 &mut api.http,
                 &referer,
-                &mut imgs,
+                images_state,
                 &api.env.web_base,
             )?;
             let rem = images::download_remote_images(
                 &processed,
                 &mut api.http,
                 &referer,
-                &mut imgs,
+                images_state,
                 &uid,
                 &api.env.web_base,
             )?;
             Ok((ext, rem))
         })();
-        let mut st = state
-            .lock()
-            .map_err(|_| EngErr::Msg("state lock poisoned".into()))?;
-        assets::save_downloads(&imgs, &mut st, state_path)?;
+        // An error can leave successfully staged images. Record them before retrying.
+        assets::save_downloads(images_state, state, state_path)?;
         result?
     };
     image_map.extend(remote_map);
@@ -276,20 +271,37 @@ fn download_one(
     fs::rename(&temp_body, body_path)?;
     fs::rename(&temp_review, review_path)?;
     fs::rename(&temp_css, css_path)?;
-    {
-        let mut st = state
-            .lock()
-            .map_err(|_| EngErr::Msg("state lock poisoned".into()))?;
-        if let Some(obj) = st.as_object_mut() {
-            let completed = int_val(obj.get("completed").unwrap_or(&Value::Null));
-            obj.insert("completed".into(), json!(completed + 1));
-        }
-        atomic_text(state_path, &json_dumps_py(&st))?;
+    if let Some(obj) = state.as_object_mut() {
+        let completed = int_val(obj.get("completed").unwrap_or(&Value::Null));
+        obj.insert("completed".into(), json!(completed + 1));
     }
+    atomic_text(state_path, &json_dumps_py(state))?;
     api.persist_cookies();
     Ok(())
 }
 
+// Keep the original catalog indices across gaps in a resumed download.
+// Finish the retries for one chapter before starting the next.
+fn download_pending(
+    pending: Vec<(usize, &Value)>,
+    mut download: impl FnMut(usize, &Value) -> EResult<()>,
+) -> (HashMap<String, String>, bool) {
+    // Only the shared retry API takes mutexes. No chapter state is shared.
+    let throttle = Mutex::new(Throttle::new(1));
+    let unresolved = Mutex::new(HashMap::new());
+    for (index, chapter) in pending {
+        let uid = s(chapter.get("chapterUid").unwrap_or(&Value::Null));
+        run_chapter_with_retries(&uid, || download(index, chapter), &throttle, &unresolved);
+    }
+    let failures = unresolved.into_inner().unwrap();
+    let throttled = !failures.is_empty()
+        && failures
+            .values()
+            .all(|reason| reason == crate::engine::RATE_LIMIT_EXHAUSTED);
+    (failures, throttled)
+}
+
+/// The jobs argument is retained for existing callers. Exports are always serial.
 pub fn export_book(
     book_id: &str,
     output: &Path,
@@ -301,8 +313,6 @@ pub fn export_book(
     translation: &str,
     underline_marks: bool,
 ) -> EResult<PathBuf> {
-    // 只支持排队串行：并发章节请求容易触发微信读书风控甚至封号；CLI 也拒绝 --jobs != 1。
-    let jobs = 1usize;
     if !matches!(translation, "bilingual" | "translation" | "original") {
         return Err(EngErr::Msg(format!(
             "Unknown translation mode: {translation}"
@@ -313,7 +323,7 @@ pub fn export_book(
     DROPPED_ANNOTATION_FRAGMENTS.store(0, Ordering::SeqCst);
     let credentials = creds::load_credentials().map_err(EngErr::Msg)?;
     let lua = lua_rt::load_lua(&env.plugin_dir).map_err(EngErr::Msg)?;
-    let mut api = WeRead::new(&credentials, lua, env.clone())?;
+    let mut api = WeRead::new(&credentials, lua, env)?;
     let (book, chapters) = api.fetch_book(book_id)?;
     let title_val = book.get("title").cloned().unwrap_or(Value::Null);
     let stem = safe_name(&format!("{} - full", s(&title_val)));
@@ -383,42 +393,29 @@ pub fn export_book(
     let mut body_paths: Vec<PathBuf> = Vec::new();
     let mut review_paths: Vec<PathBuf> = Vec::new();
     let mut css_paths: Vec<PathBuf> = Vec::new();
-    for chapter in &chapters {
+    let mut styles: Vec<String> = Vec::new();
+    let mut style_set: HashSet<String> = HashSet::new();
+    let mut pending = Vec::new();
+    for (idx, chapter) in chapters.iter().enumerate() {
         let uid = s(chapter.get("chapterUid").unwrap_or(&Value::Null));
         if let Some((b, r, c)) = cached_by_uid.get(&uid) {
             body_paths.push(b.clone());
             review_paths.push(r.clone());
             css_paths.push(c.clone());
-        } else {
-            let token = safe_name(&uid);
-            body_paths.push(workspace.join(format!("chapter-uid-{token}.body")));
-            review_paths.push(workspace.join(format!("chapter-uid-{token}.json")));
-            css_paths.push(workspace.join(format!("chapter-uid-{token}.css")));
-        }
-    }
-    let mut styles: Vec<String> = Vec::new();
-    let mut style_set: HashSet<String> = HashSet::new();
-    let mut pending: Vec<(usize, Value)> = Vec::new();
-    let mut cached_count = 0usize;
-    for (idx, chapter) in chapters.iter().enumerate() {
-        let uid = s(chapter.get("chapterUid").unwrap_or(&Value::Null));
-        let valid_cached = cached_by_uid
-            .get(&uid)
-            .map(|(b, r, c)| {
-                *b == body_paths[idx] && *r == review_paths[idx] && *c == css_paths[idx]
-            })
-            .unwrap_or(false);
-        if valid_cached {
-            cached_count += 1;
-            let chapter_css = read_text(&css_paths[idx]).unwrap_or_default();
+            let chapter_css = read_text(c).unwrap_or_default();
             if !chapter_css.is_empty() && !style_set.contains(&chapter_css) {
                 styles.push(chapter_css.clone());
                 style_set.insert(chapter_css);
             }
         } else {
-            pending.push((idx + 1, chapter.clone()));
+            let token = safe_name(&uid);
+            body_paths.push(workspace.join(format!("chapter-uid-{token}.body")));
+            review_paths.push(workspace.join(format!("chapter-uid-{token}.json")));
+            css_paths.push(workspace.join(format!("chapter-uid-{token}.css")));
+            pending.push((idx, chapter));
         }
     }
+    let cached_count = chapters.len() - pending.len();
     if let Some(obj) = state.as_object_mut() {
         obj.insert("completed".into(), json!(cached_count));
     }
@@ -434,132 +431,26 @@ pub fn export_book(
     } else {
         Some(assets::Downloads::begin(&workspace, &mut images_state)?)
     };
-    let images_guard = Mutex::new(images_state);
-    let state_guard = Mutex::new(state);
-    let unresolved_guard: Mutex<HashMap<String, String>> = Mutex::new(HashMap::new());
-    let throttle_guard = Mutex::new(Throttle::new(jobs.clamp(1, 4)));
-    let total_chapters = chapters.len();
-    let workers = jobs.clamp(1, 4).min(pending.len().max(1));
-    let queue: Mutex<VecDeque<(usize, Value)>> = Mutex::new(VecDeque::from(pending));
-    if workers <= 1 {
-        loop {
-            let next = { queue.lock().unwrap().pop_front() };
-            let Some((index, chapter)) = next else {
-                break;
-            };
-            let uid = s(chapter.get("chapterUid").unwrap_or(&Value::Null));
-            let body_path = body_paths[index - 1].clone();
-            let review_path = review_paths[index - 1].clone();
-            let css_path = css_paths[index - 1].clone();
-            let mut attempt = || {
-                download_one(
-                    &mut api,
-                    &book,
-                    book_id,
-                    index,
-                    total_chapters,
-                    &chapter,
-                    &body_path,
-                    &review_path,
-                    &css_path,
-                    &images_guard,
-                    &state_guard,
-                    &state_path,
-                    want_thoughts,
-                    want_underlines,
-                    underline_marks,
-                )
-            };
-            run_chapter_with_retries(&uid, &mut attempt, &throttle_guard, &unresolved_guard);
-        }
-    } else {
-        let credentials_ref = &credentials;
-        let env_ref = &env;
-        let book_ref = &book;
-        let body_paths_ref = &body_paths;
-        let review_paths_ref = &review_paths;
-        let css_paths_ref = &css_paths;
-        let state_path_ref = &state_path;
-        let queue_ref = &queue;
-        let images_ref = &images_guard;
-        let state_ref = &state_guard;
-        let unresolved_ref = &unresolved_guard;
-        let throttle_ref = &throttle_guard;
-        std::thread::scope(|scope| {
-            for worker_id in 0..workers {
-                scope.spawn(move || {
-                    let lua = match lua_rt::load_lua(&env_ref.plugin_dir) {
-                        Ok(l) => l,
-                        Err(e) => {
-                            logger::err(&format!(
-                                "[WORKER] thread {worker_id} failed to load Lua runtime: {e}"
-                            ));
-                            let mut q = queue_ref.lock().unwrap();
-                            let mut unresolved = unresolved_ref.lock().unwrap();
-                            while let Some((_, ch)) = q.pop_front() {
-                                let uid = s(ch.get("chapterUid").unwrap_or(&Value::Null));
-                                unresolved
-                                    .entry(uid)
-                                    .or_insert_with(|| "worker initialization failed".to_string());
-                            }
-                            return;
-                        }
-                    };
-                    let mut thread_api = match WeRead::new(credentials_ref, lua, env_ref.clone()) {
-                        Ok(a) => a,
-                        Err(e) => {
-                            logger::err(&format!(
-                                "[WORKER] thread {worker_id} failed to initialize HTTP client: {e}"
-                            ));
-                            let mut q = queue_ref.lock().unwrap();
-                            let mut unresolved = unresolved_ref.lock().unwrap();
-                            while let Some((_, ch)) = q.pop_front() {
-                                let uid = s(ch.get("chapterUid").unwrap_or(&Value::Null));
-                                unresolved
-                                    .entry(uid)
-                                    .or_insert_with(|| "worker initialization failed".to_string());
-                            }
-                            return;
-                        }
-                    };
-                    loop {
-                        let next = { queue_ref.lock().unwrap().pop_front() };
-                        let Some((index, chapter)) = next else {
-                            break;
-                        };
-                        let uid = s(chapter.get("chapterUid").unwrap_or(&Value::Null));
-                        let body_path = body_paths_ref[index - 1].clone();
-                        let review_path = review_paths_ref[index - 1].clone();
-                        let css_path = css_paths_ref[index - 1].clone();
-                        let mut attempt = || {
-                            download_one(
-                                &mut thread_api,
-                                book_ref,
-                                book_id,
-                                index,
-                                total_chapters,
-                                &chapter,
-                                &body_path,
-                                &review_path,
-                                &css_path,
-                                images_ref,
-                                state_ref,
-                                state_path_ref,
-                                want_thoughts,
-                                want_underlines,
-                                underline_marks,
-                            )
-                        };
-                        run_chapter_with_retries(&uid, &mut attempt, throttle_ref, unresolved_ref);
-                    }
-                });
-            }
-        });
-    }
-    let images_state = images_guard.into_inner().unwrap();
+    let (unresolved, throttled) = download_pending(pending, |idx, chapter| {
+        download_one(
+            &mut api,
+            &book,
+            book_id,
+            idx + 1,
+            chapters.len(),
+            chapter,
+            &body_paths[idx],
+            &review_paths[idx],
+            &css_paths[idx],
+            &mut images_state,
+            &mut state,
+            &state_path,
+            want_thoughts,
+            want_underlines,
+            underline_marks,
+        )
+    });
     drop(downloads);
-    let unresolved = unresolved_guard.into_inner().unwrap();
-    let throttle = throttle_guard.into_inner().unwrap();
     let saved_dead = images::save_dead_cache(&images_state);
     if saved_dead > 0 {
         logger::out(&format!(
@@ -578,7 +469,7 @@ pub fn export_book(
             &failed_path,
             &serde_json::to_string_pretty(&Value::Object(map))?,
         )?;
-        if throttle.throttled {
+        if throttled {
             logger::out(&format!("[THROTTLED] WeRead rate limiting did not clear before the run finished; {} chapter(s) are missing for that reason. The checkpoint is intact -- run again to continue.", unresolved.len()));
         } else {
             logger::out(&format!("[INCOMPLETE] Scan reached all pending UIDs; {} unresolved chapter(s) remain. No EPUB/bundle will be published.", unresolved.len()));
@@ -1079,12 +970,7 @@ pub fn export_book(
         .map(truthy)
         .unwrap_or(false);
     omission_report.insert("notes_in_appendix".into(), json!(appendix_notes));
-    let assets = assets::Assets::prepare(
-        &workspace_images,
-        &body_paths,
-        &state_guard.into_inner().unwrap(),
-        appendix_notes,
-    )?;
+    let assets = assets::Assets::prepare(&workspace_images, &body_paths, &state, appendix_notes)?;
     let epub_name = format!("{stem}.epub");
     let epub_path = package_dir.join(prev_manifest["epub"].as_str().unwrap_or(&epub_name));
     let temp_epub = workspace.join("book.epub.part");
@@ -1203,4 +1089,64 @@ pub fn export_book(
     ));
     logger::out(&format!("EPUB {}", epub_path.display()));
     Ok(epub_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resumed_chapters_retry_in_place_and_continue_after_a_failure() {
+        let first = json!({"chapterUid": 72});
+        let second = json!({"chapterUid": "11"});
+        let last = json!({"chapterUid": 41});
+        let mut calls = Vec::new();
+        let (failures, throttled) = download_pending(
+            vec![(1, &first), (3, &second), (4, &last)],
+            |idx, chapter| {
+                calls.push((idx, s(&chapter["chapterUid"])));
+                match (idx, calls.len()) {
+                    (1, 1) => Err(EngErr::Transient("interrupted".into())),
+                    (3, _) => Err(EngErr::Msg("no access".into())),
+                    _ => Ok(()),
+                }
+            },
+        );
+        assert_eq!(
+            calls,
+            [
+                (1, "72".into()),
+                (1, "72".into()),
+                (3, "11".into()),
+                (4, "41".into())
+            ]
+        );
+        assert!(!throttled);
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures["11"], "RuntimeError: no access");
+    }
+
+    #[test]
+    fn recovered_rate_limit_does_not_mask_a_later_failure() {
+        let chapters = [json!({"chapterUid": 3}), json!({"chapterUid": 5})];
+        let mut calls = Vec::new();
+        let (failures, throttled) =
+            download_pending(chapters.iter().enumerate().collect(), |idx, _| {
+                calls.push(idx);
+                if calls.len() == 1 {
+                    return Err(EngErr::Rate(429, "rate limited".into()));
+                }
+                if idx == 1 {
+                    return Err(EngErr::Msg("no access".into()));
+                }
+                Ok(())
+            });
+        assert_eq!(calls, [0, 0, 1]);
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures["5"], "RuntimeError: no access");
+        assert!(
+            !throttled,
+            "the rate limit cleared before the unrelated failure"
+        );
+    }
 }

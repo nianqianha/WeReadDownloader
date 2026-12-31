@@ -126,7 +126,6 @@ impl App {
             translation_mode: "双语".to_string(),
             underline_marks: true,
             open_when_done: false,
-            jobs_pref: 1,
             show_star_card: true,
             raw_log: Vec::new(),
             run_log: Vec::new(),

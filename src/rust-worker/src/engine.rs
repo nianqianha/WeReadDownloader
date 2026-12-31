@@ -1533,6 +1533,20 @@ impl Throttle {
     }
 }
 
+// Transient errors have their own retry cap, but also consume the chapter budget.
+fn transient_retry_delay(attempt: i32, max_attempts: i32, transient: i32) -> Option<u64> {
+    if attempt >= max_attempts {
+        return None;
+    }
+    match transient {
+        1 => Some(2),
+        2 => Some(4),
+        _ => None,
+    }
+}
+
+pub(crate) const RATE_LIMIT_EXHAUSTED: &str = "rate limit did not clear";
+
 pub fn run_chapter_with_retries<F>(
     uid: &str,
     mut attempt_once: F,
@@ -1545,12 +1559,12 @@ where
     let mut attempt = 0;
     let mut transient = 0;
     loop {
-        let allowed = {
+        let max_attempts = {
             let mut t = throttle.lock().unwrap();
             t.wait_turn();
-            attempt < t.max_attempts()
+            t.max_attempts()
         };
-        if !allowed {
+        if attempt >= max_attempts {
             break;
         }
         match attempt_once() {
@@ -1576,28 +1590,25 @@ where
                 }
                 if is_transient(&exc) {
                     transient += 1;
-                    if transient < 3 {
-                        let delay = 2.0 * 2f64.powi(transient - 1);
+                    if let Some(delay) = transient_retry_delay(attempt, max_attempts, transient) {
                         let uid_safe: String =
                             uid.chars().filter(|c| !c.is_control()).take(64).collect();
-                        logger::out(&format!("[RETRY] chapter UID {uid_safe} transient attempt {transient}/3 failed; retrying in {:.0}s: {reason}", delay));
-                        std::thread::sleep(Duration::from_secs_f64(delay));
+                        logger::out(&format!("[RETRY] chapter UID {uid_safe} transient attempt {transient}/3 failed; retrying in {delay}s: {reason}"));
+                        std::thread::sleep(Duration::from_secs(delay));
                         continue;
                     }
                 }
-                let throttled = throttle.lock().unwrap().throttled;
-                let mut final_reason = reason.clone();
+                let mut final_reason = reason;
                 if is_checksum_fault(&exc) {
                     final_reason.push_str("（分片校验失败，可能是网络或风控导致；断点已保留，可在界面点「重试失败项」重试）");
                 }
+                let uid_safe: String = uid.chars().filter(|c| !c.is_control()).take(64).collect();
+                logger::out(&format!("[UNRESOLVED] chapter UID {uid_safe} marked INCOMPLETE: {final_reason}; will continue with other UIDs"));
+                logger::err(&final_reason);
                 unresolved
                     .lock()
                     .unwrap()
-                    .insert(uid.to_string(), final_reason.clone());
-                let kind = if throttled { "THROTTLED" } else { "UNRESOLVED" };
-                let uid_safe: String = uid.chars().filter(|c| !c.is_control()).take(64).collect();
-                logger::out(&format!("[{kind}] chapter UID {uid_safe} marked INCOMPLETE: {final_reason}; will continue with other UIDs"));
-                logger::err(&final_reason);
+                    .insert(uid.to_string(), final_reason);
                 return false;
             }
         }
@@ -1606,13 +1617,24 @@ where
         .lock()
         .unwrap()
         .entry(uid.to_string())
-        .or_insert_with(|| "rate limit did not clear".to_string());
+        .or_insert_with(|| RATE_LIMIT_EXHAUSTED.to_string());
     false
 }
 
 #[cfg(test)]
 mod throttle_tests {
-    use super::Throttle;
+    use super::{transient_retry_delay, Throttle};
+
+    #[test]
+    fn transient_retries_stop_at_either_budget() {
+        let mut t = Throttle::new(1);
+        assert_eq!(transient_retry_delay(1, t.max_attempts(), 1), Some(2));
+        assert_eq!(transient_retry_delay(2, t.max_attempts(), 2), Some(4));
+        t.note_throttled();
+        assert_eq!(transient_retry_delay(4, t.max_attempts(), 3), None);
+        assert_eq!(transient_retry_delay(7, t.max_attempts(), 1), Some(2));
+        assert_eq!(transient_retry_delay(8, t.max_attempts(), 1), None);
+    }
 
     #[test]
     fn rate_limit_drops_concurrency_but_not_below_one() {

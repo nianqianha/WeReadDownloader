@@ -25,7 +25,6 @@ struct Options {
     verify_exports: Option<PathBuf>,
     shelf: bool,
     output: Option<PathBuf>,
-    jobs: i64,
     no_thoughts: bool,
     no_annotations: bool,
     no_underline_marks: bool,
@@ -45,7 +44,6 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
         verify_exports: None,
         shelf: false,
         output: None,
-        jobs: 1,
         no_thoughts: false,
         no_annotations: false,
         no_underline_marks: false,
@@ -53,6 +51,7 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
         appendix_scope: "both".into(),
         translation: "bilingual".into(),
     };
+    let mut jobs = 1;
     let mut i = 0usize;
     while i < args.len() {
         let a = &args[i];
@@ -78,7 +77,7 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
             "--output" => o.output = Some(PathBuf::from(next("--output")?)),
             "--jobs" => {
                 let v = next("--jobs")?;
-                o.jobs = v
+                jobs = v
                     .parse::<i64>()
                     .map_err(|_| format!("argument --jobs: invalid int value: '{v}'"))?;
             }
@@ -121,7 +120,7 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
             "book_id is required unless --check-auth, --search, or --probe-book is used".into(),
         );
     }
-    if o.jobs != 1 {
+    if jobs != 1 {
         return Err("--jobs 只支持 1：本软件只支持排队串行下载，不支持并发；并发请求容易触发微信读书风控甚至封号".into());
     }
     Ok(o)
@@ -221,7 +220,7 @@ fn run_main_args(args: &[String], warm_lua: Option<&Lua>) -> i32 {
         let epub = export_book(
             &book_id,
             &output,
-            o.jobs as usize,
+            1,
             want_thoughts,
             want_underlines,
             unified_appendix,
@@ -460,6 +459,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn export_only_accepts_serial_jobs() {
+        assert!(parse_args(&["123".into()]).is_ok());
+        assert!(parse_args(&["123".into(), "--jobs".into(), "1".into()]).is_ok());
+        for value in ["-1", "0", "2", "bad"] {
+            assert!(parse_args(&["123".into(), "--jobs".into(), value.into()]).is_err());
+        }
+        for value in [json!(-1), json!(0), json!(2), json!(1.5)] {
+            assert!(serve_command_argv("export", &json!({"bookId":"123","jobs":value})).is_err());
+        }
+    }
+
+    #[test]
     fn serve_maps_probe_and_export_commands() {
         let probe = serve_command_argv("probe", &json!({"bookId": "123", "chapter": "7"})).unwrap();
         assert_eq!(probe, vec!["--probe-book", "123", "--probe-chapter", "7"]);
@@ -483,7 +494,6 @@ mod tests {
         assert!(export.contains(&"--unified-appendix".to_string()));
         assert!(export.contains(&"--appendix-scope".to_string()));
         assert!(export.contains(&"--translation".to_string()));
-        assert!(serve_command_argv("export", &json!({"bookId": "123", "jobs": 2})).is_err());
         assert!(serve_command_argv("export", &json!({})).is_err());
         assert!(serve_command_argv("nope", &json!({})).is_err());
     }
