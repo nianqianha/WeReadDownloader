@@ -185,7 +185,6 @@ pub struct App {
     translation_mode: String,
     underline_marks: bool,
     open_when_done: bool,
-    jobs_pref: i64,
     show_star_card: bool,
 
     raw_log: Vec<String>,
@@ -253,8 +252,6 @@ impl App {
             .get("open_output_when_done")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        // 只支持排队串行：并发请求容易触发微信读书风控甚至封号，旧的 jobs 偏好不再生效。
-        let jobs_pref = 1;
         let show_star_card = prefs
             .get("show_star_card")
             .and_then(|v| v.as_bool())
@@ -289,7 +286,6 @@ impl App {
             translation_mode,
             underline_marks,
             open_when_done,
-            jobs_pref,
             show_star_card,
             raw_log: Vec::new(),
             run_log: Vec::new(),

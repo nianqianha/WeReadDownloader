@@ -907,6 +907,7 @@ pub fn parse_shelf(value: &str) -> Option<Vec<crate::core::BookRow>> {
     )
 }
 
+/// Legacy jobs preferences must never enable concurrent chapter requests.
 pub fn export_args(
     book_id: &str,
     output: &Path,
@@ -1138,6 +1139,8 @@ mod tests {
     fn export_args_follow_annotation_and_translation_modes() {
         let out = Path::new("C:/out");
         let args = export_args("123", out, "注释", "仅译文", false, 2).unwrap();
+        assert_eq!(args.iter().filter(|arg| *arg == "--jobs").count(), 1);
+        assert!(args.windows(2).any(|pair| pair == ["--jobs", "1"]));
         assert!(args.contains(&"--no-thoughts".to_string()));
         assert!(args.contains(&"--appendix-scope".to_string()));
         assert!(args.contains(&"notes".to_string()));

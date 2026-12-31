@@ -88,7 +88,7 @@ impl App {
             &self.annotation_mode,
             &self.translation_mode,
             self.underline_marks,
-            self.jobs_pref,
+            1,
         )
         .ok_or("书籍 ID 无效，无法开始下载。")?;
         let command = self
