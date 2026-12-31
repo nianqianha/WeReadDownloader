@@ -262,6 +262,7 @@ Worker 启动、登录校验和断点扫描需要几秒；首次安装后系统�
 | [src/rust-gui](src/rust-gui/) | `WeReadDesktop.exe`，eframe/egui 界面、任务队列、子进程通信、书架和下载记录 |
 | [src/rust-worker](src/rust-worker/README.md) | `WeReadWorker.exe`，登录、数据请求、续传、打包和离线校验 |
 | [src/rust-layout](src/rust-layout/) | 两端共享的目录布局、归属检查、文件权限和原子写入 |
+| [src/rust-shared](src/rust-shared/) | GUI 与 Worker 共同使用的设置文件解析代码，两端分别编译和测试 |
 | [src/weread](src/weread/) | 旧 Tk GUI 和 Python Worker 参考实现，供对照与测试使用 |
 | [src/tools](src/tools/) | 版本同步、Rust 检查、原生组件打包和分发校验 |
 | [tests](tests/) | Python 回归与打包检查。Rust 测试随各自模块维护。 |
