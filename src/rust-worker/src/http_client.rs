@@ -112,8 +112,21 @@ impl HttpClient {
         same_origin_or_subdomain(&url, &base)
     }
 
+    fn is_base_host(&self, url: &str) -> bool {
+        let Ok(url) = url::Url::parse(url) else {
+            return false;
+        };
+        let Some(host) = url.host_str() else {
+            return false;
+        };
+        host.trim_end_matches('.')
+            .eq_ignore_ascii_case(&self.web_host)
+    }
+
     fn absorb_cookies(&mut self, headers: &HeaderMap, response_url: &str) {
-        if !self.should_send_cookies(response_url) {
+        // Set-Cookie only from the API host itself; assets/other subdomains must
+        // not overwrite session cookies such as wr_skey.
+        if !self.is_base_host(response_url) {
             return;
         }
         for value in headers.get_all("set-cookie").iter() {
@@ -271,7 +284,7 @@ impl HttpClient {
                 .map(|n| n as usize > max_response_bytes)
                 .unwrap_or(false)
             {
-                return Err(EngErr::Msg(format!(
+                return Err(EngErr::TooLarge(format!(
                     "response body exceeds {} bytes for {current_url}",
                     max_response_bytes
                 )));
@@ -292,7 +305,7 @@ impl HttpClient {
                     break;
                 }
                 if body.len() + read > max_response_bytes {
-                    return Err(EngErr::Msg(format!(
+                    return Err(EngErr::TooLarge(format!(
                         "response body exceeds {} bytes for {current_url}",
                         max_response_bytes
                     )));
@@ -515,6 +528,49 @@ mod tests {
         assert!(!client.should_send_cookies("http://res.weread.qq.com/wrco/tar_CB_1_0"));
         assert!(!client.should_send_cookies("https://evil.example/wrco/tar_CB_1_0"));
         assert!(!client.should_send_cookies("https://weread.qq.com.evil.example/wrco/tar_CB_1_0"));
+    }
+
+    #[test]
+    fn oversized_response_is_reported_as_too_large() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        for with_length in [true, false] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let response = if with_length {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789"
+                } else {
+                    "HTTP/1.0 200 OK\r\nConnection: close\r\n\r\n0123456789"
+                };
+                let _ = stream.write_all(response.as_bytes());
+            });
+            let base = format!("http://{}", addr);
+            let mut client = HttpClient::new(&base, BTreeMap::new()).unwrap();
+            let err = client
+                .get_guarded_limited(&format!("{base}/image"), &[], 5, false, &|_| true, 4)
+                .unwrap_err();
+            assert!(matches!(err, EngErr::TooLarge(_)), "{err}");
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn subdomain_set_cookie_cannot_overwrite_session_cookies() {
+        let mut client = HttpClient::new("https://weread.qq.com", BTreeMap::new()).unwrap();
+        client.cookies.insert("wr_skey".into(), "original".into());
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "set-cookie",
+            HeaderValue::from_static("wr_skey=injected; Path=/"),
+        );
+        client.absorb_cookies(&headers, "https://res.weread.qq.com/a.png");
+        assert_eq!(client.cookies["wr_skey"], "original");
+        client.absorb_cookies(&headers, "https://weread.qq.com/web/a");
+        assert_eq!(client.cookies["wr_skey"], "injected");
     }
 
     #[test]

@@ -246,7 +246,11 @@ impl WeRead {
                 .map(str_of)
                 .unwrap_or_default()
         };
-        let api_key = prev_str("api_key");
+        let api_key = if !self.api_key.is_empty() {
+            self.api_key.clone()
+        } else {
+            prev_str("api_key")
+        };
         let wr_ticket = if !self.wr_ticket.is_empty() {
             self.wr_ticket.clone()
         } else {
@@ -458,6 +462,11 @@ impl WeRead {
             match decoded_css {
                 Value::String(s) => {
                     let bytes = s.into_bytes();
+                    if bytes.len() > CHAPTER_HTML_LIMIT {
+                        return Err(EngErr::Msg(format!(
+                            "Chapter {uid_str} CSS exceeds 16 MiB safety limit"
+                        )));
+                    }
                     Ok(lua_rt::sanitize_css(&self.lua, &bytes))
                 }
                 _ => Ok(None),
@@ -507,6 +516,7 @@ impl WeRead {
                     let reason = err.to_string();
                     let checksum = reason.contains("Shard MD5 mismatch");
                     let transport = matches!(err, EngErr::Transient(_))
+                        || is_transient(&err)
                         || reason.contains("UnicodeDecodeError");
                     if !(checksum || transport) {
                         return Err(err);
@@ -538,6 +548,28 @@ impl WeRead {
         Err(last_err.unwrap_or_else(|| EngErr::Msg("chapter fetch failed".into())))
     }
 
+    fn annotation_gateway(&mut self, name: &str, params: &Value) -> EResult<Value> {
+        let mut last = None;
+        for attempt in 0..3 {
+            match self.gateway(name, params) {
+                Ok(value) => return Ok(value),
+                Err(err) => {
+                    let retryable = is_rate_limited(&err) || is_transient(&err);
+                    if !retryable || attempt == 2 {
+                        return Err(err);
+                    }
+                    last = Some(err);
+                    std::thread::sleep(std::time::Duration::from_secs(if attempt == 0 {
+                        2
+                    } else {
+                        5
+                    }));
+                }
+            }
+        }
+        Err(last.unwrap_or_else(|| EngErr::Msg(format!("{name} failed"))))
+    }
+
     pub fn annotations(
         &mut self,
         book_id: &str,
@@ -556,7 +588,7 @@ impl WeRead {
         fetch_failures.insert("underlines".into(), json!(0));
         fetch_failures.insert("reviews".into(), json!(0));
         let mut underlines: Value;
-        match self.gateway(
+        match self.annotation_gateway(
             "/book/underlines",
             &json!({"bookId": book_id, "chapterUid": chapter_uid}),
         ) {
@@ -603,7 +635,7 @@ impl WeRead {
                 .map(|rg| json!({"range": rg, "maxIdx": 0, "count": 30, "synckey": 0}))
                 .collect();
             let params = json!({"bookId": book_id, "chapterUid": chapter_uid, "reviews": batch});
-            match self.gateway("/book/readreviews", &params) {
+            match self.annotation_gateway("/book/readreviews", &params) {
                 Ok(response) => {
                     let batch_reviews = response.get("reviews").cloned().unwrap_or(Value::Null);
                     match batch_reviews.as_array() {
@@ -857,6 +889,7 @@ fn annotation_error_name(exc: &EngErr) -> String {
     match exc {
         EngErr::Rate(status, _) | EngErr::Http(status, _) => format!("HTTPError, HTTP {status}"),
         EngErr::Transient(_) => "ConnectionError".to_string(),
+        EngErr::TooLarge(_) => "RuntimeError".to_string(),
         EngErr::Msg(_) => "RuntimeError".to_string(),
     }
 }
