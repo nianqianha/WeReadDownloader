@@ -43,7 +43,17 @@ impl DownloadQueue {
     }
 
     pub fn failed(&self) -> usize {
-        self.finished.iter().filter(|(_, r)| r.is_err()).count()
+        self.failed_books().count()
+    }
+
+    pub fn failed_books(&self) -> impl Iterator<Item = &BookRow> {
+        self.finished
+            .iter()
+            .filter_map(|(book, result)| result.is_err().then_some(book))
+    }
+
+    pub fn remaining(&self) -> usize {
+        self.pending.len() + usize::from(self.current.is_some()) + self.failed()
     }
 
     pub fn enqueue(&mut self, book: &BookRow) -> bool {
@@ -103,12 +113,7 @@ impl DownloadQueue {
 
     fn return_failures(&mut self) {
         self.phase = Phase::Idle;
-        self.pending = self
-            .finished
-            .iter()
-            .filter(|(_, r)| r.is_err())
-            .map(|(book, _)| book.clone())
-            .collect();
+        self.pending = self.failed_books().cloned().collect();
         self.finished.clear();
     }
 

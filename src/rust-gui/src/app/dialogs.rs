@@ -5,7 +5,8 @@ impl App {
         match std::mem::replace(&mut self.modal, Modal::None) {
             Modal::None => {}
             Modal::Login => self.login_dialog(ctx),
-            Modal::Queue => self.queue_dialog(ctx),
+            Modal::Queue => self.queue_dialog(ctx, false),
+            Modal::ConfirmClearQueue => self.queue_dialog(ctx, true),
             Modal::QueueFailed { message } => self.queue_failed_dialog(ctx, message),
             Modal::OutputDir => self.output_dir_dialog(ctx),
             Modal::History { export } => self.history_dialog(ctx, export),

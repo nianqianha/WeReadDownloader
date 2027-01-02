@@ -141,6 +141,7 @@ enum Modal {
     None,
     Login,
     Queue,
+    ConfirmClearQueue,
     QueueFailed { message: String },
     Notice { title: String, message: String },
     OutputDir,

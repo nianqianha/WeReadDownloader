@@ -69,7 +69,10 @@ impl App {
                 SearchState::Failed(_) => "搜索未完成".to_owned(),
                 SearchState::Finished if self.results.is_empty() => "没有找到匹配的书籍".to_owned(),
                 SearchState::Finished => {
-                    format!("找到 {} 本书 · 点击一项查看详情", self.results.len())
+                    format!(
+                        "找到 {} 本书 · 点书名查看详情，勾选后可加入队列",
+                        self.results.len()
+                    )
                 }
             };
             ui.label(RichText::new(count).color(FAINT).size(12.0));
@@ -144,6 +147,9 @@ impl App {
                                             108.0,
                                             28.0,
                                         ),
+                                    )
+                                    .on_disabled_hover_text(
+                                        "先勾选要加入队列的书。点书名只会显示详情。",
                                     )
                                     .clicked()
                                 {
@@ -321,9 +327,9 @@ impl App {
                             toggled = ui
                                 .checkbox(
                                     &mut checked,
-                                    RichText::new("选择").color(MUTED).size(12.0),
+                                    RichText::new("多选").color(MUTED).size(12.0),
                                 )
-                                .on_hover_text("勾选后可加入队列")
+                                .on_hover_text("勾选一本或多本书，再点「加入队列」")
                                 .changed();
                         });
                     });
@@ -638,7 +644,7 @@ impl App {
             .map(|job| job.title.clone());
         let can_resume = self.queue.paused() && !busy;
         let can_start = !busy && self.selection.book.is_some();
-        let queue_len = self.queue.pending.len() + usize::from(self.queue.current().is_some());
+        let queue_len = self.queue.remaining();
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             ui.add_enabled_ui(!busy, |ui| self.export_options(ui));
