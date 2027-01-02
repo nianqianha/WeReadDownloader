@@ -569,3 +569,90 @@ fn compare_only_declared_exports_to_recorded_digests() {
     fs::rename(book.join("书.epub"), book.join("重命名.epub")).unwrap();
     assert_eq!(verify_export_tree(&root).ok, 1);
 }
+
+#[test]
+fn deduplicated_non_ascii_image_references_are_rewritten() {
+    let root = std::env::temp_dir().join(format!(
+        "weread-epub-dedupe-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let assets = root.join("images");
+    fs::create_dir_all(&assets).unwrap();
+    let art = assets.join("art.png");
+    image::RgbImage::from_pixel(3, 2, image::Rgb([15, 60, 125]))
+        .save(&art)
+        .unwrap();
+    let chinese = assets.join("插图.png");
+    fs::copy(&art, &chinese).unwrap();
+    assert_eq!(
+        crate::images::encode_attr_value("插图.png"),
+        "&#x63D2;&#x56FE;.png"
+    );
+    let body = root.join("body");
+    fs::write(
+        &body,
+        "<p><img src=\"../images/&#x63D2;&#x56FE;.png\" alt=\"插图\"/></p>",
+    )
+    .unwrap();
+    let out = root.join("dedupe.epub");
+    write_repacked_epub(
+        &out,
+        &json!({"bookId": "42", "title": "同名图", "author": "甲"}),
+        &[json!({"chapterUid": 1, "title": "章"})],
+        &[body],
+        "p {}",
+        &assets,
+        None,
+        None,
+        "bilingual",
+    )
+    .unwrap();
+    verify_epub(&out).unwrap();
+    let chapter = member(&out, CH);
+    assert!(chapter.contains("../images/art.png"), "{chapter}");
+    assert!(!chapter.contains("&#x63D2;&#x56FE;.png"), "{chapter}");
+    let mut zip = ZipArchive::new(std::fs::File::open(&out).unwrap()).unwrap();
+    assert!(zip.by_name("OEBPS/images/art.png").is_ok());
+    assert!(zip.by_name("OEBPS/images/插图.png").is_err());
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn external_image_reference_is_rejected_by_offline_verification() {
+    let root = std::env::temp_dir().join(format!(
+        "weread-epub-external-img-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let assets = root.join("images");
+    fs::create_dir_all(&assets).unwrap();
+    let body = root.join("body");
+    fs::write(
+        &body,
+        "<p><img src=\"https://evil.example/x.png\" alt=\"外部\"/></p>",
+    )
+    .unwrap();
+    let out = root.join("external.epub");
+    write_repacked_epub(
+        &out,
+        &json!({"bookId": "42", "title": "外链图", "author": "甲"}),
+        &[json!({"chapterUid": 1, "title": "章"})],
+        &[body],
+        "p {}",
+        &assets,
+        None,
+        None,
+        "bilingual",
+    )
+    .unwrap();
+    let err = verify_epub(&out).unwrap_err();
+    assert!(err.contains("图片必须引用包内资源"), "{err}");
+    let _ = fs::remove_dir_all(&root);
+}

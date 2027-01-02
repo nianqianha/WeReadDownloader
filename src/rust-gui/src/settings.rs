@@ -429,41 +429,80 @@ pub fn write_manual_credentials(api_key: &str, skey: &str) -> Result<(), String>
     Ok(())
 }
 
-pub fn clear_session() -> bool {
-    let session = session_path();
+fn extract_api_key_lenient(path: &Path) -> Option<String> {
+    let raw = fs::read(path).ok()?;
+    let text = std::str::from_utf8(&raw).ok()?;
+    for pattern in [
+        r#"(?s)\bapi_key\s*=\s*"((?:[^"\\]|\\.)*)""#,
+        r#"(?s)\bapi_key\s*=\s*'((?:[^'\\]|\\.)*)'"#,
+    ] {
+        let Ok(re) = regex::Regex::new(pattern) else {
+            continue;
+        };
+        if let Some(caps) = re.captures(text) {
+            let raw_value = caps.get(1)?.as_str().to_string();
+            let value = raw_value
+                .replace("\\\"", "\"")
+                .replace("\\'", "'")
+                .replace("\\\\", "\\");
+            if validate(&value).is_empty() {
+                return Some(value);
+            }
+        }
+    }
+    None
+}
+
+fn clear_session_files(settings: &Path, session: &Path) -> Result<bool, ()> {
     let mut removed = false;
-    if fs::symlink_metadata(&session).is_ok() {
-        if fs::remove_file(&session).is_err() || fs::symlink_metadata(&session).is_ok() {
-            return false;
+    if fs::symlink_metadata(settings).is_ok() {
+        let base = read_base_settings(settings);
+        let has_session = base.as_ref().is_some_and(|b| {
+            !b.cookies.is_empty() || !b.wr_ticket.is_empty() || !b.wr_wrpa.is_empty()
+        });
+        if let Some(base) = base {
+            if has_session {
+                if base.api_key.trim().is_empty() {
+                    return Err(());
+                }
+                write_settings(settings, &base.api_key).map_err(|_| ())?;
+                let after = read_base_settings(settings).ok_or(())?;
+                if after.api_key != base.api_key
+                    || !after.cookies.is_empty()
+                    || !after.wr_ticket.is_empty()
+                    || !after.wr_wrpa.is_empty()
+                {
+                    return Err(());
+                }
+                removed = true;
+            }
+        } else {
+            // Corrupt or hand-edited Lua: recover the API key if possible, but
+            // never delete the original file when it cannot be identified.
+            let Some(key) = extract_api_key_lenient(settings) else {
+                return Err(());
+            };
+            write_settings(settings, &key).map_err(|_| ())?;
+            let after = read_base_settings(settings).ok_or(())?;
+            if !after.cookies.is_empty() || !after.wr_ticket.is_empty() || !after.wr_wrpa.is_empty()
+            {
+                return Err(());
+            }
+            removed = true;
+        }
+    }
+    if fs::symlink_metadata(session).is_ok() {
+        fs::remove_file(session).map_err(|_| ())?;
+        if fs::symlink_metadata(session).is_ok() {
+            return Err(());
         }
         removed = true;
     }
-    // Legacy base files may still carry session cookies; scrub them while
-    // keeping the api_key that the "仅退出会话" choice promises to retain.
-    let settings = settings_path();
-    if fs::symlink_metadata(&settings).is_ok() {
-        let Some(base) = read_base_settings(&settings) else {
-            if fs::remove_file(&settings).is_err() || fs::symlink_metadata(&settings).is_ok() {
-                return false;
-            }
-            removed = true;
-            return removed;
-        };
-        if !base.cookies.is_empty() || !base.wr_ticket.is_empty() || !base.wr_wrpa.is_empty() {
-            if write_settings(&settings, &base.api_key).is_err() {
-                return false;
-            }
-            match read_base_settings(&settings) {
-                Some(after)
-                    if after.cookies.is_empty()
-                        && after.wr_ticket.is_empty()
-                        && after.wr_wrpa.is_empty() => {}
-                _ => return false,
-            }
-            removed = true;
-        }
-    }
-    removed
+    Ok(removed)
+}
+
+pub fn clear_session() -> bool {
+    clear_session_files(&settings_path(), &session_path()).unwrap_or(false)
 }
 
 pub fn clear_all_credentials() -> bool {
@@ -583,6 +622,85 @@ mod tests {
                 "abc"
             );
         }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn clear_session_keeps_api_key_and_removes_overlay() {
+        let root = std::env::temp_dir().join(format!(
+            "weread-gui-clear-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let settings = root.join("weread-live-settings.lua");
+        let session = root.join("session-cookies.json");
+        fs::write(
+            &settings,
+            build_settings_lua(
+                "wrk-keep-test-key",
+                &[("wr_skey".into(), "skey".into())],
+                "t",
+                "w",
+            ),
+        )
+        .unwrap();
+        fs::write(&session, "overlay").unwrap();
+        assert!(clear_session_files(&settings, &session).unwrap());
+        let base = read_base_settings(&settings).unwrap();
+        assert_eq!(base.api_key, "wrk-keep-test-key");
+        assert!(base.cookies.is_empty());
+        assert!(!session.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn clear_session_recovers_api_key_from_corrupt_lua() {
+        let root = std::env::temp_dir().join(format!(
+            "weread-gui-clear-corrupt-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let settings = root.join("weread-live-settings.lua");
+        let session = root.join("session-cookies.json");
+        fs::write(
+            &settings,
+            "-- broken\nreturn {\n api_key = \"wrk-recover-test-key\",\n cookies = { [",
+        )
+        .unwrap();
+        fs::write(&session, "overlay").unwrap();
+        assert!(clear_session_files(&settings, &session).unwrap());
+        let base = read_base_settings(&settings).unwrap();
+        assert_eq!(base.api_key, "wrk-recover-test-key");
+        assert!(!session.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn clear_session_keeps_files_when_corrupt_lua_has_no_api_key() {
+        let root = std::env::temp_dir().join(format!(
+            "weread-gui-clear-bad-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let settings = root.join("weread-live-settings.lua");
+        let session = root.join("session-cookies.json");
+        fs::write(&settings, "totally broken").unwrap();
+        fs::write(&session, "overlay").unwrap();
+        assert!(clear_session_files(&settings, &session).is_err());
+        assert_eq!(fs::read_to_string(&settings).unwrap(), "totally broken");
+        assert_eq!(fs::read_to_string(&session).unwrap(), "overlay");
         let _ = fs::remove_dir_all(&root);
     }
 }

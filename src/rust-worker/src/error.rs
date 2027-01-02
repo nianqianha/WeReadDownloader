@@ -6,6 +6,7 @@ pub enum EngErr {
     Rate(u16, String),
     Http(u16, String),
     Transient(String),
+    TooLarge(String),
 }
 
 pub type EResult<T> = Result<T, EngErr>;
@@ -17,6 +18,7 @@ impl fmt::Display for EngErr {
             EngErr::Rate(_, s) => write!(f, "{s}"),
             EngErr::Http(_, s) => write!(f, "{s}"),
             EngErr::Transient(s) => write!(f, "{s}"),
+            EngErr::TooLarge(s) => write!(f, "{s}"),
         }
     }
 }
@@ -74,6 +76,7 @@ pub fn is_checksum_fault(err: &EngErr) -> bool {
 pub fn is_transient(err: &EngErr) -> bool {
     match err {
         EngErr::Transient(_) => true,
+        EngErr::Http(status, _) if matches!(*status, 408 | 425 | 500..=599) => true,
         _ => {
             let text = err.to_string();
             is_checksum_fault(err)
@@ -97,6 +100,7 @@ pub fn error_kind_name(err: &EngErr) -> &'static str {
         EngErr::Rate(_, _) => "HTTPError",
         EngErr::Http(_, _) => "HTTPError",
         EngErr::Transient(_) => "ConnectionError",
+        EngErr::TooLarge(_) => "RuntimeError",
         EngErr::Msg(_) => "RuntimeError",
     }
 }
@@ -132,6 +136,21 @@ mod tests {
         assert!(!is_rate_limited(&EngErr::Transient(
             "ConnectionError: reset".into()
         )));
+    }
+
+    #[test]
+    fn transient_matrix_covers_gateway_timeouts_and_excludes_client_errors() {
+        for status in [408u16, 425, 500, 502, 503, 504] {
+            let e = EngErr::Http(status, format!("{status} Client Error: x"));
+            assert!(is_transient(&e), "{status}");
+            assert!(!is_rate_limited(&e), "{status}");
+        }
+        for status in [400u16, 401, 404, 410] {
+            let e = EngErr::Http(status, format!("{status} Client Error: x"));
+            assert!(!is_transient(&e), "{status}");
+            assert!(!is_rate_limited(&e), "{status}");
+        }
+        assert!(!is_transient(&EngErr::TooLarge("too big".into())));
     }
 
     #[test]

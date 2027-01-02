@@ -340,18 +340,21 @@ pub(super) fn notice_theme(title: &str, message: &str) -> (Color32, Color32, &'s
     if title == "EPUB 校验发现问题" {
         return (RED, RED_TINT, "!");
     }
-    let text = format!("{title} {message}");
-    let bad = text.contains("失败")
-        || text.contains("未完成")
-        || text.contains("错误")
-        || text.contains("无法");
-    let good = text.contains("成功")
-        || text.contains("完成")
-        || text.contains("最新")
-        || text.contains("就绪");
-    if bad {
+    let title_bad = ["失败", "错误", "未完成", "未保存", "无法", "拒绝", "缺失"]
+        .iter()
+        .any(|word| title.contains(word));
+    let title_good = ["成功", "完成", "通过", "正常", "最新", "就绪"]
+        .iter()
+        .any(|word| title.contains(word));
+    let message_bad = ["失败", "错误", "未完成", "无法", "不能", "拒绝"]
+        .iter()
+        .any(|word| message.contains(word));
+    let message_good = ["成功", "完成", "最新", "就绪"]
+        .iter()
+        .any(|word| message.contains(word));
+    if title_bad || (!title_good && message_bad) {
         (RED, RED_TINT, "!")
-    } else if good {
+    } else if title_good || message_good {
         (ACCENT, ACCENT_TINT, "✓")
     } else {
         (SKY, SKY_TINT, "i")

@@ -109,12 +109,15 @@ pub fn claim_single_instance(key: &str, window_title: &str) -> bool {
         if handle.is_null() {
             return true;
         }
+        // GetLastError must be read immediately after CreateMutexW; any Rust
+        // allocation or lock in between may overwrite it.
+        let already_exists = GetLastError() == ERROR_ALREADY_EXISTS;
         HANDLES
             .get_or_init(|| Mutex::new(Vec::new()))
             .lock()
             .unwrap()
             .push(handle as isize);
-        if GetLastError() != ERROR_ALREADY_EXISTS {
+        if !already_exists {
             return true;
         }
         if !window_title.is_empty() {
@@ -180,11 +183,11 @@ const ERRORS_ZH: &[(&str, &str)] = &[
     ),
     (
         "Credential file not found",
-        "还没有配置微信读书基础凭证。请点顶栏「登录 / 切换账号」完成登录后重试。",
+        "还没有配置微信读书基础凭证。请点右上角「登录 / 切换账号」完成登录后重试。",
     ),
     (
         "unexpected format",
-        "凭证文件格式异常（写入可能被中断）。请点顶栏「登录 / 切换账号」重新登录，或用之前的 weread-live-settings.lua 备份恢复。",
+        "凭证文件格式异常（写入可能被中断）。请点右上角「登录 / 切换账号」重新登录，或用之前的 weread-live-settings.lua 备份恢复。",
     ),
     (
         "already running",
@@ -232,7 +235,7 @@ const ERRORS_ZH: &[(&str, &str)] = &[
     ),
     (
         "WeRead session expired",
-        "微信读书的登录会话已失效，请点右上角账号按钮重新扫码登录，然后点“开始下载 / 继续下载”重试。已下载的章节会保留。",
+        "微信读书的登录会话已失效，请点右上角账号按钮重新扫码登录，然后点底部「继续下载」或重新下载按钮重试。已下载的章节会保留。",
     ),
     (
         "No readable chapters in WeRead catalog",
@@ -397,7 +400,7 @@ pub fn book_detail_lines(data: &Map<String, Value>) -> Vec<String> {
 }
 
 pub fn friendly_error(text: &str) -> String {
-    for prefix in ["WorkerExit ", "WorkerProtocol "] {
+    for prefix in ["WorkerExit ", "WorkerProtocol ", "WorkerUnavailable "] {
         if let Some(reason) = text.strip_prefix(prefix) {
             return clean_field(&redact_secrets(reason), 300);
         }
@@ -537,12 +540,24 @@ pub fn load_ui_prefs() -> Map<String, Value> {
 }
 
 pub fn load_ui_prefs_from(path: &Path) -> Map<String, Value> {
-    match fs::read_to_string(path)
-        .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-    {
-        Some(Value::Object(m)) => m,
-        _ => Map::new(),
+    let Ok(text) = fs::read_to_string(path) else {
+        return Map::new();
+    };
+    match serde_json::from_str::<Value>(&text) {
+        Ok(Value::Object(m)) => m,
+        _ => {
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("ui-prefs.json");
+            let backup = path.with_file_name(format!("{name}.corrupt-{stamp}"));
+            let _ = fs::rename(path, backup);
+            Map::new()
+        }
     }
 }
 
@@ -683,6 +698,10 @@ mod tests {
         assert!(friendly_error("426 Client Error: Upgrade Required").contains("访问频率限制"));
         assert!(friendly_error("empty body despite catalog wordCount=10").contains("空正文"));
         assert_eq!(friendly_error("something else"), FALLBACK_ZH);
+        assert!(
+            friendly_error("WorkerUnavailable 缺少下载组件 WeReadWorker.exe")
+                .contains("缺少下载组件")
+        );
         assert_eq!(
             friendly_error("WorkerExit 下载组件退出，退出码 23。"),
             "下载组件退出，退出码 23。"
@@ -728,6 +747,13 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         fs::write(&path, "not json").unwrap();
         assert!(load_ui_prefs_from(&path).is_empty());
+        let backups: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".corrupt-"))
+            .collect();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(fs::read_to_string(backups[0].path()).unwrap(), "not json");
         let _ = fs::remove_dir_all(&root);
     }
 

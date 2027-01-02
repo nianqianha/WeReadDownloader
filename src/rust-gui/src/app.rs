@@ -27,7 +27,7 @@ use crate::updater;
 use chrono::Local;
 use eframe::egui::{self, Align, Align2, Color32, FontId, Layout, RichText, Stroke, Vec2};
 use serde_json::{Map, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
@@ -170,6 +170,7 @@ pub struct App {
 
     covers: HashMap<String, egui::TextureHandle>,
     cover_requested: HashSet<String>,
+    cover_order: VecDeque<String>,
 
     checked: HashSet<String>,
     queue: DownloadQueue,
@@ -189,7 +190,6 @@ pub struct App {
     #[cfg_attr(not(windows), allow(dead_code))]
     close_to_tray: bool,
 
-    raw_log: Vec<String>,
     run_log: Vec<String>,
 
     shelf_rows: Vec<BookRow>,
@@ -286,6 +286,7 @@ impl App {
             selection: Selection::default(),
             covers: HashMap::new(),
             cover_requested: HashSet::new(),
+            cover_order: VecDeque::new(),
             checked: HashSet::new(),
             queue: DownloadQueue::default(),
             retry_book: None,
@@ -301,7 +302,6 @@ impl App {
             open_when_done,
             show_star_card,
             close_to_tray,
-            raw_log: Vec::new(),
             run_log: Vec::new(),
             shelf_rows: Vec::new(),
             shelf_loading: false,
@@ -464,6 +464,10 @@ impl App {
         self.results.clear();
         self.search_state = SearchState::Idle;
         self.retry_book = None;
+        self.queue = DownloadQueue::default();
+        self.covers.clear();
+        self.cover_requested.clear();
+        self.cover_order.clear();
     }
 
     fn refresh_credentials(&mut self) {
@@ -707,17 +711,6 @@ impl App {
         ctx.request_repaint();
     }
 
-    fn add_raw(&mut self, line: impl Into<String>) {
-        let raw = line.into();
-        let line = clean_worker_text(&raw, 16000);
-        self.raw_log.push(line.clone());
-        if self.raw_log.len() > 2000 {
-            let excess = self.raw_log.len() - 2000;
-            self.raw_log.drain(0..excess);
-        }
-        let _ = line;
-    }
-
     // ------------------------------------------------------------ event loop
 
     fn drain_events(&mut self, ctx: &egui::Context) {
@@ -731,17 +724,17 @@ impl App {
         match ev {
             Event::JobStarted { .. } => {}
             Event::JobLine { job, line } => {
-                if !self.jobs.contains_key(&job) {
+                let Some(action) = self.jobs.get(&job).map(|meta| meta.action) else {
                     return;
-                }
+                };
                 // Record a structured success only after the process and its artifact agree.
                 let suppressed = line.starts_with("LOGIN_")
                     || line.starts_with("[SERVICE]")
-                    || line.trim_start().starts_with("DONE ");
+                    || line.trim_start().starts_with("DONE ")
+                    || is_bulk_protocol_line(action, &line);
                 if !suppressed {
                     self.persist_line(job, &line);
                     self.append_run_log(job, &line);
-                    self.add_raw(line.clone());
                 }
                 self.handle_line(job, &line);
             }
@@ -759,7 +752,9 @@ impl App {
             }
             Event::Cover { book_id, bytes } => {
                 if let Some(bytes) = bytes {
-                    if let Some(img) = decode_image_limited(&bytes, 2048, 64 * 1024 * 1024) {
+                    if let Some(img) =
+                        decode_image_limited(&bytes, COVER_DECODE_MAX_SIDE, COVER_DECODE_MAX_ALLOC)
+                    {
                         let rgba = img.to_rgba8();
                         let size = [rgba.width() as usize, rgba.height() as usize];
                         let color = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
@@ -768,10 +763,17 @@ impl App {
                             color,
                             egui::TextureOptions::LINEAR,
                         );
-                        if self.covers.len() > 128 {
-                            self.covers.clear();
+                        if !self.covers.contains_key(&book_id) {
+                            self.cover_order.push_back(book_id.clone());
                         }
-                        self.covers.insert(book_id, tex);
+                        self.covers.insert(book_id.clone(), tex);
+                        evict_cover_entries(
+                            &mut self.covers,
+                            &mut self.cover_requested,
+                            &mut self.cover_order,
+                            MAX_COVER_CACHE,
+                            &book_id,
+                        );
                     }
                 }
             }
@@ -1192,6 +1194,39 @@ impl eframe::App for App {
 
 // 侧栏背景：同色系极轻渐变（顶部 #2A3644 → 中部 #27323F → 底部 #24303C，亮度差约 4%）。
 // 用多条细色带叠出渐变；画在最底层，后续内容覆盖其上。
+const MAX_COVER_CACHE: usize = 128;
+const COVER_DECODE_MAX_SIDE: u32 = 512;
+const COVER_DECODE_MAX_ALLOC: u64 = 16 * 1024 * 1024;
+
+fn is_bulk_protocol_line(action: JobAction, line: &str) -> bool {
+    match action {
+        JobAction::Shelf => line.starts_with("SHELF\t"),
+        JobAction::BookInfo => line.starts_with("BOOK_INFO\t"),
+        JobAction::Search => line.starts_with("SEARCH_META\t") || line.contains('\t'),
+        _ => false,
+    }
+}
+
+fn evict_cover_entries<V>(
+    covers: &mut HashMap<String, V>,
+    requested: &mut HashSet<String>,
+    order: &mut VecDeque<String>,
+    limit: usize,
+    keep: &str,
+) {
+    while covers.len() > limit {
+        let Some(old) = order.pop_front() else {
+            break;
+        };
+        if old == keep {
+            order.push_back(old);
+            break;
+        }
+        covers.remove(&old);
+        requested.remove(&old);
+    }
+}
+
 fn auth_failure_label(friendly: &str) -> &'static str {
     let component_missing = friendly.contains("缺少下载组件") || friendly.contains("WeReadWorker");
     let network_failure = friendly.contains("连接微信读书")
@@ -1351,6 +1386,9 @@ fn plain_run_line(line: &str) -> String {
     }
     if text.starts_with("SEARCH_META") || text.starts_with("BOOK_INFO") || text.starts_with("SHELF")
     {
+        return String::new();
+    }
+    if text.contains('\t') {
         return String::new();
     }
     if text.starts_with('[') && text.contains(']') {
@@ -1643,4 +1681,10 @@ pub fn run() -> eframe::Result {
         options,
         Box::new(|cc| Ok(Box::new(App::new(cc)))),
     )
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        self.backend.shutdown();
+    }
 }

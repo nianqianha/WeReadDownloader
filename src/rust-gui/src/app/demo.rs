@@ -109,6 +109,7 @@ impl App {
             },
             covers,
             cover_requested: HashSet::new(),
+            cover_order: std::collections::VecDeque::new(),
             checked: HashSet::new(),
             queue: {
                 let mut q = DownloadQueue::default();
@@ -128,7 +129,6 @@ impl App {
             open_when_done: false,
             show_star_card: true,
             close_to_tray: true,
-            raw_log: Vec::new(),
             run_log: Vec::new(),
             shelf_rows: books.clone(),
             shelf_loading: false,

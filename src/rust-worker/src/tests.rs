@@ -565,6 +565,10 @@ fn body_fragment_extracts_between_body_tags() {
         body_fragment("<html><body>lead<p>x</p>tail</body></html>"),
         "lead<p>x</p>tail"
     );
+    assert_eq!(
+        body_fragment("<HTML><BODY class=\"x\">lead</BODY ></HTML>"),
+        "lead"
+    );
     assert_eq!(body_fragment("plain"), "plain");
     assert_eq!(body_fragment("<?xml version=\"1.0\"?><p>x</p>"), "<p>x</p>");
 }
@@ -718,6 +722,87 @@ fn build_appendix_emits_notes_and_thoughts_files() {
     assert_eq!(mex["appendix"]["notes"], 1);
     assert_eq!(mex["appendix"]["thoughts"], 1);
     assert_eq!(mex["appendix"]["thought_badges"], 1);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn build_appendix_accepts_non_numeric_book_ids_in_thought_anchors() {
+    use crate::appendix::build_appendix;
+    use std::fs;
+    let root = std::env::temp_dir().join(format!(
+        "weread-worker-nonnum-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    let body1 = root.join("c1.body");
+    fs::write(
+        &body1,
+        "<p>正文<a id=\"wrthought-CB_9WJ8WN8Tj9Vk77675X4XM1FS-89-383-415\" class=\"wr-thought-link\" href=\"#wrthought-CB_9WJ8WN8Tj9Vk77675X4XM1FS-89-383-415\"><span class=\"wr-underline\">重点</span></a></p>",
+    )
+    .unwrap();
+    let reviews = root.join("reviews.jsonl");
+    fs::write(
+        &reviews,
+        "{\"chapter_uid\":\"89\",\"reviews\":[{\"range\":\"383-415\",\"pageReviews\":[{\"review\":{\"abstract\":\"重点\",\"content\":\"想法\",\"author\":{\"nick\":\"甲\"}}}]}]}\n",
+    )
+    .unwrap();
+    let chapters = vec![("89".to_string(), "第一章".to_string(), body1.clone())];
+    let (files, rewritten, mex) = build_appendix(&chapters, &reviews, false, true).unwrap();
+    assert!(!files.is_empty());
+    assert!(rewritten[0].1.contains("wrbadge-89-383-415"));
+    assert!(rewritten[0]
+        .1
+        .contains("href=\"appendix-thoughts.xhtml#wrfn-89-383-415\""));
+    assert_eq!(mex["appendix"]["thought_badges"], 1);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn cleanup_retired_checkpoint_files_removes_old_uids_only() {
+    use std::fs;
+    let root = std::env::temp_dir().join(format!(
+        "weread-worker-retired-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("appendix-bodies")).unwrap();
+    let old_body = root.join("chapter-uid-1.body");
+    let old_json = root.join("chapter-uid-1.json");
+    let old_css = root.join("chapter-uid-1.css");
+    let keep_body = root.join("chapter-uid-2.body");
+    let old_appendix = root.join("appendix-bodies/chapter-1.body");
+    let keep_appendix = root.join("appendix-bodies/chapter-2.body");
+    for p in [
+        &old_body,
+        &old_json,
+        &old_css,
+        &keep_body,
+        &old_appendix,
+        &keep_appendix,
+    ] {
+        fs::write(p, "x").unwrap();
+    }
+    let stale = vec![
+        old_body.clone(),
+        old_json.clone(),
+        old_css.clone(),
+        keep_body.clone(),
+    ];
+    let chapters = vec![serde_json::json!({"chapterUid": "2"})];
+    crate::export::cleanup_retired_checkpoint_files(&root, &stale, &chapters).unwrap();
+    assert!(!old_body.exists() && !old_json.exists() && !old_css.exists());
+    assert!(keep_body.exists());
+    assert!(!old_appendix.exists());
+    assert!(keep_appendix.exists());
     let _ = fs::remove_dir_all(&root);
 }
 

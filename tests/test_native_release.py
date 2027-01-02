@@ -426,3 +426,8 @@ def test_failed_swap_rolls_back_previous_package(project, monkeypatch):
         gui.replace_component(staged, dist)
     assert list(dist.parent.iterdir()) == [dist]
     _run(project, "verify_bundle", dist)
+
+
+def test_installer_starts_app_as_original_user():
+    text = (ROOT / "packaging" / "installer" / "WeReadDesktop.iss").read_text(encoding="utf-8-sig")
+    assert "runasoriginaluser" in text
