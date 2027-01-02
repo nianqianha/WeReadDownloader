@@ -87,28 +87,42 @@ pub fn read_text(path: &Path) -> std::io::Result<String> {
 }
 
 pub fn body_fragment(xhtml: &str) -> String {
-    let mut remaining = xhtml;
+    let lower = xhtml.to_ascii_lowercase();
     let mut bodies: Vec<&str> = Vec::new();
-    while !remaining.is_empty() {
-        let start = match remaining.find("<body") {
-            Some(i) => i,
-            None => break,
+    let mut cursor = 0usize;
+    while cursor < lower.len() {
+        let Some(rel) = lower[cursor..].find("<body") else {
+            break;
         };
-        let open_end = match remaining[start..].find('>') {
-            Some(i) => start + i,
-            None => break,
+        let start = cursor + rel;
+        let after_name = start + "<body".len();
+        let next = lower[after_name..].bytes().next();
+        if !matches!(
+            next,
+            Some(b'>') | Some(b' ') | Some(b'\t') | Some(b'\n') | Some(b'\r') | Some(b'/')
+        ) {
+            cursor = after_name;
+            continue;
+        }
+        let Some(open_rel) = lower[start..].find('>') else {
+            break;
         };
-        let close = remaining[open_end + 1..]
-            .find("</body>")
-            .map(|i| open_end + 1 + i);
-        match close {
+        let open_end = start + open_rel;
+        // Find the matching closing tag, ignoring whitespace before '>'.
+        let close_tag_rel = lower[open_end + 1..].find("</body");
+        match close_tag_rel {
             None => {
-                bodies.push(&remaining[open_end + 1..]);
+                bodies.push(&xhtml[open_end + 1..]);
                 break;
             }
-            Some(close_idx) => {
-                bodies.push(&remaining[open_end + 1..close_idx]);
-                remaining = &remaining[close_idx + "</body>".len()..];
+            Some(rel_close) => {
+                let close_idx = open_end + 1 + rel_close;
+                let Some(close_gt_rel) = lower[close_idx..].find('>') else {
+                    bodies.push(&xhtml[open_end + 1..]);
+                    break;
+                };
+                bodies.push(&xhtml[open_end + 1..close_idx]);
+                cursor = close_idx + close_gt_rel + 1;
             }
         }
     }

@@ -22,6 +22,55 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 
+/// Drop cached chapter files for chapter UIDs that disappeared from the current
+/// catalogue. Without this a later run rejects the workspace because old files
+/// are no longer allowed by the new state token set.
+pub(crate) fn cleanup_retired_checkpoint_files(
+    workspace: &Path,
+    stale: &[PathBuf],
+    chapters: &[Value],
+) -> EResult<()> {
+    let current: HashSet<String> = chapters
+        .iter()
+        .map(|ch| crate::util::safe_name(&s(ch.get("chapterUid").unwrap_or(&Value::Null))))
+        .collect();
+    for path in stale {
+        let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if let Some(token) = name.strip_prefix("chapter-uid-") {
+            let token = token.split('.').next().unwrap_or(token);
+            if !current.contains(token) {
+                match fs::remove_file(path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(EngErr::Msg(format!("remove retired checkpoint: {e}"))),
+                }
+            }
+        }
+    }
+    let appendix_dir = workspace.join("appendix-bodies");
+    if let Ok(entries) = fs::read_dir(&appendix_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if let Some(token) = name
+                .strip_prefix("chapter-")
+                .and_then(|n| n.strip_suffix(".body"))
+            {
+                if !current.contains(token) {
+                    match fs::remove_file(entry.path()) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => {
+                            return Err(EngErr::Msg(format!("remove retired appendix body: {e}")))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 const BASE_CSS: &str = "\nbody{line-height:1.7;margin:5%}img{max-width:100%}.wr-underline{border-bottom:2px dashed #666;padding-bottom:2px}.wr-thought-count{font-size:.8em;color:#000;border:1px solid #777;padding:0 2px;margin-left:3px;vertical-align:super;font-weight:bold}.wr-thought-link{text-decoration:none;color:inherit}";
 const APPENDIX_CSS: &str = include_str!("../data/appendix_css.txt");
 
@@ -146,7 +195,7 @@ fn download_one(
         .filter(|x| range_ok(x))
         .map(|x| x.trim().to_string())
         .collect();
-    let href_re = Regex::new(r"wrthought-\d+-\d+-(\d+-\d+)").unwrap();
+    let href_re = Regex::new(r"wrthought-.+-(\d+-\d+)").unwrap();
     let embedded_ids: HashSet<String> = href_re
         .captures_iter(&processed)
         .map(|c| c.get(1).unwrap().as_str().to_string())
@@ -192,10 +241,14 @@ fn download_one(
     };
     image_map.extend(remote_map);
     let mut processed = processed;
-    if archive_dropped.iter().any(|x| x.starts_with("archive:")) {
+    let has_archive = chapter
+        .get("tar")
+        .and_then(Value::as_str)
+        .is_some_and(|t| !t.trim().is_empty());
+    if has_archive || !archive_dropped.is_empty() {
         let (p2, missing_refs) = images::drop_unresolved_images(&processed, &image_map);
         processed = p2;
-        if missing_refs > 0 {
+        if missing_refs > 0 && has_archive {
             archive_dropped.retain(|x| !x.starts_with("archive:"));
             let tar_ref = join_url(
                 &format!("{}/", api.env.web_base),
@@ -241,6 +294,7 @@ fn download_one(
         ),
     );
     row.insert("dropped_underline_ranges".into(), json!(dropped_ranges));
+    row.insert("missing_underline_total".into(), json!(dropped_ranges));
     for (k, v) in underline_audit {
         row.insert(k, v);
     }
@@ -378,9 +432,12 @@ pub fn export_book(
         if old["image_files"].is_object() {
             atomic_text(&state_path, &serde_json::to_string(&old)?)?;
         }
-        for p in stale {
+        for p in &stale {
             fs::remove_file(p)?;
         }
+    }
+    if compatible {
+        cleanup_retired_checkpoint_files(&workspace, &stale, &chapters)?;
     }
     let mut cached_by_uid = discover_checkpoint_files(&workspace, &chapters);
     cached_by_uid.retain(|_, (_, review_path, _)| {
@@ -558,7 +615,10 @@ pub fn export_book(
             .and_then(|v| v.as_array())
             .map(|a| a.iter().map(s).collect())
             .unwrap_or_default();
-        unplaced_total += missing_ids.len() as i64;
+        unplaced_total += obj
+            .get("missing_underline_total")
+            .and_then(Value::as_i64)
+            .unwrap_or(missing_ids.len() as i64);
         let chapter = &chapters[index - 1];
         for ident in &missing_ids {
             if !missing_underline_samples.contains(ident) {

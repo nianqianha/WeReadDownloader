@@ -235,7 +235,7 @@ pub fn extract_images(
         &archive_guard,
         ARCHIVE_LIMIT,
     )?;
-    if (400..500).contains(&resp.status) {
+    if (400..500).contains(&resp.status) && resp.status != 429 {
         logger::err(&format!(
             "[IMAGE] chapter {uid} image archive unavailable (HTTP {}); keeping the text",
             resp.status
@@ -325,18 +325,19 @@ fn extract_archive(
                 mapped.insert(entry_name, String::new());
                 continue;
             }
+            let remaining = limits.total.saturating_sub(total_uncompressed);
+            let cap = limits.entry.min(remaining);
             let mut data = Vec::new();
-            if entry
-                .take(limits.entry as u64 + 1)
-                .read_to_end(&mut data)
-                .is_err()
-            {
+            if entry.take(cap as u64 + 1).read_to_end(&mut data).is_err() {
                 continue;
             }
-            if limits.exceeded(total_uncompressed, data.len() as u64) {
+            if data.len() > cap {
+                // A ZIP entry whose actual stream exceeds its declared size or
+                // the remaining archive budget: stop instead of decompressing
+                // up to `entry` bytes for every remaining header.
                 dropped.push(format!("oversize {entry_name}"));
                 mapped.insert(entry_name, String::new());
-                continue;
+                break;
             }
             total_uncompressed += data.len();
             handle_entry(entry_name, &data, state, &mut mapped, &mut dropped);
@@ -413,7 +414,7 @@ fn url_basename(url: &str) -> String {
 
 pub fn strip_blank_images(xhtml: &str) -> String {
     let tag_re = Regex::new(r"(?i)<img\b[^>]*>").unwrap();
-    let blank_re = Regex::new(r#"(?is)\bsrc\s*=\s*(?:""|'')"#).unwrap();
+    let src_re = Regex::new(r#"(?is)\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))"#).unwrap();
     let mut out = String::with_capacity(xhtml.len());
     let mut last = 0usize;
     for m in tag_re.find_iter(xhtml) {
@@ -421,10 +422,18 @@ pub fn strip_blank_images(xhtml: &str) -> String {
         last = m.end();
         let tag = m.as_str();
         let lower = tag.to_ascii_lowercase();
-        if !lower.contains("qqreader-footnote") && blank_re.is_match(tag) {
+        if lower.contains("qqreader-footnote") {
+            out.push_str(tag);
             continue;
         }
-        out.push_str(tag);
+        let src = src_re
+            .captures(tag)
+            .and_then(|c| c.get(1).or_else(|| c.get(2)).or_else(|| c.get(3)))
+            .map(|m| m.as_str().trim())
+            .unwrap_or("");
+        if !src.is_empty() {
+            out.push_str(tag);
+        }
     }
     out.push_str(&xhtml[last..]);
     out
@@ -507,6 +516,24 @@ pub fn download_remote_images(
             IMAGE_LIMIT,
         ) {
             Ok(r) => r,
+            Err(EngErr::TooLarge(_)) => {
+                dropped.push(format!("oversize {url}"));
+                logger::err(&format!(
+                    "[IMAGE] image exceeds the size cap and was skipped: {url}"
+                ));
+                url_to_href.insert(url.clone(), String::new());
+                result.push_str(if note_img { "src=\"\"" } else { "" });
+                continue;
+            }
+            Err(e) if e.to_string().starts_with("blocked unsafe URL:") => {
+                dropped.push(format!("blocked-url {url}"));
+                logger::err(&format!(
+                    "[IMAGE] refusing an untrusted image redirect: {url}"
+                ));
+                url_to_href.insert(url.clone(), String::new());
+                result.push_str(if note_img { "src=\"\"" } else { "" });
+                continue;
+            }
             Err(e) => {
                 errors = Some(e);
                 break;
@@ -598,7 +625,7 @@ pub fn download_remote_images(
     Ok((result, mapping, dropped))
 }
 
-fn encode_attr_value(value: &str) -> String {
+pub(crate) fn encode_attr_value(value: &str) -> String {
     let decoded = crate::appendix::html_unescape(value);
     let mut out = String::with_capacity(decoded.len());
     for ch in decoded.chars() {
@@ -1113,6 +1140,16 @@ mod archive_tests {
         let mut out = GzEncoder::new(Vec::new(), Compression::fast());
         out.write_all(data).unwrap();
         out.finish().unwrap()
+    }
+
+    #[test]
+    fn strip_blank_images_removes_imgs_without_a_usable_src() {
+        let html = "<p><img alt=\"dropped\"/><img src=\"\"/><img src=\"../images/a.png\"/><img class=\"qqreader-footnote\" alt=\"注\"/></p>";
+        let out = strip_blank_images(html);
+        assert!(!out.contains("dropped"));
+        assert!(!out.contains("src=\"\""));
+        assert!(out.contains("src=\"../images/a.png\""));
+        assert!(out.contains("qqreader-footnote"));
     }
 
     fn extract(data: &[u8]) -> EResult<(HashMap<String, String>, Vec<String>)> {

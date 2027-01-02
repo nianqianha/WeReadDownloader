@@ -322,7 +322,12 @@ impl Publication {
         let mut ncx_targets = Vec::new();
         for (file, doc) in &self.documents {
             for (kind, href) in &doc.links {
-                if matches!(kind, Kind::Link | Kind::Image)
+                if matches!(kind, Kind::Image)
+                    && (href.starts_with("//") || url::Url::parse(href).is_ok())
+                {
+                    return Err(format!("{file} 图片必须引用包内资源：{href}"));
+                }
+                if matches!(kind, Kind::Link)
                     && (href.starts_with("//")
                         || url::Url::parse(href).is_ok_and(|u| {
                             matches!(u.scheme(), "http" | "https" | "mailto" | "tel" | "data")
