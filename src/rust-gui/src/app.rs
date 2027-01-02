@@ -1415,7 +1415,11 @@ pub fn open_url(url: &str) {
             );
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(url).status();
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         let _ = std::process::Command::new("xdg-open").arg(url).status();
     }
@@ -1430,7 +1434,11 @@ pub fn reveal_dir(path: &Path) {
         cmd.creation_flags(0x0800_0000);
         let _ = cmd.spawn();
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(path).spawn();
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         let _ = std::process::Command::new("xdg-open").arg(path).spawn();
     }
@@ -1477,7 +1485,26 @@ pub fn reveal_in_explorer(file: Option<&Path>, fallback_dir: &Path) {
         }
         reveal_dir(fallback_dir);
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(f) = file {
+            if f.is_file() {
+                let mut cmd = std::process::Command::new("open");
+                cmd.arg("-R").arg(f);
+                if cmd.spawn().is_ok() {
+                    return;
+                }
+            }
+            if let Some(parent) = f.parent() {
+                if parent.is_dir() {
+                    reveal_dir(parent);
+                    return;
+                }
+            }
+        }
+        reveal_dir(fallback_dir);
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         let _ = file;
         reveal_dir(fallback_dir);

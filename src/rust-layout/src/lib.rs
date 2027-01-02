@@ -130,6 +130,60 @@ pub fn process_time(pid: u32) -> io::Result<Option<f64>> {
     }
 }
 
+// macOS 进程状态：返回 (启动时间 Unix 秒, 是否僵尸进程)。
+#[cfg(target_os = "macos")]
+fn macos_process_state(pid: u32) -> Option<(f64, bool)> {
+    #[link(name = "proc")]
+    extern "C" {
+        fn proc_pidinfo(
+            pid: i32,
+            flavor: i32,
+            arg: u64,
+            buffer: *mut std::ffi::c_void,
+            buffersize: i32,
+        ) -> i32;
+    }
+    if pid == 0 || pid > i32::MAX as u32 {
+        return None;
+    }
+    let mut buf = [0u8; 1024];
+    // PROC_PIDTBSDINFO = 3；struct proc_bsdinfo 的 pbi_status 位于偏移 4，
+    // pbi_start_tvsec、pbi_start_tvusec 分别位于偏移 120、128。
+    let rc = unsafe { proc_pidinfo(pid as i32, 3, 0, buf.as_mut_ptr().cast(), buf.len() as i32) };
+    if rc <= 0 {
+        return None;
+    }
+    let status = u32::from_le_bytes(buf[4..8].try_into().ok()?);
+    let sec = u64::from_le_bytes(buf[120..128].try_into().ok()?);
+    let usec = u64::from_le_bytes(buf[128..136].try_into().ok()?);
+    // SZOMB = 5，僵尸进程已经退出。
+    Some((sec as f64 + usec as f64 / 1_000_000.0, status == 5))
+}
+
+#[cfg(target_os = "macos")]
+pub fn process_started_at(pid: u32) -> Option<f64> {
+    macos_process_state(pid).map(|(started, _)| started)
+}
+
+#[cfg(target_os = "macos")]
+fn process_exists(pid: u32) -> Option<bool> {
+    #[link(name = "System")]
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    if pid == 0 || pid > i32::MAX as u32 {
+        return Some(false);
+    }
+    if unsafe { kill(pid as i32, 0) } == 0 {
+        return Some(true);
+    }
+    match io::Error::last_os_error().raw_os_error() {
+        Some(1) => Some(true),  // EPERM：进程存在但属于其他用户
+        Some(3) => Some(false), // ESRCH：进程不存在
+        _ => None,
+    }
+}
+
 // Changing a directory ACL can propagate to a hard-linked file outside it.
 #[cfg(windows)]
 pub fn single_link(path: &Path) -> std::io::Result<bool> {
@@ -214,6 +268,20 @@ pub fn check_guard(dir: &Path) -> io::Result<bool> {
     }
 }
 
+#[cfg(any(windows, target_os = "macos"))]
+const PROCESS_START_TOLERANCE_SECS: f64 = 5.0;
+
+// 锁记录的启动时间与实际进程启动时间相符才算同一进程；缺字段时不能安全接管。
+#[cfg(any(windows, target_os = "macos"))]
+fn same_process(lock: &Value, actual: f64) -> io::Result<bool> {
+    let invalid = || io::Error::other("Export lock is active or cannot be verified");
+    let expected = lock["process_started"]
+        .as_f64()
+        .filter(|t| *t > 0.0)
+        .ok_or_else(invalid)?;
+    Ok((expected - actual).abs() <= PROCESS_START_TOLERANCE_SECS)
+}
+
 // Rust holds the OS guard throughout. Older Python workers release it after
 // writing the PID, so an unlocked guard alone does not prove a stale lock.
 pub fn stale_lock(dir: &Path, book_id: &str) -> io::Result<bool> {
@@ -238,15 +306,31 @@ pub fn stale_lock(dir: &Path, book_id: &str) -> io::Result<bool> {
     }
     #[cfg(windows)]
     if let Some(actual) = process_time(pid)? {
-        let expected = lock["process_started"]
-            .as_f64()
-            .filter(|t| *t > 0.0)
-            .ok_or_else(invalid)?;
-        if (expected - actual).abs() <= 5.0 {
+        if same_process(&lock, actual)? {
             return Err(invalid());
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        if pid == std::process::id() {
+            return Err(invalid());
+        }
+        match process_exists(pid) {
+            Some(false) => {}
+            Some(true) => match macos_process_state(pid) {
+                Some((_, true)) => {}
+                Some((actual, false)) => {
+                    if same_process(&lock, actual)? {
+                        return Err(invalid());
+                    }
+                }
+                // 进程存在但读不到启动时间，不能安全接管。
+                None => return Err(invalid()),
+            },
+            None => return Err(invalid()),
+        }
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     if pid == std::process::id() || Path::new("/proc").join(pid.to_string()).exists() {
         return Err(invalid());
     }
@@ -703,5 +787,25 @@ mod tests {
             html_unescape("&#x110000; &unknown;"),
             "&#x110000; &unknown;"
         );
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn process_start_matches_only_same_process() {
+        let lock = serde_json::json!({"process_started": 100.0});
+        assert!(same_process(&lock, 103.0).unwrap());
+        assert!(!same_process(&lock, 110.0).unwrap());
+        assert!(same_process(&serde_json::json!({}), 100.0).is_err());
+        assert!(same_process(&serde_json::json!({"process_started": 0}), 100.0).is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_reports_own_process_start_and_liveness() {
+        let pid = std::process::id();
+        let started = process_started_at(pid).expect("own process start time");
+        assert!(started > 1_000_000_000.0, "unexpected start: {started}");
+        assert_eq!(process_exists(pid), Some(true));
+        assert_eq!(process_exists(u32::MAX), Some(false));
     }
 }

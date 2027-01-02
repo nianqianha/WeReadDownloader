@@ -8,28 +8,18 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
+#[path = "../../rust-shared/platform.rs"]
+#[allow(dead_code)]
+mod platform;
+
 pub const APP_TITLE: &str = "WeReadDownloader";
 pub const PRODUCT_NAME: &str = "WeReadDownloader";
 pub const SINGLE_INSTANCE_KEY: &str = "WeReadDownloader-Graphics";
-pub const WORKER_NAME: &str = "WeReadWorker.exe";
+pub const WORKER_NAME: &str = platform::worker_file_name(cfg!(target_os = "macos"));
 pub const SKILLS_URL: &str = "https://weread.qq.com/r/weread-skills";
 
 pub fn private_dir() -> PathBuf {
-    if let Ok(v) = env::var("WEREAD_PRIVATE") {
-        if !v.is_empty() {
-            return PathBuf::from(v);
-        }
-    }
-    let base = env::var("LOCALAPPDATA")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(env::var("HOME").unwrap_or_default())
-                .join("AppData")
-                .join("Local")
-        });
-    base.join("WeReadDesktop")
+    platform::private_dir()
 }
 
 pub fn default_output_dir() -> PathBuf {
@@ -50,7 +40,7 @@ pub fn normalize_output_dir_input(raw: &str) -> Result<PathBuf, String> {
     }
     let path = PathBuf::from(trimmed);
     if !path.is_absolute() {
-        return Err("请填写完整路径（例如 D:\\WeReadExport）。".into());
+        return Err(platform::output_dir_hint(cfg!(target_os = "macos")).into());
     }
     Ok(path)
 }
@@ -129,7 +119,93 @@ pub fn claim_single_instance(key: &str, window_title: &str) -> bool {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+static INSTANCE_LOCKS: OnceLock<Mutex<Vec<fs::File>>> = OnceLock::new();
+
+#[cfg(target_os = "macos")]
+fn instance_lock_path(key: &str) -> PathBuf {
+    let safe: String = key
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let name: &str = if safe.is_empty() {
+        "WeReadDesktop"
+    } else {
+        safe.as_str()
+    };
+    platform::private_dir().join(format!("{name}.lock"))
+}
+
+// flock 锁随打开的文件描述存活；首实例把 File 保存在静态表中直到进程退出。
+#[cfg(target_os = "macos")]
+fn acquire_instance_lock(path: &Path) -> std::io::Result<Option<fs::File>> {
+    use std::os::unix::io::AsRawFd;
+    #[link(name = "System")]
+    extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
+    }
+    const LOCK_EX: i32 = 2;
+    const LOCK_NB: i32 = 4;
+    const EWOULDBLOCK: i32 = 35;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    if unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) } == 0 {
+        return Ok(Some(file));
+    }
+    let err = std::io::Error::last_os_error();
+    if err.raw_os_error() == Some(EWOULDBLOCK) {
+        Ok(None)
+    } else {
+        Err(err)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn activate_running_bundle() {
+    if let Ok(exe) = env::current_exe() {
+        if let Some(bundle) = platform::bundle_root_from_exe(&exe) {
+            let _ = std::process::Command::new("/usr/bin/open")
+                .arg("-a")
+                .arg(bundle)
+                .spawn();
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn claim_single_instance(key: &str, _window_title: &str) -> bool {
+    match acquire_instance_lock(&instance_lock_path(key)) {
+        Ok(Some(file)) => {
+            INSTANCE_LOCKS
+                .get_or_init(|| Mutex::new(Vec::new()))
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(file);
+            true
+        }
+        Ok(None) => {
+            activate_running_bundle();
+            false
+        }
+        // 无法建立锁文件时不阻断启动（与 Windows 创建句柄失败时一致）。
+        Err(_) => true,
+    }
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 pub fn claim_single_instance(_key: &str, _window_title: &str) -> bool {
     true
 }
@@ -581,19 +657,7 @@ pub fn worker_command_from(
 ) -> Option<Vec<String>> {
     // Closed install layouts only: never follow an environment override,
     // adjacent fallback, symlink/reparse point, or a path escaping its root.
-    let worker_dir = if exe_dir
-        .file_name()
-        .and_then(|s| s.to_str())
-        .map(|s| s.eq_ignore_ascii_case("WeReadDesktop"))
-        .unwrap_or(false)
-    {
-        exe_dir
-            .parent()
-            .map(|p| p.join("WeReadWorker"))
-            .unwrap_or_else(|| exe_dir.join("WeReadWorker"))
-    } else {
-        exe_dir.join("WeReadWorker")
-    };
+    let worker_dir = platform::worker_dir_for(exe_dir, cfg!(target_os = "macos"));
     let dir_meta = fs::symlink_metadata(&worker_dir).ok()?;
     if !dir_meta.is_dir() || is_reparse_or_symlink(&dir_meta) {
         return None;
@@ -746,6 +810,12 @@ mod tests {
         assert!(normalize_output_dir_input("").is_err());
         assert!(normalize_output_dir_input("relative").is_err());
         assert!(normalize_output_dir_input("C:\\bad\npath").is_err());
+        let hint = normalize_output_dir_input("relative").unwrap_err();
+        if cfg!(target_os = "macos") {
+            assert!(hint.contains("/Users/Shared/WeReadExport"));
+        } else {
+            assert!(hint.contains("D:\\WeReadExport"));
+        }
     }
 
     #[test]
@@ -756,7 +826,11 @@ mod tests {
         fs::create_dir_all(&gui).unwrap();
         let args = vec!["--serve".to_string()];
         assert!(worker_command_from(&gui, None, &args).is_none());
-        let worker_dir = root.join("WeReadWorker");
+        let worker_dir = if cfg!(target_os = "macos") {
+            gui.clone()
+        } else {
+            root.join("WeReadWorker")
+        };
         fs::create_dir_all(&worker_dir).unwrap();
         let worker = worker_dir.join(WORKER_NAME);
         fs::write(&worker, b"x").unwrap();
@@ -789,5 +863,17 @@ mod tests {
         assert!(!is_first_instance(&key, ""));
         let other = format!("WeReadDownloader-Test-other-{}", std::process::id());
         assert!(claim_single_instance(&other, ""));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn single_instance_flock_refuses_second_claim() {
+        let path = env::temp_dir().join(format!("weread-gui-lock-{}.lock", std::process::id()));
+        let _ = fs::remove_file(&path);
+        let first = acquire_instance_lock(&path).unwrap().expect("first lock");
+        assert!(acquire_instance_lock(&path).unwrap().is_none());
+        drop(first);
+        assert!(acquire_instance_lock(&path).unwrap().is_some());
+        let _ = fs::remove_file(&path);
     }
 }

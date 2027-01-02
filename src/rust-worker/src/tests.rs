@@ -772,6 +772,47 @@ fn stale_export_lock_is_replaced() {
     let _ = fs::remove_dir_all(&root);
 }
 
+#[test]
+fn plugin_dir_finds_macos_bundle_and_windows_layouts() {
+    use crate::engine::plugin_dir_from;
+    use std::fs;
+    use std::path::Path;
+    let root =
+        std::env::temp_dir().join(format!("weread-worker-plugin-dir-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let suffix = Path::new("03_插件源码与解压文件").join("weread.koplugin");
+
+    let mac_exec = root.join("mac/WeReadDesktop.app/Contents/MacOS/WeReadWorker");
+    let mac_plugin = root
+        .join("mac/WeReadDesktop.app/Contents/Resources/kindle_data")
+        .join(&suffix);
+    fs::create_dir_all(&mac_plugin).unwrap();
+    assert_eq!(
+        plugin_dir_from(Some(&mac_exec), None),
+        Some(mac_plugin.clone())
+    );
+
+    let win_exe = root.join("win/WeReadWorker/WeReadWorker.exe");
+    let win_plugin = root.join("win/WeReadWorker/kindle_data").join(&suffix);
+    fs::create_dir_all(&win_plugin).unwrap();
+    assert_eq!(
+        plugin_dir_from(Some(&win_exe), None),
+        Some(win_plugin.clone())
+    );
+
+    let kindle_root = root.join("kindle");
+    let kindle_plugin = kindle_root.join(&suffix);
+    fs::create_dir_all(&kindle_plugin).unwrap();
+    assert_eq!(
+        plugin_dir_from(
+            Some(&root.join("missing/Contents/MacOS/WeReadWorker")),
+            Some(&kindle_root)
+        ),
+        Some(kindle_plugin)
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
 #[cfg(windows)]
 #[test]
 fn live_pid_with_different_start_time_is_stale() {

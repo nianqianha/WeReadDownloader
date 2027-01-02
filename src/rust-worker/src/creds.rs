@@ -8,6 +8,10 @@ use std::sync::Mutex;
 
 const PROTECTED_MAGIC: &[u8] = b"WRDPA1\x00";
 
+#[path = "../../rust-shared/platform.rs"]
+#[allow(dead_code)]
+mod platform;
+
 #[derive(Clone, Debug)]
 pub struct Credentials {
     pub api_key: String,
@@ -17,21 +21,7 @@ pub struct Credentials {
 }
 
 pub fn private_dir() -> PathBuf {
-    if let Ok(v) = std::env::var("WEREAD_PRIVATE") {
-        if !v.is_empty() {
-            return PathBuf::from(v);
-        }
-    }
-    let base = std::env::var("LOCALAPPDATA")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var("HOME").unwrap_or_default())
-                .join("AppData")
-                .join("Local")
-        });
-    base.join("WeReadDesktop")
+    platform::private_dir()
 }
 
 pub fn settings_path() -> PathBuf {
