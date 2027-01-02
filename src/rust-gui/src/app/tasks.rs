@@ -205,7 +205,9 @@ impl App {
             }
             self.append_run_log(0, &line);
             self.history.invalidate();
-            if !note.is_empty() {}
+        }
+        if self.exiting() {
+            return;
         }
         if self.queue.running() {
             let result = artifact.as_ref().map(|_| note).map_err(Clone::clone);
@@ -280,6 +282,7 @@ impl App {
     }
 
     pub(super) fn handle_line(&mut self, job: u64, line: &str) {
+        let exiting = self.exiting();
         let Some(meta) = self.jobs.get_mut(&job) else {
             return;
         };
@@ -333,6 +336,9 @@ impl App {
                         meta.failure = Some("下载组件返回了重复完成标记。".into());
                     }
                 } else if let Some((done, total)) = service::parse_export_workflow_line(line) {
+                    if exiting {
+                        return;
+                    }
                     self.progress = (done as f32 / total.max(1) as f32).clamp(0.0, 1.0);
                     let title = meta.title.clone();
                     self.set_status(format!("正在下载《{title}》 · 第 {done}/{total} 章"));

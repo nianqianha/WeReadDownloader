@@ -86,6 +86,7 @@ impl App {
         App {
             backend: service::dry_backend(),
             rx,
+            exit_wait: ExitWait::Idle,
             page,
             status: match page {
                 Page::Workshop => "书籍详情已加载。请核对封面、书名和作者后再下载。",

@@ -1,11 +1,14 @@
 // Background processes and network workers for the GUI. The UI thread only
 // consumes Events; every blocking call happens on a thread owned here.
+mod children;
+
+use self::children::{WorkerChild, Workers};
 use crate::updater;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -116,12 +119,18 @@ struct ServiceRequest {
 
 pub struct Backend {
     dry: bool,
+    workers: Arc<Workers>,
     tx: Sender<Event>,
     service_tx: Sender<ServiceRequest>,
     waker: Waker,
     kills: Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>>,
-    shutdown: Arc<AtomicBool>,
-    service_pid: Arc<Mutex<Option<u32>>>,
+}
+
+impl Drop for Backend {
+    fn drop(&mut self) {
+        // The process may exit before detached reader threads run their destructors.
+        self.shutdown();
+    }
 }
 
 pub fn create_backend(waker: Waker) -> (Backend, std::sync::mpsc::Receiver<Event>) {
@@ -130,22 +139,17 @@ pub fn create_backend(waker: Waker) -> (Backend, std::sync::mpsc::Receiver<Event
     let tx_thread = tx.clone();
     let waker_thread = waker.clone();
     let kills: Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>> = Arc::new(Mutex::new(HashMap::new()));
-    let shutdown = Arc::new(AtomicBool::new(false));
-    let service_pid = Arc::new(Mutex::new(None));
-    let loop_shutdown = shutdown.clone();
-    let loop_pid = service_pid.clone();
-    thread::spawn(move || {
-        service_loop(service_rx, tx_thread, waker_thread, loop_shutdown, loop_pid)
-    });
+    let workers = Arc::new(Workers::default());
+    let service_workers = workers.clone();
+    thread::spawn(move || service_loop(service_rx, tx_thread, waker_thread, service_workers));
     (
         Backend {
             dry: false,
+            workers,
             tx,
             service_tx,
             waker,
             kills,
-            shutdown,
-            service_pid,
         },
         rx,
     )
@@ -157,12 +161,11 @@ pub fn dry_backend() -> Backend {
     let (service_tx, _service_rx) = channel::<ServiceRequest>();
     Backend {
         dry: true,
+        workers: Arc::default(),
         tx,
         service_tx,
         waker: Arc::new(|| {}),
         kills: Arc::new(Mutex::new(HashMap::new())),
-        shutdown: Arc::new(AtomicBool::new(false)),
-        service_pid: Arc::new(Mutex::new(None)),
     }
 }
 
@@ -185,6 +188,19 @@ fn worker_env(cmd: &mut Command) {
 }
 
 impl Backend {
+    /// Poll without holding up the window loop during process creation or exit.
+    pub(crate) fn poll_shutdown(&self) -> bool {
+        self.workers.shutdown()
+    }
+
+    /// Also used when the backend is dropped without a final GUI frame.
+    pub fn shutdown(&self) {
+        let deadline = std::time::Instant::now() + Duration::from_millis(500);
+        while !self.poll_shutdown() && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     pub(crate) fn is_dry(&self) -> bool {
         self.dry
     }
@@ -223,30 +239,13 @@ impl Backend {
             map.insert(job, kill.clone());
         }
         let kills = self.kills.clone();
+        let workers = self.workers.clone();
         thread::spawn(move || {
-            run_command_job(job, command, tx, waker, kill);
+            run_command_job(job, command, tx, waker, kill, &workers);
             if let Ok(mut map) = kills.lock() {
                 map.remove(&job);
             }
         });
-    }
-
-    /// Stop all child workers before the GUI exits so none keeps writing files
-    /// or holding export locks after the window is gone.
-    pub fn shutdown(&self) {
-        if self.dry {
-            return;
-        }
-        self.shutdown.store(true, Ordering::SeqCst);
-        if let Ok(map) = self.kills.lock() {
-            for flag in map.values() {
-                flag.store(true, Ordering::SeqCst);
-            }
-        }
-        let pid = self.service_pid.lock().ok().and_then(|guard| *guard);
-        if let Some(pid) = pid {
-            terminate_process(pid);
-        }
     }
 
     pub fn kill_job(&self, job: u64) {
@@ -311,54 +310,17 @@ impl Backend {
             return None;
         }
 
-        spawn_login(worker, self.tx.clone(), self.waker.clone())
+        spawn_login(worker, self.tx.clone(), self.waker.clone(), &self.workers)
     }
 }
 
-// The owning thread must reap the process on every early return, including
-// failed handshakes, broken pipes, and invalid responses.
-struct WorkerChild(Child);
-
-impl WorkerChild {
-    fn wait_for_job(&mut self, kill: &AtomicBool, broken: &AtomicBool) -> i32 {
-        while !broken.load(Ordering::Acquire) {
-            // A pause can arrive after the Worker exited but before the next poll.
-            let stopping = kill.load(Ordering::SeqCst);
-            match self.0.try_wait() {
-                Ok(Some(status)) => return status.code().unwrap_or(-1),
-                Ok(None) if !stopping => thread::sleep(Duration::from_millis(30)),
-                _ => break,
-            }
-        }
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-        -1
-    }
-
-    fn wait_for_exit(&mut self, timeout: Duration) -> bool {
-        let deadline = std::time::Instant::now() + timeout;
-        loop {
-            match self.0.try_wait() {
-                Ok(Some(status)) => return status.success(),
-                Ok(None) if std::time::Instant::now() < deadline => {
-                    thread::sleep(Duration::from_millis(30))
-                }
-                _ => return false,
-            }
-        }
-    }
-}
-
-impl Drop for WorkerChild {
-    fn drop(&mut self) {
-        if !matches!(self.0.try_wait(), Ok(Some(_))) {
-            let _ = self.0.kill();
-        }
-        let _ = self.0.wait();
-    }
-}
-
-fn worker(command: &[String], input: Stdio, errors: Stdio) -> std::io::Result<WorkerChild> {
+fn worker(
+    workers: &Workers,
+    command: &[String],
+    input: Stdio,
+    errors: Stdio,
+    cancelled: Option<&AtomicBool>,
+) -> std::io::Result<WorkerChild> {
     let executable = command.first().ok_or(std::io::ErrorKind::InvalidInput)?;
     let mut cmd = Command::new(executable);
     cmd.args(&command[1..])
@@ -373,7 +335,7 @@ fn worker(command: &[String], input: Stdio, errors: Stdio) -> std::io::Result<Wo
     }
     hide_console(&mut cmd);
     worker_env(&mut cmd);
-    cmd.spawn().map(WorkerChild)
+    workers.spawn(cancelled, || cmd.spawn())
 }
 
 pub struct LoginHandle {
@@ -418,7 +380,7 @@ impl LoginHandle {
             if !session.cancelled {
                 session.cancelled = true;
                 if let Some(child) = session.child.as_mut() {
-                    let _ = child.0.kill();
+                    let _ = child.process().kill();
                 }
             }
         }
@@ -515,10 +477,15 @@ fn cover_jobs() -> &'static Sender<CoverJob> {
     })
 }
 
-fn spawn_login(worker_args: &[String], tx: Sender<Event>, waker: Waker) -> Option<LoginHandle> {
-    let mut child = worker(worker_args, Stdio::piped(), Stdio::null()).ok()?;
-    let stdin = child.0.stdin.take()?;
-    let stdout = child.0.stdout.take()?;
+fn spawn_login(
+    worker_args: &[String],
+    tx: Sender<Event>,
+    waker: Waker,
+    workers: &Workers,
+) -> Option<LoginHandle> {
+    let child = worker(workers, worker_args, Stdio::piped(), Stdio::null(), None).ok()?;
+    let stdin = child.process().stdin.take()?;
+    let stdout = child.process().stdout.take()?;
     let session = Arc::new(Mutex::new(LoginSession {
         child: Some(child),
         cancelled: false,
@@ -580,7 +547,7 @@ fn spawn_login(worker_args: &[String], tx: Sender<Event>, waker: Waker) -> Optio
                 }));
             }
         }
-        let Some(mut child) = session.lock().ok().and_then(|mut s| s.child.take()) else {
+        let Some(child) = session.lock().ok().and_then(|mut s| s.child.take()) else {
             return;
         };
         let success = !broken && child.wait_for_exit(Duration::from_secs(2));
@@ -617,9 +584,20 @@ fn run_command_job(
     tx: Sender<Event>,
     waker: Waker,
     kill: Arc<AtomicBool>,
+    workers: &Workers,
 ) {
-    let mut child = match worker(&command, Stdio::null(), Stdio::piped()) {
+    let child = match worker(
+        workers,
+        &command,
+        Stdio::null(),
+        Stdio::piped(),
+        Some(&kill),
+    ) {
         Ok(c) => c,
+        Err(_) if kill.load(Ordering::SeqCst) => {
+            finish_job(&tx, &waker, job, -1, None);
+            return;
+        }
         Err(e) => {
             finish_job(
                 &tx,
@@ -633,7 +611,7 @@ fn run_command_job(
     };
     let _ = tx.send(Event::JobStarted {
         job,
-        pid: child.0.id(),
+        pid: child.process().id(),
     });
     waker();
     let broken = AtomicBool::new(false);
@@ -661,8 +639,8 @@ fn run_command_job(
                 }
             }
         };
-        let stdout = child.0.stdout.take().unwrap();
-        let stderr = child.0.stderr.take().unwrap();
+        let stdout = child.process().stdout.take().unwrap();
+        let stderr = child.process().stderr.take().unwrap();
         let out = scope.spawn(move || drain(Box::new(stdout)));
         let err = scope.spawn(move || drain(Box::new(stderr)));
         let code = child.wait_for_job(&kill, &broken);
@@ -813,11 +791,19 @@ struct ServiceProcess {
 }
 
 impl ServiceProcess {
-    fn start(command: &[String]) -> Result<Self, String> {
-        let mut child = worker(command, Stdio::piped(), Stdio::null())
+    fn start(workers: &Workers, command: &[String]) -> Result<Self, String> {
+        let child = worker(workers, command, Stdio::piped(), Stdio::null(), None)
             .map_err(|e| format!("常驻下载组件启动失败：{e}"))?;
-        let mut stdin = child.0.stdin.take().ok_or("无法打开下载组件输入。")?;
-        let stdout = child.0.stdout.take().ok_or("无法读取下载组件输出。")?;
+        let mut stdin = child
+            .process()
+            .stdin
+            .take()
+            .ok_or("无法打开下载组件输入。")?;
+        let stdout = child
+            .process()
+            .stdout
+            .take()
+            .ok_or("无法读取下载组件输出。")?;
         let (tx, frames) = std::sync::mpsc::sync_channel(8);
         let (requests, rx) = std::sync::mpsc::sync_channel::<String>(1);
         let write_errors = tx.clone();
@@ -898,54 +884,21 @@ impl ServiceProcess {
     }
 }
 
-#[cfg(windows)]
-fn terminate_process(pid: u32) {
-    use std::ffi::c_void;
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
-        fn TerminateProcess(handle: *mut c_void, code: u32) -> i32;
-        fn CloseHandle(handle: *mut c_void) -> i32;
-    }
-    const PROCESS_TERMINATE: u32 = 0x0001;
-    unsafe {
-        let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
-        if !handle.is_null() {
-            TerminateProcess(handle, 1);
-            CloseHandle(handle);
-        }
-    }
-}
-
-#[cfg(not(windows))]
-fn terminate_process(pid: u32) {
-    extern "C" {
-        fn kill(pid: i32, sig: i32) -> i32;
-    }
-    unsafe {
-        kill(pid as i32, 9);
-    }
-}
-
 fn service_loop(
     rx: std::sync::mpsc::Receiver<ServiceRequest>,
     tx: Sender<Event>,
     waker: Waker,
-    shutdown: Arc<AtomicBool>,
-    service_pid: Arc<Mutex<Option<u32>>>,
+    workers: Arc<Workers>,
 ) {
     let mut process: Option<ServiceProcess> = None;
-    loop {
-        if shutdown.load(Ordering::SeqCst) {
-            break;
-        }
+    while !workers.closing() {
         let request = if process.is_some() {
             rx.recv_timeout(Duration::from_millis(500))
         } else {
             rx.recv()
                 .map_err(|_| std::sync::mpsc::RecvTimeoutError::Disconnected)
         };
-        if shutdown.load(Ordering::SeqCst) {
+        if workers.closing() {
             break;
         }
         // Unsolicited output (including a late duplicate end) belongs to no
@@ -957,9 +910,6 @@ fn service_loop(
             )
         }) {
             process = None;
-            if let Ok(mut guard) = service_pid.lock() {
-                *guard = None;
-            }
         }
         let req = match request {
             Ok(req) => req,
@@ -969,14 +919,9 @@ fn service_loop(
         if process.is_none() {
             let start = crate::core::worker_command(&["--serve".into()])
                 .ok_or_else(|| "缺少下载组件 WeReadWorker.exe".to_string())
-                .and_then(|command| ServiceProcess::start(&command));
+                .and_then(|command| ServiceProcess::start(&workers, &command));
             match start {
-                Ok(p) => {
-                    if let Ok(mut guard) = service_pid.lock() {
-                        *guard = Some(p.child.0.id());
-                    }
-                    process = Some(p);
-                }
+                Ok(p) => process = Some(p),
                 Err(reason) => {
                     finish_job(
                         &tx,
@@ -998,9 +943,6 @@ fn service_loop(
             Ok(code) => finish_job(&tx, &waker, req.id, code, response.failure),
             Err(reason) => {
                 process = None;
-                if let Ok(mut guard) = service_pid.lock() {
-                    *guard = None;
-                }
                 let failure = response
                     .failure
                     .unwrap_or_else(|| format!("WorkerProtocol {reason}"));
@@ -1008,12 +950,9 @@ fn service_loop(
             }
         }
     }
-    if let Some(mut p) = process {
+    if let Some(p) = process {
         let _ = p.requests.try_send(json!({"cmd":"quit"}).to_string());
         p.child.wait_for_exit(Duration::from_millis(1500));
-    }
-    if let Ok(mut guard) = service_pid.lock() {
-        *guard = None;
     }
 }
 
@@ -1226,6 +1165,155 @@ mod tests {
     }
 
     #[test]
+    fn cancelling_before_start_never_attempts_to_spawn_a_worker() {
+        let workers = Workers::default();
+        let cancel = Arc::new(AtomicBool::new(true));
+        let command = vec!["missing-worker-must-not-run".into()];
+        let result = worker(
+            &workers,
+            &command,
+            Stdio::null(),
+            Stdio::null(),
+            Some(&cancel),
+        );
+        assert!(matches!(result, Err(e) if e.kind() == std::io::ErrorKind::Interrupted));
+        let (tx, rx) = channel();
+        run_command_job(42, command, tx, Arc::new(|| {}), cancel, &workers);
+        assert!(matches!(
+            rx.recv().unwrap(),
+            Event::JobEnd { job: 42, code: -1 }
+        ));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn shutdown_does_not_block_on_process_creation_or_accept_a_late_worker() {
+        let workers = Workers::default();
+        let (entered, creating) = channel();
+        let (unblock, blocked) = channel();
+        thread::scope(|scope| {
+            let group = &workers;
+            let start = scope.spawn(move || {
+                group.spawn(None, || {
+                    entered.send(()).unwrap();
+                    // Simulate a slow OS call and bound the test even on regression.
+                    blocked.recv_timeout(Duration::from_secs(5)).unwrap();
+                    let mut command = Command::new(std::env::current_exe().unwrap());
+                    command
+                        .args(["--exact", "nonexistent-test"])
+                        .stdout(Stdio::null());
+                    hide_console(&mut command);
+                    command.spawn()
+                })
+            });
+            creating.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(!workers.shutdown());
+            assert!(!workers.shutdown());
+            unblock.send(()).unwrap();
+            let result = start.join().unwrap();
+            assert!(matches!(result, Err(e) if e.kind() == std::io::ErrorKind::Interrupted));
+            assert!(workers.shutdown());
+        });
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn shutdown_rechecks_busy_handles_until_the_process_exits() {
+        let (backend, _events) = create_backend(Arc::new(|| {}));
+        let command = [std::env::var("ComSpec").unwrap(), "/d".into(), "/q".into()];
+        let child = worker(
+            &backend.workers,
+            &command,
+            Stdio::piped(),
+            Stdio::null(),
+            None,
+        )
+        .unwrap();
+        let mut busy = child.process();
+        assert!(busy.try_wait().unwrap().is_none());
+        assert!(!backend.poll_shutdown());
+        assert!(!backend.poll_shutdown());
+        drop(busy);
+        backend.shutdown();
+        assert!(backend.poll_shutdown());
+        assert!(child.process().try_wait().unwrap().is_some());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn shutdown_covers_a_live_process_before_registration() {
+        let workers = Workers::default();
+        let child = workers
+            .spawn(Some(&AtomicBool::new(false)), || {
+                let mut command = Command::new(std::env::var("ComSpec").unwrap());
+                command
+                    .args(["/d", "/q"])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null());
+                hide_console(&mut command);
+                let mut started = command.spawn()?;
+                assert!(started.try_wait()?.is_none());
+                assert!(!workers.shutdown());
+                Ok(started)
+            })
+            .unwrap();
+        assert!(workers.shutdown());
+        assert!(child.process().try_wait().unwrap().is_some());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn pause_during_start_preserves_completed_output_and_exit_code() {
+        let workers = Workers::default();
+        let pause = AtomicBool::new(false);
+        let child = workers
+            .spawn(Some(&pause), || {
+                let mut command = Command::new(std::env::var("ComSpec").unwrap());
+                command
+                    .args(["/d", "/c", "echo DONE sample"])
+                    .stdout(Stdio::piped());
+                hide_console(&mut command);
+                let mut process = command.spawn()?;
+                assert!(process.wait()?.success());
+                pause.store(true, Ordering::SeqCst);
+                Ok(process)
+            })
+            .unwrap();
+        let mut line = String::new();
+        child
+            .process()
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_string(&mut line)
+            .unwrap();
+        assert_eq!(line.trim(), "DONE sample");
+        assert_eq!(child.wait_for_job(&pause, &AtomicBool::new(false)), 0);
+        assert!(workers.shutdown());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn dropping_the_backend_reaps_only_its_workers_and_rejects_late_starts() {
+        let (backend, _events) = create_backend(Arc::new(|| {}));
+        let workers = backend.workers.clone();
+        let command = [std::env::var("ComSpec").unwrap(), "/d".into(), "/q".into()];
+        let start = |group: &Workers| worker(group, &command, Stdio::piped(), Stdio::null(), None);
+        // The shells wait for input on pipes we keep open until the end of the test.
+        let other = start(&Workers::default()).unwrap();
+        let a = start(&workers).unwrap();
+        let b = start(&workers).unwrap();
+        assert!(!a.wait_for_exit(Duration::ZERO));
+        assert!(a.process().try_wait().unwrap().is_none());
+        assert!(b.process().try_wait().unwrap().is_none());
+        drop(backend);
+        assert!(a.process().try_wait().unwrap().is_some());
+        assert!(b.process().try_wait().unwrap().is_some());
+        assert!(other.process().try_wait().unwrap().is_none());
+        assert!(matches!(start(&workers), Err(e) if e.kind() == std::io::ErrorKind::Interrupted));
+    }
+
+    #[test]
     #[cfg(windows)]
     fn pause_after_worker_exit_preserves_success_and_failure_codes() {
         for code in [0, 7] {
@@ -1236,11 +1324,19 @@ mod tests {
                 "exit".into(),
                 code.to_string(),
             ];
-            let mut child = worker(&command, Stdio::null(), Stdio::null()).unwrap();
+            let child = worker(
+                &Workers::default(),
+                &command,
+                Stdio::null(),
+                Stdio::null(),
+                None,
+            )
+            .unwrap();
             // Synchronize on the actual exit instead of sleeping through a polling interval.
-            assert_eq!(child.0.wait().unwrap().code(), Some(code));
+            assert_eq!(child.process().wait().unwrap().code(), Some(code));
             let pause = AtomicBool::new(true);
             assert_eq!(child.wait_for_job(&pause, &AtomicBool::new(false)), code);
+            assert_eq!(child.wait_for_job(&pause, &AtomicBool::new(true)), -1);
         }
     }
 
