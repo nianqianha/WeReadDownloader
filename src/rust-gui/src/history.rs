@@ -3,9 +3,9 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
-use std::io;
 #[cfg(test)]
 use std::io::Write;
+use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 const IMPORTED: &str = "history-imported.json";
@@ -60,7 +60,7 @@ fn safe_text(s: &str) -> bool {
     }
     static SENSITIVE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let sensitive = SENSITIVE.get_or_init(|| regex::Regex::new(
-        r#"(?i)(?:cookie|password|passwd|secret|token|wr_\w+|api[_-]?key|authorization)["']?\s*[:=]|bearer\s+|[a-z]:[/\\]|\\|(?:^|[\s=:：])/(?:\S)|/[^/\s]+/"#
+        r#"(?i)(?:cookie|password|passwd|secret|token|wr_\w+|api[_-]?key|authorization)["']?\s*[:=]|bearer\s+|[a-z]:[/\\]|\\|(?:^|[\s=:：])/(?:[^/\s]+/)+"#
     ).unwrap());
     !s.chars().any(char::is_control) && !sensitive.is_match(s) && core::redact_secrets(s) == s
 }
@@ -190,26 +190,41 @@ fn logs(root: &Path, cancel: &ReadRequest) -> io::Result<Vec<HistoryEntry>> {
         else {
             continue;
         };
+        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
         if entry.file_type()?.is_file() {
-            let id = if id.bytes().all(|b| b.is_ascii_digit()) {
-                id
-            } else {
-                ""
-            };
             files.push((entry.metadata()?.modified()?, entry.path(), id.to_owned()));
         }
     }
     files.sort_unstable();
     let mut rows = Vec::new();
     let mut counts = HashMap::new();
+    const MAX_LOG_LINE: usize = 1024 * 1024;
     for (_, path, id) in files {
         if cancel.cancelled() {
             return Ok(Vec::new());
         }
-        let Ok(bytes) = fs::read(path) else {
+        let Ok(file) = fs::File::open(&path) else {
             continue;
         };
-        for line in String::from_utf8_lossy(&bytes).lines() {
+        let mut reader = BufReader::new(file);
+        let mut raw = Vec::new();
+        let mut lines = 0usize;
+        loop {
+            raw.clear();
+            let read = match reader.read_until(b'\n', &mut raw) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => n,
+            };
+            lines += 1;
+            if lines.is_multiple_of(512) && cancel.cancelled() {
+                return Ok(Vec::new());
+            }
+            if read > MAX_LOG_LINE {
+                continue;
+            }
+            let line = String::from_utf8_lossy(&raw);
             if let Some(mut row) = line
                 .trim_start_matches('\u{feff}')
                 .trim_start()
@@ -591,5 +606,14 @@ mod tests {
         assert!(import(root, &input).is_err());
         assert_eq!(fs::read_to_string(store).unwrap(), original);
         assert_eq!(fs::read_to_string(tmp).unwrap(), "other");
+    }
+
+    #[test]
+    fn safe_text_allows_slash_book_titles_but_rejects_paths_and_secrets() {
+        assert!(safe_text("TCP/IP/TLS 详解"));
+        assert!(safe_text("A/B/C"));
+        assert!(!safe_text("C:/Users/private/book.epub"));
+        assert!(!safe_text("见 /etc/passwd"));
+        assert!(!safe_text("wr_skey=abcdef"));
     }
 }
