@@ -302,7 +302,7 @@ mod platform {
                     cls as *const AnyClass as *mut AnyClass,
                     selector,
                     imp,
-                    b"c@:@c\0".as_ptr().cast::<c_char>(),
+                    c"c@:@c".as_ptr(),
                 );
                 self.reopen_installed = added.as_bool();
             }
