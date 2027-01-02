@@ -223,6 +223,11 @@ pub struct App {
     update_latest: Option<updater::Release>,
     update_checking: bool,
     update_downloading: bool,
+
+    #[cfg(windows)]
+    tray: Option<crate::windows_tray::WindowsTray>,
+    #[cfg(windows)]
+    tray_state: crate::windows_tray::TrayState,
 }
 
 impl App {
@@ -319,6 +324,10 @@ impl App {
             update_latest: None,
             update_checking: false,
             update_downloading: false,
+            #[cfg(windows)]
+            tray: None,
+            #[cfg(windows)]
+            tray_state: crate::windows_tray::TrayState::new(),
         };
         app.refresh_credentials();
         if app.creds_ok {
@@ -328,6 +337,10 @@ impl App {
         }
         // 与旧版一致：启动后静默查一次更新，有新版且不忙时弹提示。
         app.backend.check_update(true);
+        #[cfg(windows)]
+        if !app.backend.is_dry() {
+            app.tray = crate::windows_tray::WindowsTray::new(&cc.egui_ctx);
+        }
         app
     }
 
@@ -784,7 +797,7 @@ impl App {
                     Some(p) => {
                         self.set_status(format!("已下载 v{version} 安装包，正在启动安装程序…"));
                         if updater::apply_update(&p, &sha256) {
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            self.request_exit(ctx);
                         } else {
                             self.modal = Modal::Notice {
                                 title: "更新失败".into(),
@@ -938,6 +951,8 @@ impl App {
     /// 渲染一帧界面。eframe 主程序与离屏截图工具共用这条路径，保证截图与正式界面一致。
     pub fn paint(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        #[cfg(windows)]
+        self.handle_tray(&ctx);
         self.exports.poll();
         self.try_start_export(&ctx);
         self.history.poll();
@@ -1050,9 +1065,73 @@ impl App {
         self.show_modals(&ctx);
         self.start_local_reads(&ctx);
     }
+
+    /// 用户主动退出（托盘菜单、安装更新）：先记录退出意图再关窗，避免被关闭到托盘的拦截吞掉。
+    fn request_exit(&mut self, ctx: &egui::Context) {
+        #[cfg(windows)]
+        self.tray_state.request_exit();
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    #[cfg(windows)]
+    fn sync_tray_window_state(&mut self, frame: &eframe::Frame) {
+        if self.tray.is_none() || !self.tray_state.is_hidden() {
+            return;
+        }
+        if frame.winit_window().and_then(|window| window.is_visible()) == Some(true) {
+            // 第二实例通过 ShowWindow 恢复窗口后同步状态，下一次托盘左键不再重复“显示”。
+            self.tray_state.note_window_shown();
+        }
+    }
+
+    #[cfg(windows)]
+    fn handle_tray(&mut self, ctx: &egui::Context) {
+        if self.tray.is_none() {
+            return;
+        }
+        let events = self
+            .tray
+            .as_ref()
+            .map(|tray| tray.drain())
+            .unwrap_or_default();
+        for event in events {
+            let Some(intent) = self.tray_state.resolve_event(event) else {
+                continue;
+            };
+            match intent {
+                crate::windows_tray::TrayIntent::ShowWindow => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                crate::windows_tray::TrayIntent::HideWindow => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                }
+                crate::windows_tray::TrayIntent::OpenDownloads => {
+                    reveal_in_explorer(None, &self.output_dir);
+                }
+                crate::windows_tray::TrayIntent::Quit => {
+                    self.request_exit(ctx);
+                }
+            }
+        }
+        if ctx.input(|input| input.viewport().close_requested())
+            && self.tray_state.on_close_request() == crate::windows_tray::CloseIntent::HideToTray
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+    }
 }
 
 impl eframe::App for App {
+    /// 窗口隐藏后 eframe 跳过 `ui`，只在 `logic` 里运行应用逻辑；托盘事件与退出拦截必须在这里也能处理。
+    #[cfg(windows)]
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.sync_tray_window_state(frame);
+        self.handle_tray(ctx);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.paint(ui);
     }

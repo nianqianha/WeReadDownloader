@@ -159,6 +159,10 @@ impl App {
             update_latest: None,
             update_checking: false,
             update_downloading: false,
+            #[cfg(windows)]
+            tray: None,
+            #[cfg(windows)]
+            tray_state: crate::windows_tray::TrayState::new(),
         }
     }
 

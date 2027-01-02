@@ -9,3 +9,4 @@ mod selection;
 pub mod service;
 pub mod settings;
 pub mod updater;
+mod windows_tray;
