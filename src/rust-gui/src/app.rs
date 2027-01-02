@@ -4,6 +4,7 @@ mod account;
 mod demo;
 mod dialogs;
 mod library;
+pub mod macos_shell;
 mod preferences;
 mod queue_dialogs;
 mod tasks;
@@ -223,6 +224,9 @@ pub struct App {
     update_latest: Option<updater::Release>,
     update_checking: bool,
     update_downloading: bool,
+
+    #[cfg(target_os = "macos")]
+    macos_shell: Option<macos_shell::MacShell>,
 }
 
 impl App {
@@ -319,6 +323,9 @@ impl App {
             update_latest: None,
             update_checking: false,
             update_downloading: false,
+
+            #[cfg(target_os = "macos")]
+            macos_shell: macos_shell::MacShell::new(cc.egui_ctx.clone()),
         };
         app.refresh_credentials();
         if app.creds_ok {
@@ -935,9 +942,53 @@ impl App {
         }
     }
 
+    /// macOS：处理菜单栏/Dock 事件、关闭按钮隐藏与 Dock 图标明暗切换。
+    /// 隐藏窗口时 eframe 只调用 `logic`，所以 `logic` 与 `paint` 都走这个幂等入口。
+    #[cfg(target_os = "macos")]
+    fn poll_macos_shell(&mut self, ctx: &egui::Context) {
+        let mut open_dir = false;
+        let mut open_releases = false;
+        if let Some(shell) = self.macos_shell.as_mut() {
+            for command in shell.drain_commands() {
+                match command {
+                    macos_shell::ShellCommand::OpenDownloadDir => open_dir = true,
+                    macos_shell::ShellCommand::OpenReleases => open_releases = true,
+                    other => shell.state_mut().apply(other),
+                }
+            }
+            let close_requested = ctx.input(|input| input.viewport().close_requested());
+            if close_requested && shell.state_mut().on_close_requested() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            }
+            {
+                let state = shell.state_mut();
+                if let Some(visible) = state.take_visibility_command() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(visible));
+                    if visible {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    }
+                    ctx.request_repaint();
+                }
+                if state.take_close_command() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    ctx.request_repaint();
+                }
+            }
+            shell.poll(ctx);
+        }
+        if open_dir {
+            reveal_dir(&self.output_dir);
+        }
+        if open_releases {
+            open_url(updater::releases_page_url());
+        }
+    }
+
     /// 渲染一帧界面。eframe 主程序与离屏截图工具共用这条路径，保证截图与正式界面一致。
     pub fn paint(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        #[cfg(target_os = "macos")]
+        self.poll_macos_shell(&ctx);
         self.exports.poll();
         self.try_start_export(&ctx);
         self.history.poll();
@@ -1053,6 +1104,12 @@ impl App {
 }
 
 impl eframe::App for App {
+    #[cfg(target_os = "macos")]
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // 窗口隐藏到菜单栏时 eframe 不跑 UI pass，只调用 logic；托盘/菜单事件在这里生效。
+        self.poll_macos_shell(ctx);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.paint(ui);
     }
@@ -1415,7 +1472,11 @@ pub fn open_url(url: &str) {
             );
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(url).status();
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         let _ = std::process::Command::new("xdg-open").arg(url).status();
     }
@@ -1430,7 +1491,11 @@ pub fn reveal_dir(path: &Path) {
         cmd.creation_flags(0x0800_0000);
         let _ = cmd.spawn();
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(path).spawn();
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         let _ = std::process::Command::new("xdg-open").arg(path).spawn();
     }
@@ -1477,7 +1542,28 @@ pub fn reveal_in_explorer(file: Option<&Path>, fallback_dir: &Path) {
         }
         reveal_dir(fallback_dir);
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(f) = file {
+            if f.is_file()
+                && std::process::Command::new("open")
+                    .arg("-R")
+                    .arg(f)
+                    .spawn()
+                    .is_ok()
+            {
+                return;
+            }
+            if let Some(parent) = f.parent() {
+                if parent.is_dir() {
+                    reveal_dir(parent);
+                    return;
+                }
+            }
+        }
+        reveal_dir(fallback_dir);
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         let _ = file;
         reveal_dir(fallback_dir);

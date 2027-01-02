@@ -425,7 +425,10 @@ impl App {
 
     fn update_dialog(&mut self, ctx: &egui::Context, release: updater::Release) {
         let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        #[cfg(not(target_os = "macos"))]
         let mut download = false;
+        #[cfg(target_os = "macos")]
+        let mut open_release_page = false;
         let notes = release.notes.clone();
         egui::Window::new(format!("发现新版本 v{}", release.version))
             .collapsible(false)
@@ -451,8 +454,24 @@ impl App {
                             release_notes_ui(ui, &notes);
                         });
                 }
+                #[cfg(target_os = "macos")]
+                {
+                    ui.label(
+                        RichText::new(
+                            "macOS 版本不会下载或运行 Windows 安装程序，请前往 GitHub Releases 页面下载对应安装包。",
+                        )
+                        .color(MUTED)
+                        .size(12.0),
+                    );
+                    ui.add_space(4.0);
+                }
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
+                    #[cfg(target_os = "macos")]
+                    if primary_button(ui, "前往发布页", 110.0, 34.0, true).clicked() {
+                        open_release_page = true;
+                    }
+                    #[cfg(not(target_os = "macos"))]
                     if primary_button(ui, "下载并更新", 110.0, 34.0, true).clicked() {
                         download = true;
                     }
@@ -461,6 +480,13 @@ impl App {
                     }
                 });
             });
+        #[cfg(target_os = "macos")]
+        let _ = close;
+        #[cfg(target_os = "macos")]
+        if open_release_page {
+            open_url(updater::releases_page_url());
+        }
+        #[cfg(not(target_os = "macos"))]
         if download {
             let busy = self.files_busy();
             if busy {

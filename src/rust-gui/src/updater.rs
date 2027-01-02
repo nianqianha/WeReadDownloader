@@ -11,6 +11,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub const REPO_OWNER: &str = "nianqianha";
 pub const REPO_NAME: &str = "WeReadDownloader";
 pub const REPO_WEB: &str = "https://github.com/nianqianha/WeReadDownloader";
+pub const RELEASES_WEB: &str = "https://github.com/nianqianha/WeReadDownloader/releases";
 pub const RELEASES_API: &str =
     "https://api.github.com/repos/nianqianha/WeReadDownloader/releases/latest";
 pub const SETUP_ASSET_NAME: &str = "WeReadDownloader-Setup.exe";
@@ -44,6 +45,10 @@ pub fn is_newer(current: &str, latest: &str) -> bool {
         (Some(a), Some(b)) => b > a,
         _ => false,
     }
+}
+
+pub fn releases_page_url() -> &'static str {
+    RELEASES_WEB
 }
 
 pub fn setup_url_for(tag: &str) -> String {
@@ -477,6 +482,9 @@ mod tests {
             setup_url_for("v1.2.3"),
             "https://github.com/nianqianha/WeReadDownloader/releases/download/v1.2.3/WeReadDownloader-Setup.exe"
         );
+        assert!(releases_page_url().starts_with(REPO_WEB));
+        assert!(releases_page_url().ends_with("/releases"));
+        assert!(releases_page_url().starts_with("https://"));
         assert_eq!(
             tag_from_url("https://github.com/x/y/releases/tag/v1.0.12").as_deref(),
             Some("v1.0.12")
