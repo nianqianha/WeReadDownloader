@@ -572,6 +572,43 @@ fn end(app: &mut App, ctx: &egui::Context, job: u64, code: i32) {
     app.handle_event(Event::JobEnd { job, code }, ctx);
 }
 
+struct TestExport(PathBuf);
+
+impl TestExport {
+    fn new(app: &mut App, book_id: &str) -> Self {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "weread-test-queue-{}-{}-{}",
+            std::process::id(),
+            Local::now().timestamp_micros(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        fs::create_dir(&root).unwrap();
+        let sample = Self(root);
+        app.output_dir = sample.0.clone();
+        let dir = sample.0.join("书籍目录已改名");
+        fs::create_dir(&dir).unwrap();
+        let data = b"PK\x03\x0412345678901234567890";
+        fs::write(dir.join("B.epub"), data).unwrap();
+        let manifest = serde_json::json!({
+            "version": 1, "title": "B", "book_id": book_id, "epub": "B.epub",
+            "epub_size": data.len(), "chapters": []
+        });
+        fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();
+        sample
+    }
+
+    fn done_line(&self) -> String {
+        format!("DONE {}", self.0.join("书籍目录已改名/B.epub").display())
+    }
+}
+
+impl Drop for TestExport {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 #[test]
 fn queue_preserves_selection_and_failed_book_across_a_pause_and_a_single_download() {
     let ctx = egui::Context::default();
@@ -816,43 +853,6 @@ fn unfinished_search_keeps_partial_results_and_retry() {
     assert_eq!(app.results.len(), 1);
     let text = render_app_frames(&mut app, &ctx);
     assert!(text.contains("前一条有效结果") && text.contains("重新搜索"));
-}
-
-struct TestExport(PathBuf);
-
-impl TestExport {
-    fn new(app: &mut App, book_id: &str) -> Self {
-        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let root = std::env::temp_dir().join(format!(
-            "weread-test-queue-{}-{}-{}",
-            std::process::id(),
-            Local::now().timestamp_micros(),
-            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        fs::create_dir(&root).unwrap();
-        let sample = Self(root);
-        app.output_dir = sample.0.clone();
-        let dir = sample.0.join("书籍目录已改名");
-        fs::create_dir(&dir).unwrap();
-        let data = b"PK\x03\x0412345678901234567890";
-        fs::write(dir.join("B.epub"), data).unwrap();
-        let manifest = serde_json::json!({
-            "version": 1, "title": "B", "book_id": book_id, "epub": "B.epub",
-            "epub_size": data.len(), "chapters": []
-        });
-        fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();
-        sample
-    }
-
-    fn done_line(&self) -> String {
-        format!("DONE {}", self.0.join("书籍目录已改名/B.epub").display())
-    }
-}
-
-impl Drop for TestExport {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
 }
 
 // 窗口隐藏到托盘后 eframe 不再调用 paint/ui，只能靠 App::logic 里的 tick 推进事件。

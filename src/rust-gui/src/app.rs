@@ -161,6 +161,7 @@ enum ExitWait {
 pub struct App {
     backend: Backend,
     rx: Receiver<Event>,
+    exit_wait: ExitWait,
     page: Page,
     status: String,
     auth_text: String,
@@ -239,7 +240,6 @@ pub struct App {
     tray_retry_at: Option<Instant>,
     #[cfg(windows)]
     tray_state: crate::windows_tray::TrayState,
-    exit_wait: ExitWait,
 }
 
 impl App {
@@ -280,6 +280,7 @@ impl App {
         let mut app = App {
             backend,
             rx,
+            exit_wait: ExitWait::Idle,
             page: Page::Workshop,
             status: "准备好了，先检查一下登录状态。".to_string(),
             auth_text: "尚未检查".to_string(),
@@ -347,7 +348,6 @@ impl App {
             tray_retry_at: None,
             #[cfg(windows)]
             tray_state: crate::windows_tray::TrayState::new(),
-            exit_wait: ExitWait::Idle,
         };
         app.refresh_credentials();
         if app.creds_ok {
