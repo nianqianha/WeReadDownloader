@@ -216,8 +216,8 @@ Windows 10 / 11 64 位。到 [Releases](../../releases) 下载 `WeReadDownloader
 
 ## 常见问题
 
-**下载卡在「正在准备下载…」**
-Worker 启动、登录校验和断点扫描需要几秒；首次安装后系统扫描新程序可能更久。超过一分钟仍无进度时，打开「查看技术日志」，看最后一条 `[SPAWN]` 或 `FAILED` 记录。
+**下载卡在「正在预检…」或「正在下载…」**
+Worker 启动、登录校验和断点扫描需要几秒；首次安装后系统扫描新程序可能更久。超过一分钟仍无进度时，打开「查看技术日志」查看 `logs\desktop-general.log` 以及对应书籍的 `logs\desktop-<书籍ID>.log` 里的 `FAILED`、`[THROTTLED]` 或 `[UNRESOLVED]` 记录。
 
 **有些划线没有出现在书里**
 微信读书给不出这条划线在原文里的位置时，程序会略去它而不是标错句子。数量与章节写在完成提示和 `manifest.json` 的 `omissions` 里。
