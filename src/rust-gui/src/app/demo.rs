@@ -159,6 +159,10 @@ impl App {
             update_latest: None,
             update_checking: false,
             update_downloading: false,
+
+            // 离屏截图/测试不创建真实的 NSStatusItem。
+            #[cfg(target_os = "macos")]
+            macos_shell: None,
         }
     }
 

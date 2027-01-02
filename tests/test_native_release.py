@@ -76,6 +76,12 @@ def project(tmp_path):
         file.write_bytes(text.replace("\n", "\r\n").encode())
 
     put("src/weread/version.py", 'APP_VERSION = "1.2.3"\n')
+    put("packaging/macos/Info.plist", """<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleShortVersionString</key><string>1.2.3</string>
+<key>CFBundleVersion</key><string>1.2.3</string>
+</dict></plist>
+""")
     put("packaging/installer/WeReadDesktop.iss", r"""#define MyAppVersion "1.2.3"
 [Setup]
 SetupIconFile=..\assets\weread-project.ico
@@ -109,10 +115,11 @@ Source: "..\..\THIRD_PARTY_LICENSES.txt"; DestDir: "{app}"
 def test_version_check_is_read_only_and_sync_changes_only_local_packages(project):
     version = project / "src/weread/version.py"
     version.write_bytes(b'APP_VERSION = "1.2.4"\n')
-    originals = {p: p.read_bytes() for p in project.rglob("*") if p.suffix in (".lock", ".toml", ".iss")}
-    assert len(originals) == 5
+    originals = {p: p.read_bytes() for p in project.rglob("*")
+                 if p.suffix in (".lock", ".toml", ".iss", ".plist")}
+    assert len(originals) == 6
     times = {p: p.stat().st_mtime_ns for p in originals}
-    assert _run(project, "sync_version", "--check", expected=1).count("drift") == 5
+    assert _run(project, "sync_version", "--check", expected=1).count("drift") == 6
     assert all(p.read_bytes() == data for p, data in originals.items())
     assert times == {p: p.stat().st_mtime_ns for p in originals}
     _run(project, "sync_version")

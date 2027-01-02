@@ -90,12 +90,222 @@ pub fn validate_creds(api_key: &str, skey: &str) -> String {
     String::new()
 }
 
+fn worker_bridge_active() -> bool {
+    cfg!(target_os = "macos") && core::macos_keychain_enabled()
+}
+
+/// 仅 macOS 默认数据目录启用：GUI 通过 Worker 子进程读取和写入钥匙串。
+pub fn uses_keychain_bridge() -> bool {
+    worker_bridge_active()
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CredentialSnapshot {
+    pub creds_ok: bool,
+    pub has_api_key: bool,
+    pub has_session: bool,
+    pub account_name: String,
+    pub error: String,
+}
+
+const BRIDGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+fn parse_bridge_json(stdout: &str) -> Result<Value, String> {
+    let line = stdout
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .ok_or_else(|| "下载组件没有返回数据。".to_string())?;
+    serde_json::from_str(line.trim()).map_err(|_| "下载组件返回了无效数据。".to_string())
+}
+
+fn run_worker_bridge_with(
+    worker: &Path,
+    command: &str,
+    payload: Option<&Value>,
+) -> Result<Value, String> {
+    use std::io::{Read, Write};
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(worker)
+        .arg(command)
+        .stdin(if payload.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("无法启动下载组件：{e}"))?;
+    if let Some(value) = payload {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(value.to_string().as_bytes());
+        }
+    }
+    let stdout = child.stdout.take();
+    let reader = std::thread::spawn(move || {
+        let mut text = String::new();
+        if let Some(mut stdout) = stdout {
+            let _ = stdout.read_to_string(&mut text);
+        }
+        text
+    });
+    let deadline = std::time::Instant::now() + BRIDGE_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return Err("等待下载组件响应超时。".into());
+            }
+        }
+    };
+    let out = reader.join().unwrap_or_default();
+    let value = parse_bridge_json(&out)?;
+    let ok = value.get("ok").and_then(Value::as_bool).unwrap_or(false);
+    if ok && status.success() {
+        return Ok(value);
+    }
+    let detail = value
+        .get("error")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            format!(
+                "下载组件操作失败（退出码 {}）。",
+                status.code().unwrap_or(-1)
+            )
+        });
+    Err(detail)
+}
+
+fn run_worker_bridge(command: &str, payload: Option<&Value>) -> Result<Value, String> {
+    let worker = core::worker_path().ok_or_else(|| "缺少下载组件 WeReadWorker".to_string())?;
+    run_worker_bridge_with(&worker, command, payload)
+}
+
+fn snapshot_from_bridge(value: &Value) -> CredentialSnapshot {
+    let flag = |key: &str| value.get(key).and_then(Value::as_bool).unwrap_or(false);
+    CredentialSnapshot {
+        creds_ok: flag("creds_ok"),
+        has_api_key: flag("has_api_key"),
+        has_session: flag("has_session"),
+        account_name: value
+            .get("account_name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        error: String::new(),
+    }
+}
+
+/// 读取登录状态的唯一入口：macOS 默认目录交给 Worker 读钥匙串，其余平台读本地文件。
+pub fn credential_snapshot() -> CredentialSnapshot {
+    if worker_bridge_active() {
+        return match run_worker_bridge("--credential-status", None) {
+            Ok(value) => snapshot_from_bridge(&value),
+            Err(error) => CredentialSnapshot {
+                error,
+                ..Default::default()
+            },
+        };
+    }
+    let settings = settings_path();
+    CredentialSnapshot {
+        creds_ok: credentials_usable(&settings),
+        has_api_key: has_api_key(&settings),
+        has_session: has_saved_session(),
+        account_name: account_name(),
+        error: String::new(),
+    }
+}
+
+fn payload_for_session_overlay(
+    api_key: &str,
+    cookies: &[(String, String)],
+    account_name: &str,
+) -> Map<String, Value> {
+    let mut c = Map::new();
+    for (k, v) in cookies {
+        c.insert(k.clone(), Value::String(v.clone()));
+    }
+    let mut payload = Map::new();
+    payload.insert("cookies".into(), Value::Object(c));
+    payload.insert("api_key".into(), Value::String(api_key.to_string()));
+    payload.insert("wr_ticket".into(), Value::String(String::new()));
+    payload.insert("wr_wrpa".into(), Value::String(String::new()));
+    let mut acc = Map::new();
+    acc.insert("name".into(), Value::String(account_name.to_string()));
+    acc.insert("user_vid".into(), Value::String(String::new()));
+    acc.insert("login_method".into(), Value::String("manual".into()));
+    acc.insert(
+        "login_time".into(),
+        Value::Number(chrono::Utc::now().timestamp().into()),
+    );
+    payload.insert("account".into(), Value::Object(acc));
+    payload
+}
+
+#[cfg(test)]
+fn payload_for_manual_credentials(api_key: &str, skey: &str) -> Map<String, Value> {
+    let cookies = [("wr_skey".to_string(), skey.to_string())];
+    payload_for_session_overlay(api_key.trim(), &cookies, "")
+}
+
+fn write_settings_file(path: &Path, api_key: &str) -> std::io::Result<()> {
+    let text = build_settings_lua(api_key.trim(), &[], "", "");
+    core::write_private_atomic(path, text.as_bytes())
+}
+
 /// Write only the long-lived api_key into the Lua base file. Session cookies
 /// live exclusively in the DPAPI-sealed overlay (save_session_overlay).
 pub fn write_settings(path: &Path, api_key: &str) -> std::io::Result<PathBuf> {
-    let text = build_settings_lua(api_key.trim(), &[], "", "");
-    core::write_private_atomic(path, text.as_bytes())?;
+    if worker_bridge_active() && path == settings_path() {
+        let payload = serde_json::json!({"api_key": api_key.trim()});
+        run_worker_bridge("--set-api-key", Some(&payload)).map_err(std::io::Error::other)?;
+        return Ok(path.to_path_buf());
+    }
+    write_settings_file(path, api_key)?;
     Ok(path.to_path_buf())
+}
+
+fn scrub_legacy_session_files(settings: &Path, session: &Path) -> Result<bool, ()> {
+    let mut removed = false;
+    if fs::symlink_metadata(session).is_ok() {
+        if fs::remove_file(session).is_err() || fs::symlink_metadata(session).is_ok() {
+            return Err(());
+        }
+        removed = true;
+    }
+    // Legacy base files may still carry session cookies; scrub them while
+    // keeping the api_key that the "仅退出会话" choice promises to retain.
+    if fs::symlink_metadata(settings).is_ok() {
+        let Some(base) = read_base_settings_file(settings) else {
+            if fs::remove_file(settings).is_err() || fs::symlink_metadata(settings).is_ok() {
+                return Err(());
+            }
+            return Ok(true);
+        };
+        if !base.cookies.is_empty() || !base.wr_ticket.is_empty() || !base.wr_wrpa.is_empty() {
+            if write_settings_file(settings, &base.api_key).is_err() {
+                return Err(());
+            }
+            match read_base_settings_file(settings) {
+                Some(after)
+                    if after.cookies.is_empty()
+                        && after.wr_ticket.is_empty()
+                        && after.wr_wrpa.is_empty() => {}
+                _ => return Err(()),
+            }
+            removed = true;
+        }
+    }
+    Ok(removed)
 }
 
 // ----------------------------------------------------------------- Lua settings data-table parser
@@ -114,6 +324,10 @@ pub struct BaseSettings {
 }
 
 pub fn read_base_settings(path: &Path) -> Option<BaseSettings> {
+    read_base_settings_file(path)
+}
+
+fn read_base_settings_file(path: &Path) -> Option<BaseSettings> {
     let raw = fs::read(path).ok()?;
     let needle = b"\nreturn {";
     let start = raw.windows(needle.len()).position(|w| w == needle)?;
@@ -222,8 +436,13 @@ fn protect(plain: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 #[cfg(not(windows))]
-fn protect(_plain: &[u8]) -> Result<Vec<u8>, String> {
-    Err("DPAPI is Windows-only".into())
+fn protect(plain: &[u8]) -> Result<Vec<u8>, String> {
+    if plain.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = PROTECTED_MAGIC.to_vec();
+    out.extend_from_slice(plain);
+    Ok(out)
 }
 
 #[cfg(windows)]
@@ -281,8 +500,8 @@ fn unprotect(blob: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 #[cfg(not(windows))]
-fn unprotect(_blob: &[u8]) -> Result<Vec<u8>, String> {
-    Err("DPAPI is Windows-only".into())
+fn unprotect(blob: &[u8]) -> Result<Vec<u8>, String> {
+    Ok(blob.to_vec())
 }
 
 pub fn save_session_overlay(
@@ -290,24 +509,7 @@ pub fn save_session_overlay(
     cookies: &[(String, String)],
     account_name: &str,
 ) -> Result<(), String> {
-    let mut c = Map::new();
-    for (k, v) in cookies {
-        c.insert(k.clone(), Value::String(v.clone()));
-    }
-    let mut payload = Map::new();
-    payload.insert("cookies".into(), Value::Object(c));
-    payload.insert("api_key".into(), Value::String(api_key.to_string()));
-    payload.insert("wr_ticket".into(), Value::String(String::new()));
-    payload.insert("wr_wrpa".into(), Value::String(String::new()));
-    let mut acc = Map::new();
-    acc.insert("name".into(), Value::String(account_name.to_string()));
-    acc.insert("user_vid".into(), Value::String(String::new()));
-    acc.insert("login_method".into(), Value::String("manual".into()));
-    acc.insert(
-        "login_time".into(),
-        Value::Number(chrono::Utc::now().timestamp().into()),
-    );
-    payload.insert("account".into(), Value::Object(acc));
+    let payload = payload_for_session_overlay(api_key, cookies, account_name);
     let raw = serde_json::to_vec_pretty(&Value::Object(payload)).map_err(|e| e.to_string())?;
     let stored = protect(&raw)?;
     let path = session_path();
@@ -408,6 +610,10 @@ pub fn base_file_shape_ok(settings: &Path) -> bool {
 }
 
 pub fn write_manual_credentials(api_key: &str, skey: &str) -> Result<(), String> {
+    if worker_bridge_active() {
+        let payload = serde_json::json!({"api_key": api_key.trim(), "skey": skey});
+        return run_worker_bridge("--save-manual-credentials", Some(&payload)).map(|_| ());
+    }
     let base = settings_path();
     let old_base = fs::read(&base).ok();
     write_settings(&base, api_key).map_err(|e| e.to_string())?;
@@ -430,43 +636,24 @@ pub fn write_manual_credentials(api_key: &str, skey: &str) -> Result<(), String>
 }
 
 pub fn clear_session() -> bool {
-    let session = session_path();
-    let mut removed = false;
-    if fs::symlink_metadata(&session).is_ok() {
-        if fs::remove_file(&session).is_err() || fs::symlink_metadata(&session).is_ok() {
-            return false;
-        }
-        removed = true;
+    if worker_bridge_active() {
+        return run_worker_bridge("--clear-session", None)
+            .ok()
+            .and_then(|value| value.get("removed").and_then(Value::as_bool))
+            .unwrap_or(false);
     }
-    // Legacy base files may still carry session cookies; scrub them while
-    // keeping the api_key that the "仅退出会话" choice promises to retain.
     let settings = settings_path();
-    if fs::symlink_metadata(&settings).is_ok() {
-        let Some(base) = read_base_settings(&settings) else {
-            if fs::remove_file(&settings).is_err() || fs::symlink_metadata(&settings).is_ok() {
-                return false;
-            }
-            removed = true;
-            return removed;
-        };
-        if !base.cookies.is_empty() || !base.wr_ticket.is_empty() || !base.wr_wrpa.is_empty() {
-            if write_settings(&settings, &base.api_key).is_err() {
-                return false;
-            }
-            match read_base_settings(&settings) {
-                Some(after)
-                    if after.cookies.is_empty()
-                        && after.wr_ticket.is_empty()
-                        && after.wr_wrpa.is_empty() => {}
-                _ => return false,
-            }
-            removed = true;
-        }
-    }
-    removed
+    let session = session_path();
+    scrub_legacy_session_files(&settings, &session).unwrap_or_default()
 }
 
 pub fn clear_all_credentials() -> bool {
+    if worker_bridge_active() {
+        return run_worker_bridge("--clear-all-credentials", None)
+            .ok()
+            .and_then(|value| value.get("removed").and_then(Value::as_bool))
+            .unwrap_or(false);
+    }
     let mut removed = false;
     for p in [session_path(), settings_path()] {
         if fs::symlink_metadata(&p).is_ok() && fs::remove_file(&p).is_ok() {
@@ -584,5 +771,104 @@ mod tests {
             );
         }
         let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod bridge_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn bridge_json_uses_last_non_empty_line_and_rejects_garbage() {
+        let value = parse_bridge_json("\n{\"ok\":true,\"removed\":true}\n").unwrap();
+        assert_eq!(value["removed"], json!(true));
+        assert!(parse_bridge_json("   \n").is_err());
+        assert!(parse_bridge_json("not json").is_err());
+    }
+
+    #[test]
+    fn snapshot_from_bridge_reads_status_flags() {
+        let snapshot = snapshot_from_bridge(&json!({
+            "ok": true,
+            "has_api_key": true,
+            "has_session": false,
+            "creds_ok": false,
+            "account_name": "示例"
+        }));
+        assert!(snapshot.has_api_key);
+        assert!(!snapshot.has_session);
+        assert!(!snapshot.creds_ok);
+        assert_eq!(snapshot.account_name, "示例");
+        assert!(snapshot.error.is_empty());
+    }
+
+    #[test]
+    fn manual_credentials_payload_shape_is_stable() {
+        let payload = payload_for_manual_credentials("  wrk-manual-test-key  ", "skey-value");
+        assert_eq!(payload["api_key"], json!("wrk-manual-test-key"));
+        assert_eq!(payload["cookies"]["wr_skey"], json!("skey-value"));
+        assert_eq!(payload["wr_ticket"], json!(""));
+        assert_eq!(payload["wr_wrpa"], json!(""));
+        assert_eq!(payload["account"]["name"], json!(""));
+        assert_eq!(payload["account"]["login_method"], json!("manual"));
+    }
+
+    #[cfg(unix)]
+    fn write_bridge_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        fs::write(&path, body).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_bridge_runs_command_and_parses_json() {
+        let dir = std::env::temp_dir().join(format!(
+            "weread-bridge-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let script = write_bridge_script(
+            &dir,
+            "worker.sh",
+            "#!/bin/sh\ncat >/dev/null\nprintf '%s\n' '{\"ok\":true,\"removed\":true}'\n",
+        );
+        let value = run_worker_bridge_with(
+            &script,
+            "--clear-session",
+            Some(&json!({"api_key": "wrk-test"})),
+        )
+        .unwrap();
+        assert_eq!(value["removed"], json!(true));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_bridge_propagates_error_message() {
+        let dir = std::env::temp_dir().join(format!(
+            "weread-bridge-err-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let script = write_bridge_script(
+            &dir,
+            "worker.sh",
+            "#!/bin/sh\nprintf '%s\n' '{\"ok\":false,\"error\":\"钥匙串锁定\"}'\nexit 1\n",
+        );
+        let error = run_worker_bridge_with(&script, "--credential-status", None).unwrap_err();
+        assert_eq!(error, "钥匙串锁定");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

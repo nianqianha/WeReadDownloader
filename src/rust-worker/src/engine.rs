@@ -55,6 +55,35 @@ impl Env {
     }
 }
 
+pub fn plugin_dir_from(exe: Option<&Path>, kindle_root: Option<&Path>) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    let suffix = Path::new("03_插件源码与解压文件").join("weread.koplugin");
+    if let Some(dir) = exe.and_then(Path::parent) {
+        // The Windows package owns the adjacent native payload. Legacy
+        // PyInstaller trees may still exist after an in-place upgrade.
+        candidates.push(dir.join("kindle_data").join(&suffix));
+        candidates.push(dir.join(&suffix));
+        if let Some(parent) = dir.parent() {
+            candidates.push(
+                parent
+                    .join("WeReadWorker")
+                    .join("kindle_data")
+                    .join(&suffix),
+            );
+            // macOS .app: Contents/MacOS/WeReadWorker → Contents/Resources/kindle_data/...
+            if dir.file_name().and_then(|s| s.to_str()) == Some("MacOS")
+                && parent.file_name().and_then(|s| s.to_str()) == Some("Contents")
+            {
+                candidates.push(parent.join("Resources").join("kindle_data").join(&suffix));
+            }
+        }
+    }
+    if let Some(root) = kindle_root {
+        candidates.push(root.join(&suffix));
+    }
+    candidates.into_iter().find(|p| p.is_dir())
+}
+
 pub fn find_plugin_dir() -> Result<PathBuf, String> {
     if let Some(raw) = std::env::var_os("WEREAD_PLUGIN_DIR") {
         let path = PathBuf::from(raw);
@@ -63,31 +92,11 @@ pub fn find_plugin_dir() -> Result<PathBuf, String> {
         }
         return Ok(path);
     }
-    let mut candidates = Vec::new();
-    let suffix = Path::new("03_插件源码与解压文件").join("weread.koplugin");
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            // The Windows package owns the adjacent native payload. Legacy
-            // PyInstaller trees may still exist after an in-place upgrade.
-            candidates.push(dir.join("kindle_data").join(&suffix));
-            candidates.push(dir.join(&suffix));
-            if let Some(parent) = dir.parent() {
-                candidates.push(
-                    parent
-                        .join("WeReadWorker")
-                        .join("kindle_data")
-                        .join(&suffix),
-                );
-            }
-        }
-    }
-    if let Some(root) = std::env::var_os("WEREAD_KINDLE_ROOT") {
-        let root = PathBuf::from(root);
-        if root.is_absolute() {
-            candidates.push(root.join(&suffix));
-        }
-    }
-    candidates.into_iter().find(|p| p.is_dir()).ok_or_else(|| {
+    let exe = std::env::current_exe().ok();
+    let kindle_root = std::env::var_os("WEREAD_KINDLE_ROOT")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute());
+    plugin_dir_from(exe.as_deref(), kindle_root.as_deref()).ok_or_else(|| {
         "未找到随包下载组件，请检查安装是否完整。源码调试可显式指定 WEREAD_PLUGIN_DIR。".to_string()
     })
 }
@@ -226,42 +235,14 @@ impl WeRead {
         if changed.is_empty() {
             return;
         }
-        let prev = creds::load_session_payload(None);
-        let prev_obj = prev.as_object();
-        let prev_cookies = prev_obj
-            .and_then(|o| o.get("cookies"))
-            .and_then(|c| c.as_object());
-        let mut merged_cookies: BTreeMap<String, String> = BTreeMap::new();
-        if let Some(m) = prev_cookies {
-            for (k, v) in m {
-                merged_cookies.insert(k.clone(), str_of(v));
-            }
-        }
-        for (k, v) in &changed {
-            merged_cookies.insert(k.clone(), v.clone());
-        }
-        let prev_str = |key: &str| -> String {
-            prev_obj
-                .and_then(|o| o.get(key))
-                .map(str_of)
-                .unwrap_or_default()
-        };
-        let api_key = prev_str("api_key");
-        let wr_ticket = if !self.wr_ticket.is_empty() {
-            self.wr_ticket.clone()
-        } else {
-            prev_str("wr_ticket")
-        };
-        let wr_wrpa = if !self.wr_wrpa.is_empty() {
-            self.wr_wrpa.clone()
-        } else {
-            prev_str("wr_wrpa")
-        };
-        let account = prev_obj
-            .and_then(|o| o.get("account"))
-            .cloned()
-            .filter(|v| v.is_object());
-        if creds::save_credentials(&merged_cookies, &api_key, &wr_ticket, &wr_wrpa, account).is_ok()
+        if creds::persist_cookie_refresh(
+            &self.api_key,
+            &self.wr_ticket,
+            &self.wr_wrpa,
+            &current,
+            &changed,
+        )
+        .is_ok()
         {
             for (k, v) in changed {
                 self.initial_cookies.insert(k, v);
@@ -1162,37 +1143,9 @@ fn process_started_at(pid: i64) -> Option<f64> {
 
 #[cfg(target_os = "macos")]
 fn process_started_at(pid: i64) -> Option<f64> {
-    use std::ffi::c_void;
-    extern "C" {
-        fn proc_pidinfo(
-            pid: i32,
-            flavor: i32,
-            arg: u64,
-            buffer: *mut c_void,
-            buffersize: i32,
-        ) -> i32;
-    }
-    if pid <= 0 {
-        return None;
-    }
-    let mut buf = [0u8; 1024];
-    // PROC_PIDTBSDINFO = 3; struct proc_bsdinfo::pbi_start_tvsec is at offset 120,
-    // followed by pbi_start_tvusec (uint64_t) at offset 128.
-    let rc = unsafe {
-        proc_pidinfo(
-            pid as i32,
-            3,
-            0,
-            buf.as_mut_ptr() as *mut c_void,
-            buf.len() as i32,
-        )
-    };
-    if rc <= 0 {
-        return None;
-    }
-    let sec = u64::from_le_bytes(buf[120..128].try_into().ok()?);
-    let usec = u64::from_le_bytes(buf[128..136].try_into().ok()?);
-    Some(sec as f64 + usec as f64 / 1_000_000.0)
+    u32::try_from(pid)
+        .ok()
+        .and_then(crate::export::layout::process_started_at)
 }
 
 #[cfg(all(not(windows), not(target_os = "macos")))]
