@@ -241,6 +241,31 @@ pub fn plain(meta: &fs::Metadata) -> bool {
     meta.is_file() || meta.is_dir()
 }
 
+/// True for a plain directory at `path`. macOS exposes /var and /tmp as
+/// root-owned symlinks to /private/var and /private/tmp; those OS aliases are
+/// accepted so default temp paths still pass ancestor checks.
+pub fn plain_dir_path(path: &Path) -> bool {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if plain(&meta) && meta.is_dir() {
+            return true;
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if path == Path::new("/var") || path == Path::new("/tmp") {
+            let expected = if path == Path::new("/var") {
+                Path::new("/private/var")
+            } else {
+                Path::new("/private/tmp")
+            };
+            return fs::canonicalize(path).is_ok_and(|real| {
+                real == expected && fs::metadata(&real).is_ok_and(|m| m.is_dir())
+            });
+        }
+    }
+    false
+}
+
 pub fn metadata_json(path: &Path) -> Option<Value> {
     const LIMIT: u64 = 16 * 1024 * 1024;
     let meta = fs::symlink_metadata(path).ok()?;

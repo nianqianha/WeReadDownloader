@@ -480,14 +480,15 @@ impl App {
                     }
                 });
             });
-        #[cfg(target_os = "macos")]
-        let _ = close;
+        let mut handled = close;
         #[cfg(target_os = "macos")]
         if open_release_page {
             open_url(updater::releases_page_url());
+            handled = true;
         }
         #[cfg(not(target_os = "macos"))]
         if download {
+            handled = true;
             let busy = self.files_busy();
             if busy {
                 self.modal = Modal::Notice {
@@ -509,7 +510,8 @@ impl App {
                 self.set_status(format!("正在下载 v{} 安装包…", release.version));
                 self.modal = Modal::None;
             }
-        } else if !close {
+        }
+        if !handled {
             self.modal = Modal::Update { release };
         }
     }

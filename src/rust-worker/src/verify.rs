@@ -93,10 +93,7 @@ fn collect_books(dir: &Path, summary: &mut VerifySummary, books: &mut Vec<PathBu
 fn plain_directory(root: &Path) -> bool {
     std::path::absolute(root).is_ok_and(|path| {
         let ancestors: Vec<_> = path.ancestors().collect();
-        ancestors
-            .into_iter()
-            .rev()
-            .all(|p| fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && layout::plain(&m)))
+        ancestors.into_iter().rev().all(layout::plain_dir_path)
     })
 }
 
