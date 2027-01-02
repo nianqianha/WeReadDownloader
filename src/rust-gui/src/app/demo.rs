@@ -127,6 +127,7 @@ impl App {
             underline_marks: true,
             open_when_done: false,
             show_star_card: true,
+            close_to_tray: true,
             raw_log: Vec::new(),
             run_log: Vec::new(),
             shelf_rows: books.clone(),
@@ -159,6 +160,12 @@ impl App {
             update_latest: None,
             update_checking: false,
             update_downloading: false,
+            #[cfg(windows)]
+            tray: None,
+            #[cfg(windows)]
+            tray_retry_at: None,
+            #[cfg(windows)]
+            tray_state: crate::windows_tray::TrayState::new(),
         }
     }
 

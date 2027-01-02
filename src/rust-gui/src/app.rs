@@ -186,6 +186,8 @@ pub struct App {
     underline_marks: bool,
     open_when_done: bool,
     show_star_card: bool,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    close_to_tray: bool,
 
     raw_log: Vec<String>,
     run_log: Vec<String>,
@@ -223,6 +225,13 @@ pub struct App {
     update_latest: Option<updater::Release>,
     update_checking: bool,
     update_downloading: bool,
+
+    #[cfg(windows)]
+    tray: Option<crate::windows_tray::WindowsTray>,
+    #[cfg(windows)]
+    tray_retry_at: Option<Instant>,
+    #[cfg(windows)]
+    tray_state: crate::windows_tray::TrayState,
 }
 
 impl App {
@@ -256,6 +265,10 @@ impl App {
             .get("show_star_card")
             .and_then(|v| v.as_bool())
             .unwrap_or(true);
+        let close_to_tray = prefs
+            .get("close_to_tray")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
         let mut app = App {
             backend,
             rx,
@@ -287,6 +300,7 @@ impl App {
             underline_marks,
             open_when_done,
             show_star_card,
+            close_to_tray,
             raw_log: Vec::new(),
             run_log: Vec::new(),
             shelf_rows: Vec::new(),
@@ -319,6 +333,12 @@ impl App {
             update_latest: None,
             update_checking: false,
             update_downloading: false,
+            #[cfg(windows)]
+            tray: None,
+            #[cfg(windows)]
+            tray_retry_at: None,
+            #[cfg(windows)]
+            tray_state: crate::windows_tray::TrayState::new(),
         };
         app.refresh_credentials();
         if app.creds_ok {
@@ -328,7 +348,32 @@ impl App {
         }
         // 与旧版一致：启动后静默查一次更新，有新版且不忙时弹提示。
         app.backend.check_update(true);
+        #[cfg(windows)]
+        if !app.backend.is_dry() {
+            app.ensure_tray(&cc.egui_ctx);
+        }
         app
+    }
+
+    /// 创建托盘图标；首帧或 Explorer 尚未就绪时失败则稍后重试。
+    #[cfg(windows)]
+    fn ensure_tray(&mut self, ctx: &egui::Context) {
+        if self.tray.is_some() || self.backend.is_dry() {
+            return;
+        }
+        if self.tray_retry_at.is_some_and(|at| Instant::now() < at) {
+            return;
+        }
+        match crate::windows_tray::WindowsTray::new(ctx) {
+            Some(tray) => {
+                self.tray = Some(tray);
+                self.tray_retry_at = None;
+            }
+            None => {
+                self.tray_retry_at = Some(Instant::now() + Duration::from_secs(10));
+                ctx.request_repaint_after(Duration::from_secs(10));
+            }
+        }
     }
 
     // ------------------------------------------------------------ helpers
@@ -784,7 +829,7 @@ impl App {
                     Some(p) => {
                         self.set_status(format!("已下载 v{version} 安装包，正在启动安装程序…"));
                         if updater::apply_update(&p, &sha256) {
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            self.request_exit(ctx);
                         } else {
                             self.modal = Modal::Notice {
                                 title: "更新失败".into(),
@@ -935,14 +980,20 @@ impl App {
         }
     }
 
+    /// 无界面也能推进的后台工作：轮询本机扫描、下载事件和队列续跑。
+    /// 窗口隐藏或最小化到托盘时 eframe 只调用 `logic`，必须在这里维持下载队列。
+    fn tick(&mut self, ctx: &egui::Context) {
+        self.exports.poll();
+        self.try_start_export(ctx);
+        self.history.poll();
+        self.drain_events(ctx);
+        self.maybe_periodic_auth_check(ctx);
+        self.start_local_reads(ctx);
+    }
+
     /// 渲染一帧界面。eframe 主程序与离屏截图工具共用这条路径，保证截图与正式界面一致。
     pub fn paint(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        self.exports.poll();
-        self.try_start_export(&ctx);
-        self.history.poll();
-        self.drain_events(&ctx);
-        self.maybe_periodic_auth_check(&ctx);
         let modal_open = !matches!(self.modal, Modal::None);
         if !modal_open {
             self.shortcuts(&ctx);
@@ -1048,11 +1099,90 @@ impl App {
                 }
             });
         self.show_modals(&ctx);
-        self.start_local_reads(&ctx);
+    }
+
+    /// 用户主动退出（托盘菜单、安装更新）：先记录退出意图再关窗，避免被关闭到托盘的拦截吞掉。
+    fn request_exit(&mut self, ctx: &egui::Context) {
+        #[cfg(windows)]
+        self.tray_state.request_exit();
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        // ViewportCommand::Close 只是把 Close 事件排进下一帧；窗口隐藏时也要再跑一帧 logic 才会真正退出。
+        ctx.request_repaint();
+    }
+
+    #[cfg(windows)]
+    fn sync_tray_window_state(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        if self.tray.is_none() || !self.tray_state.is_hidden() {
+            return;
+        }
+        if frame.winit_window().and_then(|window| window.is_visible()) == Some(true) {
+            // 第二实例通过 ShowWindow 恢复窗口后同步状态，下一次托盘左键不再重复“显示”。
+            self.tray_state.note_window_shown();
+            // winit 缓存的可见标志仍为 false，补发一次 Visible(true) 同步缓存，否则之后隐藏窗口不生效。
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.request_repaint();
+        }
+    }
+
+    #[cfg(windows)]
+    fn handle_tray(&mut self, ctx: &egui::Context) {
+        self.ensure_tray(ctx);
+        if self.tray.is_none() {
+            // 托盘创建失败时保持普通关闭窗口行为（默认框架会直接退出），避免隐藏后无入口恢复。
+            return;
+        }
+        let minimized = ctx.input(|input| input.viewport().minimized == Some(true));
+        let events = self
+            .tray
+            .as_ref()
+            .map(|tray| tray.drain())
+            .unwrap_or_default();
+        for event in events {
+            let Some(intent) = self.tray_state.resolve_event(event, minimized) else {
+                continue;
+            };
+            match intent {
+                crate::windows_tray::TrayIntent::ShowWindow => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                crate::windows_tray::TrayIntent::HideWindow => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                }
+                crate::windows_tray::TrayIntent::OpenDownloads => {
+                    reveal_in_explorer(None, &self.output_dir);
+                }
+                crate::windows_tray::TrayIntent::Quit => {
+                    self.request_exit(ctx);
+                }
+            }
+        }
+        if ctx.input(|input| input.viewport().close_requested())
+            && self.tray_state.on_close_request(self.close_to_tray)
+                == crate::windows_tray::CloseIntent::HideToTray
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+        if let Some(tray) = &self.tray {
+            tray.set_window_state(self.tray_state.is_hidden(), minimized);
+        }
     }
 }
 
 impl eframe::App for App {
+    /// eframe 在窗口可见时依次调用 `logic` 和 `ui`，隐藏或最小化时只调用 `logic`。
+    /// 后台工作统一放在 `logic`，避免隐藏到托盘后下载队列和事件循环停摆。
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        #[cfg(windows)]
+        {
+            self.sync_tray_window_state(ctx, frame);
+            self.handle_tray(ctx);
+        }
+        self.tick(ctx);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.paint(ui);
     }
@@ -1422,6 +1552,7 @@ pub fn open_url(url: &str) {
 }
 
 pub fn reveal_dir(path: &Path) {
+    let _ = prepare_output_dir(path);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
