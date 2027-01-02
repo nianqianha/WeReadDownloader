@@ -62,6 +62,8 @@ def _info_plist_text(version: str, *,
 \t<string>AppIcon</string>
 \t<key>CFBundleIdentifier</key>
 \t<string>{bundle_id}</string>
+\t<key>CFBundleName</key>
+\t<string>WeReadDownloader</string>
 \t<key>CFBundlePackageType</key>
 \t<string>APPL</string>
 \t<key>CFBundleShortVersionString</key>
@@ -74,6 +76,8 @@ def _info_plist_text(version: str, *,
 \t<string>12.0</string>
 \t<key>NSHighResolutionCapable</key>
 \t<true/>
+\t<key>NSPrincipalClass</key>
+\t<string>NSApplication</string>
 </dict>
 </plist>
 """
@@ -95,6 +99,8 @@ def _make_app(app: Path, version: str, *, plugin: Path | None = None) -> Path:
     (resources / "THIRD_PARTY_LICENSES.txt").write_text("third party\n", encoding="utf-8")
     for icon in ("AppIcon.icns", "AppIcon-Dark.icns"):
         (resources / icon).write_bytes(b"icns" + b"\0" * 12)
+    for icon in ("icon.png", "icon-dark.png"):
+        (resources / icon).write_bytes(b"png")
     return app
 
 
@@ -182,6 +188,13 @@ def test_sync_version_updates_and_checks_info_plist(tmp_path):
     assert "Info.plist" in output and "CFBundle" in output
     assert (project / "packaging/installer/WeReadDesktop.iss").read_bytes() == iss_before
     assert plist.read_bytes() == corrupt
+
+
+def test_sync_version_requires_info_plist(tmp_path):
+    project = _sync_project(tmp_path)
+    (project / "packaging/macos/Info.plist").unlink()
+    output = _run_sync(project, "--check", expected=1)
+    assert "Info.plist" in output
 
 
 def test_plugin_validation_and_environment(tmp_path, monkeypatch):
@@ -311,6 +324,29 @@ def test_create_bundle_layout_licenses_and_plugin(tmp_path, monkeypatch):
     iconutil = [cmd for cmd in calls if cmd[0] == "iconutil"]
     assert [cmd[-1] for cmd in iconutil] == [
         str(resources / "AppIcon.icns"), str(resources / "AppIcon-Dark.icns")]
+    assert (resources / "icon.png").read_bytes() == light.read_bytes()
+    assert (resources / "icon-dark.png").read_bytes() == dark.read_bytes()
+
+
+def test_validate_binary_arch_accepts_arm64_and_rejects_intel(tmp_path):
+    arm = tmp_path / "arm"
+    arm.write_bytes(_thin_macho("arm64"))
+    package_macos.validate_binary_arch(arm, "GUI binary")
+    universal = tmp_path / "universal"
+    universal.write_bytes(_fat_macho("x86_64", "arm64"))
+    package_macos.validate_binary_arch(universal, "GUI binary")
+    intel = tmp_path / "intel"
+    intel.write_bytes(_thin_macho("x86_64"))
+    with pytest.raises(ValueError, match="arm64"):
+        package_macos.validate_binary_arch(intel, "GUI binary")
+    empty = tmp_path / "empty"
+    empty.write_bytes(b"")
+    with pytest.raises(ValueError, match="empty"):
+        package_macos.validate_binary_arch(empty, "GUI binary")
+    foreign = tmp_path / "foreign"
+    foreign.write_bytes(b"MZ" + b"\0" * 64)
+    with pytest.raises(ValueError, match="not a Mach-O"):
+        package_macos.validate_binary_arch(foreign, "GUI binary")
 
 
 def test_package_main_orchestrates_bundle_signing_and_archives(tmp_path, monkeypatch, capsys):
@@ -351,8 +387,14 @@ def test_package_main_orchestrates_bundle_signing_and_archives(tmp_path, monkeyp
     assert (app / "Contents/MacOS/WeReadDesktop").read_bytes() == gui.read_bytes()
     assert (app / "Contents/MacOS/WeReadWorker").read_bytes() == worker.read_bytes()
     assert (app / "Contents/Resources" / verify_bundle.PLUGIN).is_dir()
-    assert [cmd[:5] for cmd in calls if cmd[0] == "codesign"][0] == [
-        "codesign", "--force", "--deep", "--sign", "-"]
+    signing = [cmd for cmd in calls if cmd[0] == "codesign"]
+    assert signing[0][:4] == ["codesign", "--force", "--sign", "-"]
+    assert signing[0][-1].replace("\\", "/").endswith(
+        "WeReadDownloader.app/Contents/MacOS/WeReadWorker")
+    assert signing[1][:4] == ["codesign", "--force", "--sign", "-"]
+    assert signing[1][-1].replace("\\", "/").endswith("WeReadDownloader.app")
+    assert all("--deep" not in cmd for cmd in signing[:2])
+    assert signing[2][:5] == ["codesign", "--verify", "--deep", "--strict", "--verbose=2"]
     assert any(cmd[0] == "hdiutil" for cmd in calls)
     assert any(cmd[0] == "ditto" for cmd in calls)
     assert not any(p.name.startswith((".package-", ".previous-")) for p in output.iterdir())
@@ -396,18 +438,25 @@ def test_cargo_build_uses_stable_and_target_dir(tmp_path, monkeypatch):
 
 def test_codesign_archives_and_sha256(tmp_path, monkeypatch):
     calls = []
+    observed = {}
 
     def fake_run(cmd, **kwargs):
         calls.append((list(cmd), kwargs))
+        if cmd[0] == "hdiutil":
+            staging = Path(cmd[cmd.index("-srcfolder") + 1])
+            observed["app"] = (staging / "WeReadDownloader.app").is_dir()
+            observed["link"] = (staging / "Applications").is_symlink()
         return subprocess.CompletedProcess(cmd, 0)
 
     monkeypatch.setattr(subprocess, "run", fake_run)
     app = tmp_path / "WeReadDownloader.app"
     app.mkdir()
     package_macos.sign_app(app)
+    worker = app / "Contents" / "MacOS" / "WeReadWorker"
     assert [cmd for cmd, _ in calls] == [
-        ["codesign", "--force", "--deep", "--sign", "-", str(app)],
-        ["codesign", "--verify", "--deep", "--strict", str(app)],
+        ["codesign", "--force", "--sign", "-", str(worker)],
+        ["codesign", "--force", "--sign", "-", str(app)],
+        ["codesign", "--verify", "--deep", "--strict", "--verbose=2", str(app)],
     ]
     assert all(kwargs.get("check") is True for _, kwargs in calls)
 
@@ -417,7 +466,12 @@ def test_codesign_archives_and_sha256(tmp_path, monkeypatch):
     package_macos.create_dmg(app, dmg)
     package_macos.create_zip(app, zip_path)
     assert calls[0][0][:2] == ["hdiutil", "create"]
-    assert "-srcfolder" in calls[0][0] and str(app) in calls[0][0]
+    assert "-srcfolder" in calls[0][0]
+    staging = calls[0][0][calls[0][0].index("-srcfolder") + 1]
+    assert staging != str(app)
+    assert observed["app"] is True
+    if os.name != "nt":
+        assert observed["link"] is True
     assert calls[0][0][-1] == str(dmg)
     assert calls[1][0] == [
         "ditto", "-c", "-k", "--sequesterRsrc", "--keepParent", str(app), str(zip_path)]
@@ -425,6 +479,28 @@ def test_codesign_archives_and_sha256(tmp_path, monkeypatch):
     sample = tmp_path / "sample.bin"
     sample.write_bytes(b"abc")
     assert package_macos.sha256_file(sample) == hashlib.sha256(b"abc").hexdigest()
+
+
+def test_verify_signature_invokes_codesign_check(monkeypatch, tmp_path):
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append((list(cmd), kwargs))
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    app = tmp_path / "WeReadDownloader.app"
+    verify_macos.verify_signature(app)
+    assert calls[0][0] == [
+        "codesign", "--verify", "--deep", "--strict", "--verbose=2", str(app)]
+    assert calls[0][1]["check"] is True
+
+    def failing_run(cmd, **kwargs):
+        raise subprocess.CalledProcessError(1, cmd, "bad signature", "stderr")
+
+    monkeypatch.setattr(subprocess, "run", failing_run)
+    with pytest.raises(ValueError, match="codesign verification failed"):
+        verify_macos.verify_signature(app)
 
 
 def test_macho_architectures_parser():
@@ -452,7 +528,8 @@ def test_verify_app_accepts_valid_bundle(tmp_path):
 
 @pytest.mark.parametrize("case", [
     "version", "bundle_id", "missing_worker", "wrong_arch", "not_macho",
-    "empty_plugin", "missing_license", "missing_icon", "credential_leak",
+    "empty_plugin", "missing_license", "missing_icon", "missing_png",
+    "missing_plist_key", "credential_leak",
 ])
 def test_verify_app_rejects_invalid_bundle(tmp_path, case):
     version = sync_version.read_app_version()
@@ -488,6 +565,16 @@ def test_verify_app_rejects_invalid_bundle(tmp_path, case):
     elif case == "missing_icon":
         (resources / "AppIcon-Dark.icns").unlink()
         expected = ""
+    elif case == "missing_png":
+        (resources / "icon-dark.png").unlink()
+        expected = "icon-dark.png"
+    elif case == "missing_plist_key":
+        plist = app / "Contents/Info.plist"
+        plist.write_text(
+            plist.read_text(encoding="utf-8").replace(
+                "<key>NSPrincipalClass</key>\n\t<string>NSApplication</string>", ""),
+            encoding="utf-8")
+        expected = "NSPrincipalClass"
     else:
         leak = 'wr_' + 'skey = "' + 'A' * 12 + '"\n'
         (resources / "leak.txt").write_text(leak, encoding="utf-8")
@@ -545,14 +632,16 @@ def test_verify_macos_cli(tmp_path):
                     plugin=_write_plugin(tmp_path / "plugin"))
     env = dict(os.environ, PYTHONUTF8="1", PYTHONDONTWRITEBYTECODE="1")
     result = subprocess.run(
-        [sys.executable, "-B", str(TOOLS / "verify_macos.py"), "--skip-run", str(app)],
+        [sys.executable, "-B", str(TOOLS / "verify_macos.py"),
+         "--skip-run", "--skip-signature", str(app)],
         capture_output=True, encoding="utf-8", env=env)
     assert result.returncode == 0, result.stdout + result.stderr
     assert "PASS" in result.stdout
 
     (app / "Contents/Resources/LICENSE").unlink()
     result = subprocess.run(
-        [sys.executable, "-B", str(TOOLS / "verify_macos.py"), "--skip-run", str(app)],
+        [sys.executable, "-B", str(TOOLS / "verify_macos.py"),
+         "--skip-run", "--skip-signature", str(app)],
         capture_output=True, encoding="utf-8", env=env)
     assert result.returncode == 1
     assert "FAIL" in result.stdout

@@ -193,6 +193,12 @@ jobs:
           python src/tools/check_rust.py gui
           python src/tools/check_rust.py worker
           cargo test --manifest-path src/rust-layout/Cargo.toml
+      - name: macOS 打包脚本单元测试
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check -q pytest
+          python -m pytest -q tests/test_macos_packaging.py
 
   macos-bundle:
     name: macOS bundle smoke

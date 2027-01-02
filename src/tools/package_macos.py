@@ -28,6 +28,7 @@ from typing import Sequence
 from sync_version import read_app_version, sync
 from verify_bundle import (GUI, LICENSES, PLUGIN, WORKER, check_plugin,
                            checked_stat)
+from verify_macos import macho_architectures
 
 ROOT = Path(__file__).resolve().parents[2]
 GUI_CRATE = ROOT / "src" / "rust-gui"
@@ -178,6 +179,13 @@ def _validate_sources(sources: Sequence[Path], app: Path) -> None:
             raise ValueError(f"source overlaps output: {source}")
 
 
+def validate_binary_arch(path: Path, label: str) -> None:
+    _validate_file(path, label)
+    archs = macho_architectures(path.read_bytes())
+    if "arm64" not in archs:
+        raise ValueError(f"{label} is not an arm64 Mach-O binary: {', '.join(archs)}")
+
+
 def create_bundle(app: Path, *, gui_binary: Path, worker_binary: Path,
                   plugin: Path, info_plist: Path,
                   light_icon: Path, dark_icon: Path | None = None,
@@ -192,8 +200,8 @@ def create_bundle(app: Path, *, gui_binary: Path, worker_binary: Path,
                                        else (ROOT / name for name in LICENSES)))
     if len(licenses) != len(LICENSES):
         raise ValueError(f"expected {len(LICENSES)} license files, got {len(licenses)}")
-    _validate_file(gui_binary, "GUI binary")
-    _validate_file(worker_binary, "Worker binary")
+    validate_binary_arch(gui_binary, "GUI binary")
+    validate_binary_arch(worker_binary, "Worker binary")
     _validate_file(info_plist, "Info.plist")
     _validate_file(light_icon, "light icon")
     if dark_icon is not None:
@@ -227,6 +235,9 @@ def create_bundle(app: Path, *, gui_binary: Path, worker_binary: Path,
     for source, name in zip(licenses, LICENSES):
         shutil.copyfile(source, resources / name)
     build_icons(light_icon, dark_icon, resources)
+    # 运行中的 Dock 图标从这里读取；--icons 对深/浅图标同样生效。
+    shutil.copyfile(light_icon, resources / "icon.png")
+    shutil.copyfile(dark_icon or light_icon, resources / "icon-dark.png")
 
 
 def check_replaceable(app: Path) -> None:
@@ -273,19 +284,34 @@ def install_app(staged: Path, app: Path) -> None:
 
 
 def sign_app(app: Path) -> None:
-    subprocess.run(["codesign", "--force", "--deep", "--sign", "-", str(app)], check=True)
-    subprocess.run(["codesign", "--verify", "--deep", "--strict", str(app)], check=True)
+    app = Path(app)
+    worker = app / "Contents" / "MacOS" / WORKER
+    # 先签嵌套的 Worker 可执行文件，再签整个 bundle；Apple 不建议用 --deep 签名。
+    subprocess.run(["codesign", "--force", "--sign", "-", str(worker)], check=True)
+    subprocess.run(["codesign", "--force", "--sign", "-", str(app)], check=True)
+    subprocess.run(
+        ["codesign", "--verify", "--deep", "--strict", "--verbose=2", str(app)],
+        check=True)
 
 
 def create_dmg(app: Path, output: Path) -> None:
+    app = Path(app)
     output = Path(output)
     output.parent.mkdir(parents=True, exist_ok=True)
     if os.path.lexists(output):
         output.unlink()
-    subprocess.run(
-        ["hdiutil", "create", "-volname", "WeReadDownloader",
-         "-srcfolder", str(app), "-ov", "-format", "UDZO", str(output)],
-        check=True)
+    with tempfile.TemporaryDirectory(prefix=".dmg-", dir=str(output.parent)) as staging:
+        staged = Path(staging)
+        shutil.copytree(app, staged / app.name, symlinks=True)
+        try:
+            os.symlink("/Applications", staged / "Applications")
+        except (OSError, NotImplementedError):
+            # Windows 等无法创建符号链接的测试环境仍验证源目录。
+            pass
+        subprocess.run(
+            ["hdiutil", "create", "-volname", "WeReadDownloader",
+             "-srcfolder", str(staged), "-ov", "-format", "UDZO", str(output)],
+            check=True)
 
 
 def create_zip(app: Path, output: Path) -> None:

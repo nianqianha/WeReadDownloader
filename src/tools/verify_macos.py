@@ -107,10 +107,12 @@ def validate_info_plist(path: Path, expected_version: str | None = None) -> dict
         "CFBundleIdentifier": BUNDLE_ID,
         "CFBundleExecutable": GUI,
         "CFBundleIconFile": "AppIcon",
+        "CFBundleName": "WeReadDownloader",
         "CFBundlePackageType": "APPL",
         "CFBundleShortVersionString": expected,
         "CFBundleVersion": expected,
         "LSMinimumSystemVersion": MIN_SYSTEM_VERSION,
+        "NSPrincipalClass": "NSApplication",
     }
     errors = [f"{key}={info.get(key)!r} (expected {want!r})"
               for key, want in required.items() if info.get(key) != want]
@@ -163,12 +165,24 @@ def verify_resources(resources: Path) -> int:
         info = checked_stat(path)
         if not stat.S_ISREG(info.st_mode) or not path.read_bytes().strip():
             raise ValueError(f"missing or empty license: {path}")
-    for icon in ("AppIcon.icns", "AppIcon-Dark.icns"):
+    for icon in ("AppIcon.icns", "AppIcon-Dark.icns", "icon.png", "icon-dark.png"):
         path = resources / icon
         info = checked_stat(path)
         if not stat.S_ISREG(info.st_mode) or info.st_size == 0:
             raise ValueError(f"missing or empty icon: {path}")
     return plugin_files
+
+
+def verify_signature(app: Path) -> None:
+    """Confirm the ad-hoc signature and sealed bundle contents (macOS only)."""
+    try:
+        subprocess.run(
+            ["codesign", "--verify", "--deep", "--strict", "--verbose=2", str(app)],
+            check=True, capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=120)
+    except subprocess.CalledProcessError as exc:
+        detail = (exc.stdout or "") + (exc.stderr or "")
+        raise ValueError(f"codesign verification failed for {app}: {detail.strip()}") from exc
 
 
 def verify_credentials(app: Path) -> str:
@@ -222,11 +236,15 @@ def main(argv=None) -> int:
                         help=f"app bundle directory (default: {DEFAULT_APP})")
     parser.add_argument("--skip-run", "--no-run", dest="skip_run", action="store_true",
                         help="do not execute the bundled binaries --version check")
+    parser.add_argument("--skip-signature", action="store_true",
+                        help="do not run codesign verification on macOS")
     args = parser.parse_args(argv)
     targets = args.targets or [DEFAULT_APP]
     failed = False
     for target in targets:
         try:
+            if sys.platform == "darwin" and not args.skip_signature:
+                verify_signature(target)
             result = verify_app(
                 target, run_binaries=False if args.skip_run else None)
         except Exception as exc:

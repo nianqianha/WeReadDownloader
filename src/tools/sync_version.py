@@ -67,9 +67,7 @@ def sync(check: bool = False) -> int:
         targets = [(ISS_FILE, None)]
         for manifest, package in ((CARGO_FILE, "weread-worker"), (GUI_CARGO_FILE, "weread-desktop")):
             targets.extend([(manifest, package), (manifest.with_suffix(".lock"), package)])
-        # Kept optional for legacy fixtures that only contain Windows packaging inputs.
-        if PLIST_FILE.parent.exists():
-            targets.append((PLIST_FILE, None))
+        targets.append((PLIST_FILE, None))
         for path, package in targets:
             text = path.read_bytes().decode("utf-8")
             if path == PLIST_FILE:

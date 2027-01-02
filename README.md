@@ -323,7 +323,7 @@ macOS 版本先支持 Apple Silicon（arm64），Intel 与 universal2 构建在�
 xcode-select --install
 ```
 
-在仓库根目录运行下面的命令。外部 Lua 插件不随仓库分发，开发与打包前需要手动准备已核对来源、版本和分发许可的 `weread.koplugin` 目录，并用 `WEREAD_PLUGIN_DIR` 指定。调试时可用 `WEREAD_PRIVATE` 指向独立的测试目录，避免读写日常数据。
+在仓库根目录运行下面的命令。外部 Lua 插件不随仓库分发，开发与打包前需要手动准备已核对来源、版本和分发许可的 `weread.koplugin` 目录，并用 `WEREAD_PLUGIN_DIR` 指定。调试时可用 `WEREAD_PRIVATE` 指向独立的测试目录，避免读写日常数据；设置后凭据改为保存在该目录的 0600 文件中，不读写系统钥匙串。
 
 ```bash
 export WEREAD_PLUGIN_DIR=/path/to/weread.koplugin
@@ -336,7 +336,7 @@ python src/tools/check_rust.py worker
 cargo test --manifest-path src/rust-layout/Cargo.toml
 ```
 
-打包脚本调用 `cargo +stable build --release --locked` 构建 `WeReadDesktop` 与 `weread-worker`（应用内命名为 `WeReadWorker`），校验插件目录，用 `sips` 和 `iconutil` 生成浅色与深色图标，组装 `release-macos/WeReadDownloader.app`，执行 ad-hoc 签名 `codesign --force --deep --sign -` 并用 `codesign --verify --deep --strict` 验证，最后生成 DMG 与 ZIP 并打印 SHA-256。可用 `--skip-build` 复用已有 release 二进制，用 `--output-dir`、`--app-dir`、`--icons` 调整输出位置与图标源，用 `--gui-binary`、`--worker-binary` 在跳过构建时指定二进制。
+打包脚本调用 `cargo +stable build --release --locked` 构建 `WeReadDesktop` 与 `weread-worker`（应用内命名为 `WeReadWorker`），校验二进制为 arm64/通用 Mach-O 并校验插件目录，用 `sips` 和 `iconutil` 生成浅色与深色图标，组装 `release-macos/WeReadDownloader.app`。签名按从内到外的顺序：先用 ad-hoc 签 `Contents/MacOS/WeReadWorker`，再签整个应用 bundle，最后用 `codesign --verify --deep --strict --verbose=2` 验证。DMG 内包含应用本体与 `Applications` 快捷链接，最后连同 ZIP 一起打印 SHA-256。可用 `--skip-build` 复用已有 release 二进制，用 `--output-dir`、`--app-dir`、`--icons` 调整输出位置与图标源，用 `--gui-binary`、`--worker-binary` 在跳过构建时指定二进制。
 
 ```bash
 python3 src/tools/package_macos.py
@@ -357,6 +357,8 @@ release-macos/
 │       └── Resources/
 │           ├── AppIcon.icns
 │           ├── AppIcon-Dark.icns
+│           ├── icon.png
+│           ├── icon-dark.png
 │           ├── LICENSE
 │           ├── THIRD_PARTY_LICENSES.txt
 │           └── kindle_data/03_插件源码与解压文件/weread.koplugin/
@@ -366,15 +368,17 @@ release-macos/
 
 `Info.plist` 的 `CFBundleShortVersionString` 与 `CFBundleVersion` 由 `src/tools/sync_version.py` 和 `APP_VERSION` 同步；`sync_version.py --check` 同时检查 Inno Setup、两个 Cargo 清单和锁文件以及该文件。Bundle ID 为 `com.nianqianha.weread-downloader`。
 
-`verify_macos.py` 离线检查 bundle 布局、Info.plist 版本与配置、二进制可执行权限、arm64 Mach-O 架构、插件与许可文件，并复用 `verify_no_credentials.py` 扫描凭据与敏感信息；在 macOS 上还会运行两个二进制的 `--version` 并核对版本。Worker 的导出离线校验与 Windows 一致：
+`verify_macos.py` 离线检查 bundle 布局、Info.plist 版本与关键配置、二进制可执行权限、arm64 Mach-O 架构、插件与许可文件、icns/PNG 图标，并复用 `verify_no_credentials.py` 扫描凭据与敏感信息；在 macOS 上还会执行 `codesign --verify --deep --strict`，并运行两个二进制的 `--version` 核对版本。Worker 的导出离线校验与 Windows 一致：
 
 ```bash
 release-macos/WeReadDownloader.app/Contents/MacOS/WeReadWorker --verify-exports /path/to/exports
 ```
 
-签名采用 ad-hoc（`codesign --sign -`），未经 Apple Developer ID 签名和公证。首次打开时需要右键或按住 Control 点击应用，选择「打开」并在提示中确认；之后可正常启动。macOS 上的登录凭证由系统 Keychain 保存（Windows 使用 DPAPI），数据目录与路径处理由 macOS 平台实现负责。
+签名采用 ad-hoc（`codesign --sign -`），未经 Apple Developer ID 签名和公证。下载或拷贝得到的 DMG 首次打开时，macOS 15 及以上不再提供右键「打开」绕过：请在访达中双击应用，按提示前往「系统设置 → 隐私与安全性」点击「仍要打开」；自己在本机构建的产物没有隔离属性，可直接打开。安装时把应用从 DMG 拖入「Applications」即可。
 
-macOS 版本当前限制：仅提供 arm64 构建；仅 ad-hoc 签名且未公证；应用内不提供自动更新或打开发布页；外部 Lua 插件不进入仓库，需手动放置并在打包时设置 `WEREAD_PLUGIN_DIR`；DMG 只包含应用本体，不含安装向导。
+macOS 上的登录凭证由系统 Keychain 保存（Windows 使用 DPAPI）。为避免 GUI 与 Worker 两个 ad-hoc 可执行文件互相触发钥匙串授权弹窗，只有随包的 `WeReadWorker` 读写钥匙串，GUI 通过它的短命令查询状态和保存凭证；应用每次更新后签名哈希都会变化，首次读取旧钥匙串项时 macOS 可能要求确认访问，选择「始终允许」并输入登录密码即可。数据目录位于 `~/Library/Application Support/WeReadDesktop`，路径处理由 macOS 平台实现负责。
+
+macOS 版本当前限制：仅提供 arm64 构建；仅 ad-hoc 签名且未公证，每次更新后首次读取钥匙串可能需要重新授权；检查更新后只提供「前往发布页」手动下载 macOS 安装包，不会下载或运行 Windows 安装程序；外部 Lua 插件不进入仓库，需手动放置并在打包时设置 `WEREAD_PLUGIN_DIR`。
 
 ---
 
