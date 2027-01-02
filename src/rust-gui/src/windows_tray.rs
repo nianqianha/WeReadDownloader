@@ -7,7 +7,7 @@
 
 use std::time::{Duration, Instant};
 
-pub(crate) const TOOLTIP: &str = "WeReadDownloader";
+pub(crate) const TOOLTIP: &str = "WeReadDownloader - 左键切换窗口，右键打开菜单";
 
 pub(crate) const MENU_ID_TOGGLE: &str = "weread-tray-toggle";
 pub(crate) const MENU_ID_OPEN_DOWNLOADS: &str = "weread-tray-open-downloads";
@@ -44,6 +44,14 @@ pub(crate) enum TrayIntent {
 pub(crate) enum CloseIntent {
     HideToTray,
     Exit,
+}
+
+pub(crate) fn toggle_label(hidden: bool) -> &'static str {
+    if hidden {
+        "显示主窗口"
+    } else {
+        "隐藏主窗口"
+    }
 }
 
 pub(crate) fn menu_action(id: &str) -> Option<TrayAction> {
@@ -93,7 +101,12 @@ impl TrayState {
     }
 
     /// 处理一个托盘事件，返回界面线程要执行的窗口动作。
-    pub(crate) fn resolve_event(&mut self, event: TrayEvent) -> Option<TrayIntent> {
+    /// `window_minimized` 表示任务栏最小化（不一定是隐藏到托盘）：此时单击应恢复窗口。
+    pub(crate) fn resolve_event(
+        &mut self,
+        event: TrayEvent,
+        window_minimized: bool,
+    ) -> Option<TrayIntent> {
         match event {
             TrayEvent::LeftClick(at) => {
                 if self
@@ -103,9 +116,9 @@ impl TrayState {
                     return None;
                 }
                 self.last_left_toggle = Some(at);
-                Some(self.toggle_intent())
+                Some(self.toggle_intent(window_minimized))
             }
-            TrayEvent::Menu(TrayAction::ToggleWindow) => Some(self.toggle_intent()),
+            TrayEvent::Menu(TrayAction::ToggleWindow) => Some(self.toggle_intent(window_minimized)),
             TrayEvent::Menu(TrayAction::OpenDownloads) => Some(TrayIntent::OpenDownloads),
             TrayEvent::Menu(TrayAction::Quit) => {
                 self.request_exit();
@@ -114,7 +127,12 @@ impl TrayState {
         }
     }
 
-    fn toggle_intent(&mut self) -> TrayIntent {
+    fn toggle_intent(&mut self, window_minimized: bool) -> TrayIntent {
+        if window_minimized && !self.hidden {
+            // 任务栏最小化不等于隐藏；托盘单击应恢复/聚焦窗口而不是把它藏掉。
+            self.hidden = false;
+            return TrayIntent::ShowWindow;
+        }
         self.hidden = !self.hidden;
         if self.hidden {
             TrayIntent::HideWindow
@@ -138,13 +156,15 @@ mod platform {
     pub(crate) struct WindowsTray {
         _icon: TrayIcon,
         rx: Receiver<TrayEvent>,
+        toggle: MenuItem,
+        menu_hidden: std::cell::Cell<bool>,
     }
 
     impl WindowsTray {
         /// 创建通知区域图标。必须在主线程、winit 事件循环启动之后调用。
         pub(crate) fn new(ctx: &eframe::egui::Context) -> Option<Self> {
             let icon = load_icon()?;
-            let toggle = MenuItem::with_id(MENU_ID_TOGGLE, "显示/隐藏主窗口", true, None);
+            let toggle = MenuItem::with_id(MENU_ID_TOGGLE, toggle_label(false), true, None);
             let open_downloads =
                 MenuItem::with_id(MENU_ID_OPEN_DOWNLOADS, "打开下载目录", true, None);
             let separator = PredefinedMenuItem::separator();
@@ -161,12 +181,24 @@ mod platform {
 
             let (tx, rx) = mpsc::channel();
             install_event_handlers(ctx.clone(), tx);
-            Some(Self { _icon: tray, rx })
+            Some(Self {
+                _icon: tray,
+                rx,
+                toggle,
+                menu_hidden: std::cell::Cell::new(false),
+            })
         }
 
         /// 取走自上次轮询以来到达的事件，不阻塞界面线程。
         pub(crate) fn drain(&self) -> Vec<TrayEvent> {
             self.rx.try_iter().collect()
+        }
+
+        /// 按窗口状态更新菜单项文字（仅状态变化时调用系统 API）。
+        pub(crate) fn set_hidden(&self, hidden: bool) {
+            if self.menu_hidden.replace(hidden) != hidden {
+                self.toggle.set_text(toggle_label(hidden));
+            }
         }
     }
 
@@ -209,11 +241,23 @@ mod platform {
         }
     }
 
-    fn load_icon() -> Option<Icon> {
-        let bytes = include_bytes!("../assets/icon.png");
+    /// 32px 画布在 200% 缩放下正好对应系统托盘小图标，100%-150% 由系统高质量缩小。
+    const TRAY_ICON_SIZE: u32 = 32;
+
+    fn tray_icon_rgba(bytes: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
         let rgba = image::load_from_memory(bytes).ok()?.to_rgba8();
-        let (width, height) = (rgba.width(), rgba.height());
-        Icon::from_rgba(rgba.into_raw(), width, height).ok()
+        let resized = image::imageops::resize(
+            &rgba,
+            TRAY_ICON_SIZE,
+            TRAY_ICON_SIZE,
+            image::imageops::FilterType::Lanczos3,
+        );
+        Some((resized.into_raw(), TRAY_ICON_SIZE, TRAY_ICON_SIZE))
+    }
+
+    fn load_icon() -> Option<Icon> {
+        let (rgba, width, height) = tray_icon_rgba(include_bytes!("../assets/icon.png"))?;
+        Icon::from_rgba(rgba, width, height).ok()
     }
 
     #[cfg(test)]
@@ -231,6 +275,14 @@ mod platform {
                 button_state,
                 activation_token: None,
             }
+        }
+
+        #[test]
+        fn resizes_tray_icon_to_notification_area_canvas() {
+            let (rgba, width, height) =
+                tray_icon_rgba(include_bytes!("../assets/icon.png")).unwrap();
+            assert_eq!((width, height), (32, 32));
+            assert_eq!(rgba.len(), 32 * 32 * 4);
         }
 
         #[test]
@@ -281,12 +333,12 @@ mod tests {
         let mut state = TrayState::new();
         assert!(!state.is_hidden());
         assert_eq!(
-            state.resolve_event(TrayEvent::Menu(TrayAction::ToggleWindow)),
+            state.resolve_event(TrayEvent::Menu(TrayAction::ToggleWindow), false),
             Some(TrayIntent::HideWindow)
         );
         assert!(state.is_hidden());
         assert_eq!(
-            state.resolve_event(TrayEvent::Menu(TrayAction::ToggleWindow)),
+            state.resolve_event(TrayEvent::Menu(TrayAction::ToggleWindow), false),
             Some(TrayIntent::ShowWindow)
         );
         assert!(!state.is_hidden());
@@ -297,22 +349,28 @@ mod tests {
         let mut state = TrayState::new();
         let start = Instant::now();
         assert_eq!(
-            state.resolve_event(TrayEvent::LeftClick(start)),
+            state.resolve_event(TrayEvent::LeftClick(start), false),
             Some(TrayIntent::HideWindow)
         );
         // 双击产生的第二次 LeftClick / DoubleClick 落在去重窗口内。
         assert_eq!(
-            state.resolve_event(TrayEvent::LeftClick(start + Duration::from_millis(120))),
+            state.resolve_event(
+                TrayEvent::LeftClick(start + Duration::from_millis(120)),
+                false
+            ),
             None
         );
         assert_eq!(
-            state.resolve_event(TrayEvent::LeftClick(start + Duration::from_millis(200))),
+            state.resolve_event(
+                TrayEvent::LeftClick(start + Duration::from_millis(200)),
+                false
+            ),
             None
         );
         assert!(state.is_hidden());
         // 超过去重窗口后的单击恢复切换。
         assert_eq!(
-            state.resolve_event(TrayEvent::LeftClick(start + LEFT_CLICK_DEBOUNCE)),
+            state.resolve_event(TrayEvent::LeftClick(start + LEFT_CLICK_DEBOUNCE), false),
             Some(TrayIntent::ShowWindow)
         );
         assert!(!state.is_hidden());
@@ -325,15 +383,46 @@ mod tests {
         assert!(state.is_hidden());
 
         assert_eq!(
-            state.resolve_event(TrayEvent::Menu(TrayAction::OpenDownloads)),
+            state.resolve_event(TrayEvent::Menu(TrayAction::OpenDownloads), false),
             Some(TrayIntent::OpenDownloads)
         );
         assert_eq!(
-            state.resolve_event(TrayEvent::Menu(TrayAction::Quit)),
+            state.resolve_event(TrayEvent::Menu(TrayAction::Quit), false),
             Some(TrayIntent::Quit)
         );
         assert!(state.quitting);
         assert_eq!(state.on_close_request(), CloseIntent::Exit);
+    }
+
+    #[test]
+    fn toggle_label_tracks_window_state() {
+        assert_eq!(toggle_label(false), "隐藏主窗口");
+        assert_eq!(toggle_label(true), "显示主窗口");
+    }
+
+    #[test]
+    fn minimized_window_is_restored_instead_of_hidden() {
+        let mut state = TrayState::new();
+        assert_eq!(
+            state.resolve_event(TrayEvent::LeftClick(Instant::now()), true),
+            Some(TrayIntent::ShowWindow)
+        );
+        assert!(!state.is_hidden());
+        // 恢复后再点一次才是隐藏。
+        assert_eq!(
+            state.resolve_event(
+                TrayEvent::LeftClick(Instant::now() + LEFT_CLICK_DEBOUNCE),
+                false
+            ),
+            Some(TrayIntent::HideWindow)
+        );
+        assert!(state.is_hidden());
+        // 隐藏状态下即使系统报告 minimized=true 也应执行显示。
+        assert_eq!(
+            state.resolve_event(TrayEvent::Menu(TrayAction::ToggleWindow), true),
+            Some(TrayIntent::ShowWindow)
+        );
+        assert!(!state.is_hidden());
     }
 
     #[test]
@@ -345,7 +434,7 @@ mod tests {
         state.note_window_shown();
         assert!(!state.is_hidden());
         assert_eq!(
-            state.resolve_event(TrayEvent::LeftClick(Instant::now())),
+            state.resolve_event(TrayEvent::LeftClick(Instant::now()), false),
             Some(TrayIntent::HideWindow)
         );
     }

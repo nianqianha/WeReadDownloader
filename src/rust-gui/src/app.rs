@@ -1089,13 +1089,14 @@ impl App {
         if self.tray.is_none() {
             return;
         }
+        let minimized = ctx.input(|input| input.viewport().minimized == Some(true));
         let events = self
             .tray
             .as_ref()
             .map(|tray| tray.drain())
             .unwrap_or_default();
         for event in events {
-            let Some(intent) = self.tray_state.resolve_event(event) else {
+            let Some(intent) = self.tray_state.resolve_event(event, minimized) else {
                 continue;
             };
             match intent {
@@ -1120,6 +1121,9 @@ impl App {
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+        if let Some(tray) = &self.tray {
+            tray.set_hidden(self.tray_state.is_hidden());
         }
     }
 }
