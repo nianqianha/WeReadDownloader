@@ -211,7 +211,7 @@ impl App {
             let result = artifact.as_ref().map(|_| note).map_err(Clone::clone);
             match self.queue.finish(result) {
                 Next::Paused => self.set_status(format!(
-                    "队列已暂停，剩余 {} 本，已有 {} 本未完成。",
+                    "队列已暂停，待下载 {} 本，已失败 {} 本。",
                     self.queue.pending.len(),
                     self.queue.failed()
                 )),

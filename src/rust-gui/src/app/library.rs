@@ -70,19 +70,31 @@ impl App {
 
     pub(super) fn shelf_page(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
         self.exports_header(ui);
+        // Keep the first two local actions visible at the minimum window height.
+        let shelf_height = if !self.exports.rows.is_empty() {
+            let notice = if self.exports.rows.iter().any(ExportRow::reclaimable) {
+                72.0
+            } else {
+                0.0
+            };
+            let rows = self.exports.rows.len().min(2) as f32;
+            (ui.available_height() - 176.0 - 46.0 * rows - notice).clamp(100.0, 202.0)
+        } else {
+            202.0
+        };
         egui::ScrollArea::vertical()
             .id_salt("shelf-page-scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 card_frame().show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    self.online_shelf(ui, ctx);
+                    self.online_shelf(ui, ctx, shelf_height);
                     self.local_exports(ui, ctx);
                 });
             });
     }
 
-    fn online_shelf(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    fn online_shelf(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, height: f32) {
         ui.horizontal(|ui| {
             ui.label(RichText::new("微信书架").color(INK).size(13.0).strong());
             ui.add_space(10.0);
@@ -147,7 +159,7 @@ impl App {
                 ui.spacing_mut().item_spacing.y = 4.0;
                 egui::ScrollArea::vertical()
                     .id_salt("shelf-list-scroll")
-                    .max_height(202.0)
+                    .max_height(height)
                     .auto_shrink([false, false])
                     .show_rows(ui, 58.0, self.shelf_rows.len(), |ui, range| {
                         for index in range {
@@ -629,7 +641,7 @@ impl App {
                         );
                     }
                     let mut note = "仅统计可识别的导出与断点，混放文件的目录不计入可回收空间。".to_string();
-                    if reclaim_mb > 200.0 {
+                    if reclaim_mb > 0.0 {
                         note.push_str(&format!(
                             "\n\n在「我的书架」清理断点可回收约 {}。",
                             format_storage(reclaim_mb)
