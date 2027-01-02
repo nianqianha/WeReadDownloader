@@ -22,6 +22,7 @@ def check(component: str) -> None:
         subprocess.run(["cargo", *args], cwd=app, env={**env, **extra}, check=True)
 
     cargo("fmt", "--all", "--check")
+    cargo("fmt", "--manifest-path", "../rust-layout/Cargo.toml", "--check")
     lint = ("--all-targets", "--", "-D", "warnings")
     cargo("clippy", "--locked", *lint)
 

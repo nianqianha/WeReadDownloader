@@ -30,7 +30,7 @@ pub struct Release {
 }
 
 fn normalize(tag: &str) -> Option<(u64, u64, u64)> {
-    let re = Regex::new(r"v?(\d+)\.(\d+)\.(\d+)").unwrap();
+    let re = Regex::new(r"^v?(\d+)\.(\d+)\.(\d+)$").unwrap();
     let cap = re.captures(tag)?;
     Some((
         cap[1].parse().ok()?,
@@ -73,6 +73,9 @@ pub fn is_trusted_setup_url(url: &str) -> bool {
     };
     if u.scheme() != "https"
         || u.host_str() != Some("github.com")
+        || !u.username().is_empty()
+        || u.password().is_some()
+        || u.port_or_known_default() != Some(443)
         || u.query().is_some()
         || u.fragment().is_some()
     {
@@ -80,7 +83,32 @@ pub fn is_trusted_setup_url(url: &str) -> bool {
     }
     let prefix = format!("/{REPO_OWNER}/{REPO_NAME}/releases/download/");
     let suffix = format!("/{SETUP_ASSET_NAME}");
-    u.path().starts_with(&prefix) && u.path().ends_with(&suffix)
+    let Some(rest) = u.path().strip_prefix(&prefix) else {
+        return false;
+    };
+    let Some(tag) = rest.strip_suffix(&suffix) else {
+        return false;
+    };
+    !tag.is_empty() && !tag.contains('/') && normalize(tag).is_some()
+}
+
+fn is_allowed_setup_redirect(url: &str) -> bool {
+    let Ok(u) = url::Url::parse(url) else {
+        return false;
+    };
+    if u.scheme() != "https"
+        || !u.username().is_empty()
+        || u.password().is_some()
+        || u.port_or_known_default() != Some(443)
+    {
+        return false;
+    }
+    matches!(
+        u.host_str(),
+        Some("github.com")
+            | Some("objects.githubusercontent.com")
+            | Some("release-assets.githubusercontent.com")
+    )
 }
 
 fn parse_sha256_digest(raw: &str) -> Option<String> {
@@ -261,11 +289,19 @@ pub fn download_setup<F: FnMut(u64, u64)>(
     let c = Client::builder()
         .timeout(Duration::from_secs_f64(timeout))
         .connect_timeout(Duration::from_secs_f64(timeout))
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 8 || !is_allowed_setup_redirect(attempt.url().as_str()) {
+                attempt.stop()
+            } else {
+                attempt.follow()
+            }
+        }))
         .default_headers(headers)
         .build()
         .ok()?;
     let mut resp = c.get(url).send().ok()?;
-    if !resp.status().is_success() {
+    if !resp.status().is_success() || !is_allowed_setup_redirect(resp.url().as_str()) {
         return None;
     }
     let total = resp
@@ -432,7 +468,12 @@ pub fn apply_update(setup_path: &Path, expected_sha256: &str) -> bool {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
     let setup = wide(&setup_path.to_string_lossy());
-    let params = wide("/SILENT");
+    let per_user = !is_installed_under_program_files(&std::env::current_exe().unwrap_or_default());
+    let params = wide(if per_user {
+        "/SILENT /CURRENTUSER"
+    } else {
+        "/SILENT"
+    });
     let dir = setup_path
         .parent()
         .map(|p| wide(&p.to_string_lossy()))
@@ -529,6 +570,30 @@ mod tests {
         assert!(parse_release(&no_digest).is_none());
         assert!(!is_trusted_setup_url("https://example.test/setup.exe"));
         assert!(is_trusted_setup_url(&setup_url_for("v1.2.3")));
+    }
+
+    #[test]
+    fn setup_url_and_version_validation_rejects_ambiguous_forms() {
+        assert!(!is_newer("1.0.12", "v1.0.12-beta"));
+        assert!(!is_newer("1.0.12", "v1.0.12.4"));
+        let valid = setup_url_for("v1.0.13");
+        assert!(is_trusted_setup_url(&valid));
+        assert!(!is_trusted_setup_url(
+            "https://evil@github.com/nianqianha/WeReadDownloader/releases/download/v1.0.13/WeReadDownloader-Setup.exe"
+        ));
+        assert!(!is_trusted_setup_url(
+            "https://github.com:8443/nianqianha/WeReadDownloader/releases/download/v1.0.13/WeReadDownloader-Setup.exe"
+        ));
+        assert!(!is_trusted_setup_url(
+            "https://github.com/nianqianha/WeReadDownloader/releases/download/not-a-tag/WeReadDownloader-Setup.exe"
+        ));
+        assert!(is_allowed_setup_redirect(
+            "https://release-assets.githubusercontent.com/github-production-release-asset/x"
+        ));
+        assert!(!is_allowed_setup_redirect(
+            "http://release-assets.githubusercontent.com/x"
+        ));
+        assert!(!is_allowed_setup_redirect("https://evil.example/x"));
     }
 
     #[test]

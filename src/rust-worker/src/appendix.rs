@@ -90,7 +90,10 @@ pub use weread_export_layout::html_unescape;
 
 /// Python html.unescape subset: numeric references + the common named refs.
 fn xml_safe_char(c: char) -> bool {
-    c == '\t' || c == '\n' || c == '\r' || (c >= ' ' && c != '\u{7f}')
+    c == '\t'
+        || c == '\n'
+        || c == '\r'
+        || (c >= ' ' && c != '\u{7f}' && c != '\u{fffe}' && c != '\u{ffff}')
 }
 
 fn safe_id_fragment(value: &str) -> String {
@@ -108,9 +111,9 @@ fn safe_id_fragment(value: &str) -> String {
 fn valid_epub_filename(name: &str) -> bool {
     !name.is_empty()
         && !name.contains("..")
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        && !name.chars().any(|c| {
+            c.is_control() || matches!(c, '/' | '\u{5c}' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+        })
 }
 
 pub fn str_of(v: &Value) -> String {
@@ -303,7 +306,9 @@ pub fn thought_link_class_re() -> Regex {
     Regex::new(r#"\bclass="[^"]*\bwr-thought-link\b[^"]*""#).unwrap()
 }
 pub fn thought_href_re() -> Regex {
-    Regex::new(r##"\bhref="#wrthought-\d+-(\d+)-(\d+-\d+)""##).unwrap()
+    // Greedy prefix keeps hyphenated/non-numeric book IDs working; chapter UID
+    // and range are matched against the current chapter when rewriting.
+    Regex::new(r##"\bhref="#wrthought-.+-([^-"]+)-(\d+-\d+)""##).unwrap()
 }
 pub fn underline_span_re() -> Regex {
     Regex::new(r#"(?s)<span class="wr-underline">(.*?)</span>"#).unwrap()
@@ -369,11 +374,15 @@ pub fn rewrite_badges(
 ) -> (String, HashSet<String>, Vec<String>) {
     let anchor = anchor_re();
     let class_re = thought_link_class_re();
-    let href_re = thought_href_re();
+    let expected_uid = safe_id_fragment(chapter_uid);
+    let href_re = Regex::new(&format!(
+        r##"\bhref="#wrthought-.+-{}-(\d+-\d+)""##,
+        regex::escape(&expected_uid)
+    ))
+    .unwrap();
     let count_re = thought_count_re();
     let ul_re = underline_span_re();
     let tag = tag_re();
-    let expected_uid = safe_id_fragment(chapter_uid);
     let thoughts_file = xml_escape_attr(thoughts_file);
     let mut placed: HashSet<String> = HashSet::new();
     let source_id = Regex::new(r#"\s+id="(wrthought-[^"]+)""#).unwrap();
@@ -395,15 +404,9 @@ pub fn rewrite_badges(
             Some(c) => c,
             None => continue,
         };
-        let uid = caps[1].to_string();
-        let range_key = caps[2].to_string();
+        let range_key = caps[1].to_string();
         out.push_str(&xhtml[last..m.start()]);
         last = m.end();
-        let safe_uid = safe_id_fragment(&uid);
-        if safe_uid != expected_uid {
-            out.push_str(full);
-            continue;
-        }
         let idx = known.iter().position(|e| e.range_key == range_key);
         let idx = match idx {
             Some(i) => i,
@@ -434,7 +437,7 @@ pub fn rewrite_badges(
         let n = known[idx].items.len().max(1);
         let badge = format!(
             "<span class=\"wr-fn-ref\"><a epub:type=\"noteref\" role=\"doc-noteref\" href=\"{}#wrfn-{}-{}\" id=\"wrbadge-{}-{}\">[{}]</a></span>",
-            thoughts_file, safe_uid, range_key, safe_uid, range_key, n);
+            thoughts_file, expected_uid, range_key, expected_uid, range_key, n);
         out.push_str(&badge);
     }
     out.push_str(&xhtml[last..]);
@@ -1508,11 +1511,22 @@ pub fn write_repacked_epub(
         zw.write_all(data)?;
     }
 
-    let canonical_bytes: HashMap<Vec<u8>, Vec<u8>> = canonical
-        .iter()
-        .map(|(k, v)| (k.as_bytes().to_vec(), v.as_bytes().to_vec()))
-        .collect();
-    let dedupe_re = BytesRegex::new(r#"\.\./images/([^"' >]+)"#)?;
+    // Attribute values in normalized chapter bodies escape & as &amp; and
+    // non-ASCII characters as &#xHEX;. Index both the raw and the escaped
+    // spelling of every duplicate name so both forms rewrite correctly.
+    let mut canonical_bytes: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
+    for (name, owner) in &canonical {
+        canonical_bytes.insert(name.as_bytes().to_vec(), owner.as_bytes().to_vec());
+        canonical_bytes.insert(
+            crate::images::encode_attr_value(name).into_bytes(),
+            crate::images::encode_attr_value(owner).into_bytes(),
+        );
+        canonical_bytes.insert(
+            crate::images::encode_attr_value(owner).into_bytes(),
+            crate::images::encode_attr_value(owner).into_bytes(),
+        );
+    }
+    let dedupe_re = BytesRegex::new(r#"(?i)(?:src|href)=["']\.\./images/([^"']+)["']"#)?;
     let appendix_bodies = appendix.map(|(_, m)| m);
     let mut translated_paragraphs = 0usize;
     let mut chapters_with_translation = 0usize;
@@ -1538,14 +1552,19 @@ pub fn write_repacked_epub(
         } else {
             dedupe_re
                 .replace_all(&body_after_translation, |caps: &regex::bytes::Captures| {
-                    let name = caps[1].to_vec();
-                    match canonical_bytes.get(&name) {
+                    let whole = caps.get(0).unwrap().as_bytes();
+                    let name = caps.get(1).unwrap();
+                    match canonical_bytes.get(name.as_bytes()) {
                         Some(owner) => {
-                            let mut r = b"../images/".to_vec();
-                            r.extend_from_slice(owner);
-                            r
+                            let start = name.start() - caps.get(0).unwrap().start();
+                            let end = name.end() - caps.get(0).unwrap().start();
+                            let mut out = Vec::with_capacity(whole.len() + owner.len());
+                            out.extend_from_slice(&whole[..start]);
+                            out.extend_from_slice(owner);
+                            out.extend_from_slice(&whole[end..]);
+                            out
                         }
-                        None => caps[0].to_vec(),
+                        None => whole.to_vec(),
                     }
                 })
                 .into_owned()

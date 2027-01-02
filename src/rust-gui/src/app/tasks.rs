@@ -120,7 +120,6 @@ impl App {
         }
         if let Some(meta) = self.jobs.get(&job) {
             let status = format!("正在下载《{}》…", meta.title);
-            self.add_raw(format!("[START] {} ({})", meta.title, meta.book_id));
             self.set_status(status);
         }
         self.backend.spawn_job(job, command);
@@ -206,9 +205,7 @@ impl App {
             }
             self.append_run_log(0, &line);
             self.history.invalidate();
-            if !note.is_empty() {
-                self.add_raw(format!("[OMISSIONS] {} | {}", meta.title, note));
-            }
+            if !note.is_empty() {}
         }
         if self.queue.running() {
             let result = artifact.as_ref().map(|_| note).map_err(Clone::clone);
@@ -421,9 +418,6 @@ impl App {
                 self.shelf_loading = false;
                 self.shelf_loaded = ok && meta.shelf.is_some();
                 if let Some(rows) = meta.shelf.filter(|_| ok) {
-                    for row in &rows {
-                        self.request_cover(row);
-                    }
                     self.shelf_rows = rows;
                     if !self.files_busy() {
                         self.set_status(format!("书架已加载，共 {} 本。", self.shelf_rows.len()));

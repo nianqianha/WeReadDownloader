@@ -1,8 +1,8 @@
 use super::*;
 
 impl App {
-    fn login_button_label(&self) -> String {
-        if self.creds_ok {
+    pub(super) fn login_button_label(&self) -> String {
+        if self.creds_ok && self.auth_ok {
             let name = self.account_name.trim();
             if name.is_empty() {
                 return "已登录".to_string();
@@ -12,6 +12,15 @@ impl App {
                 out.push('…');
             }
             return out;
+        }
+        if self.creds_ok {
+            if self.auth_text == "检查中…" {
+                return "检查登录中…".to_string();
+            }
+            if self.auth_text == "尚未检查" || self.auth_text.is_empty() {
+                return "账号 / 切换账号".to_string();
+            }
+            return "需重新登录".to_string();
         }
         "登录 / 切换账号".to_string()
     }
@@ -212,6 +221,7 @@ impl App {
         let rows: Vec<BookRow> = self.results[start..end].to_vec();
         ui.spacing_mut().item_spacing.y = 1.0;
         for row in rows {
+            self.request_cover(&row);
             let selected = self
                 .selection
                 .book
@@ -377,6 +387,7 @@ impl App {
         let mut id = String::new();
         let mut intro = "选书后可先检查第一章，也可以直接下载。".to_string();
         if let Some(sel) = self.selection.book.clone() {
+            self.request_cover(&sel);
             cover = self.covers.get(&sel.book_id).cloned();
             if let Some(info) = &self.selection.details {
                 title = info
@@ -603,12 +614,15 @@ impl App {
         {
             self.translation_mode = tr;
         }
-        let mut underline = self.underline_marks;
+        let pure_text = self.annotation_mode == "纯正文";
+        let mut underline = self.underline_marks && !pure_text;
         if ui
-            .add_enabled(
-                self.annotation_mode != "纯正文",
-                egui::Checkbox::new(&mut underline, "划线"),
-            )
+            .add_enabled(!pure_text, egui::Checkbox::new(&mut underline, "划线"))
+            .on_hover_text(if pure_text {
+                "纯正文不含注释、想法与划线"
+            } else {
+                "取消后正文不再画划线，注释和想法仍会收集"
+            })
             .changed()
             && self.save_pref("underline_marks", Value::Bool(underline))
         {

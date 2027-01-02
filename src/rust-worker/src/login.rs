@@ -267,6 +267,13 @@ fn complete_login(
     Ok((cookies, api_key, account))
 }
 
+struct QrCleanup(PathBuf);
+impl Drop for QrCleanup {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 pub fn run_login() -> i32 {
     let base = web_base();
     let mut http = match HttpClient::new(&base, BTreeMap::new()) {
@@ -339,6 +346,7 @@ pub fn run_login() -> i32 {
             return 1;
         }
     };
+    let _qr_cleanup = QrCleanup(qr_path.clone());
     emit(&format!("LOGIN_QR {}", qr_path.display()));
     let deadline = Instant::now() + Duration::from_secs_f64(LOGIN_SESSION_TIMEOUT);
     let mut otp = String::new();

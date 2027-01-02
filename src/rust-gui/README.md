@@ -8,7 +8,7 @@ WeReadDownloader 的 Rust 桌面界面（`WeReadDesktop.exe`，eframe/egui）。
 - 本地成品扫描、删除/删想法；
 - 运行记录、技术日志、存储占用统计；
 - 设置（标注/译文/打开目录/更新检查）与 `ui-prefs.json` 兼容；
-- 应用内更新（GitHub Releases 三源回退，下载 Setup.exe）。
+- 应用内更新（GitHub Releases API 检查并校验 Setup.exe 摘要）。
 
 ## 构建与测试
 
