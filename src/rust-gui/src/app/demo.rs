@@ -163,6 +163,8 @@ impl App {
             #[cfg(windows)]
             tray: None,
             #[cfg(windows)]
+            tray_retry_at: None,
+            #[cfg(windows)]
             tray_state: crate::windows_tray::TrayState::new(),
         }
     }

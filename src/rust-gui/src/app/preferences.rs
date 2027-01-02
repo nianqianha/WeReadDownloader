@@ -127,7 +127,7 @@ impl App {
                             let mut close_to_tray = self.close_to_tray;
                             if ui
                                 .checkbox(&mut close_to_tray, "关闭窗口时最小化到托盘")
-                                .on_hover_text("取消勾选后，点窗口关闭按钮将直接退出程序")
+                                .on_hover_text("勾选时窗口隐藏到托盘，下载队列在后台继续运行；取消勾选后，关闭窗口会直接退出程序")
                                 .changed()
                                 && self.save_pref("close_to_tray", Value::Bool(close_to_tray))
                             {

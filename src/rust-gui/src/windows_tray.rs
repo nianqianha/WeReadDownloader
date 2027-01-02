@@ -13,9 +13,21 @@ pub(crate) const MENU_ID_TOGGLE: &str = "weread-tray-toggle";
 pub(crate) const MENU_ID_OPEN_DOWNLOADS: &str = "weread-tray-open-downloads";
 pub(crate) const MENU_ID_QUIT: &str = "weread-tray-quit";
 
-/// Windows 双击托盘图标会连续送出两次左键 Click(Up)（启用双击样式时还夹一次 DoubleClick）。
-/// 在这个窗口内只接受一次左键切换，避免双击把窗口先隐藏再显示。
-pub(crate) const LEFT_CLICK_DEBOUNCE: Duration = Duration::from_millis(500);
+/// 读取系统双击时间间隔并留出余量，避免慢速双击先隐藏再显示。非 Windows 或读取失败时用默认值。
+pub(crate) fn left_click_debounce() -> Duration {
+    #[cfg(windows)]
+    {
+        #[link(name = "user32")]
+        extern "system" {
+            fn GetDoubleClickTime() -> u32;
+        }
+        let ms = unsafe { GetDoubleClickTime() };
+        if ms > 0 {
+            return Duration::from_millis(u64::from(ms) + 100);
+        }
+    }
+    Duration::from_millis(600)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TrayAction {
@@ -46,12 +58,17 @@ pub(crate) enum CloseIntent {
     Exit,
 }
 
-pub(crate) fn toggle_label(hidden: bool) -> &'static str {
-    if hidden {
+pub(crate) fn toggle_label(show_window: bool) -> &'static str {
+    if show_window {
         "显示主窗口"
     } else {
         "隐藏主窗口"
     }
+}
+
+/// 窗口隐藏到托盘或最小化到任务栏时，托盘菜单都应提供“显示主窗口”。
+pub(crate) fn toggle_label_for(hidden: bool, minimized: bool) -> &'static str {
+    toggle_label(hidden || minimized)
 }
 
 pub(crate) fn menu_action(id: &str) -> Option<TrayAction> {
@@ -64,16 +81,28 @@ pub(crate) fn menu_action(id: &str) -> Option<TrayAction> {
 }
 
 /// 主窗口的隐藏/退出状态。只有隐藏到托盘时才置 `hidden`；任务栏最小化不算隐藏。
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct TrayState {
     hidden: bool,
     quitting: bool,
     last_left_toggle: Option<Instant>,
+    debounce: Duration,
+}
+
+impl Default for TrayState {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl TrayState {
     pub(crate) fn new() -> Self {
-        Self::default()
+        Self {
+            hidden: false,
+            quitting: false,
+            last_left_toggle: None,
+            debounce: left_click_debounce(),
+        }
     }
 
     pub(crate) fn is_hidden(&self) -> bool {
@@ -111,7 +140,7 @@ impl TrayState {
             TrayEvent::LeftClick(at) => {
                 if self
                     .last_left_toggle
-                    .is_some_and(|last| at.saturating_duration_since(last) < LEFT_CLICK_DEBOUNCE)
+                    .is_some_and(|last| at.saturating_duration_since(last) < self.debounce)
                 {
                     return None;
                 }
@@ -152,17 +181,33 @@ mod platform {
         Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
     };
 
+    /// 固定 GUID 让 Windows 在升级后保留用户对该托盘图标的显示/隐藏偏好。
+    const TRAY_ICON_GUID: u128 = 0x5765_5265_6164_446f_776e_6c6f_6164_6572;
+
+    /// 提权进程默认会被 UIPI 拦截来自 explorer 的托盘回调消息；放行 tray-icon 使用的回调。
+    fn allow_tray_callback_messages() {
+        #[link(name = "user32")]
+        extern "system" {
+            fn ChangeWindowMessageFilter(message: u32, flag: u32) -> i32;
+        }
+        const WM_USER_TRAYICON: u32 = 6002;
+        const MSGFLT_ALLOW: u32 = 1;
+        // 失败（例如旧系统或安全策略）时保持系统默认行为，不影响其他功能。
+        let _ = unsafe { ChangeWindowMessageFilter(WM_USER_TRAYICON, MSGFLT_ALLOW) };
+    }
+
     /// 持有托盘图标本体；最后一个句柄 drop 时 tray-icon 会移除图标并销毁其隐藏窗口。
     pub(crate) struct WindowsTray {
         _icon: TrayIcon,
         rx: Receiver<TrayEvent>,
         toggle: MenuItem,
-        menu_hidden: std::cell::Cell<bool>,
+        menu_label: std::cell::Cell<&'static str>,
     }
 
     impl WindowsTray {
         /// 创建通知区域图标。必须在主线程、winit 事件循环启动之后调用。
         pub(crate) fn new(ctx: &eframe::egui::Context) -> Option<Self> {
+            allow_tray_callback_messages();
             let icon = load_icon()?;
             let toggle = MenuItem::with_id(MENU_ID_TOGGLE, toggle_label(false), true, None);
             let open_downloads =
@@ -171,6 +216,7 @@ mod platform {
             let quit = MenuItem::with_id(MENU_ID_QUIT, "退出 WeReadDownloader", true, None);
             let menu = Menu::with_items(&[&toggle, &open_downloads, &separator, &quit]).ok()?;
             let tray = TrayIconBuilder::new()
+                .with_guid(TRAY_ICON_GUID)
                 .with_tooltip(TOOLTIP)
                 .with_icon(icon)
                 .with_menu(Box::new(menu))
@@ -185,7 +231,7 @@ mod platform {
                 _icon: tray,
                 rx,
                 toggle,
-                menu_hidden: std::cell::Cell::new(false),
+                menu_label: std::cell::Cell::new(toggle_label(false)),
             })
         }
 
@@ -195,9 +241,10 @@ mod platform {
         }
 
         /// 按窗口状态更新菜单项文字（仅状态变化时调用系统 API）。
-        pub(crate) fn set_hidden(&self, hidden: bool) {
-            if self.menu_hidden.replace(hidden) != hidden {
-                self.toggle.set_text(toggle_label(hidden));
+        pub(crate) fn set_window_state(&self, hidden: bool, minimized: bool) {
+            let label = toggle_label_for(hidden, minimized);
+            if self.menu_label.replace(label) != label {
+                self.toggle.set_text(label);
             }
         }
     }
@@ -241,22 +288,31 @@ mod platform {
         }
     }
 
-    /// 32px 画布在 200% 缩放下正好对应系统托盘小图标，100%-150% 由系统高质量缩小。
+    /// 默认画布对应 200% 缩放；运行时优先按系统小图标尺寸重采样，避免 100%-150% 下二次缩放发虚。
     const TRAY_ICON_SIZE: u32 = 32;
 
-    fn tray_icon_rgba(bytes: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
+    fn system_tray_icon_size() -> u32 {
+        #[link(name = "user32")]
+        extern "system" {
+            fn GetSystemMetrics(index: i32) -> i32;
+        }
+        const SM_CXSMICON: i32 = 49;
+        match unsafe { GetSystemMetrics(SM_CXSMICON) } {
+            size if (16..=64).contains(&size) => size as u32,
+            _ => TRAY_ICON_SIZE,
+        }
+    }
+
+    fn tray_icon_rgba(bytes: &[u8], target: u32) -> Option<(Vec<u8>, u32, u32)> {
         let rgba = image::load_from_memory(bytes).ok()?.to_rgba8();
-        let resized = image::imageops::resize(
-            &rgba,
-            TRAY_ICON_SIZE,
-            TRAY_ICON_SIZE,
-            image::imageops::FilterType::Lanczos3,
-        );
-        Some((resized.into_raw(), TRAY_ICON_SIZE, TRAY_ICON_SIZE))
+        let resized =
+            image::imageops::resize(&rgba, target, target, image::imageops::FilterType::Lanczos3);
+        Some((resized.into_raw(), target, target))
     }
 
     fn load_icon() -> Option<Icon> {
-        let (rgba, width, height) = tray_icon_rgba(include_bytes!("../assets/icon.png"))?;
+        let size = system_tray_icon_size();
+        let (rgba, width, height) = tray_icon_rgba(include_bytes!("../assets/icon.png"), size)?;
         Icon::from_rgba(rgba, width, height).ok()
     }
 
@@ -279,10 +335,13 @@ mod platform {
 
         #[test]
         fn resizes_tray_icon_to_notification_area_canvas() {
-            let (rgba, width, height) =
-                tray_icon_rgba(include_bytes!("../assets/icon.png")).unwrap();
-            assert_eq!((width, height), (32, 32));
-            assert_eq!(rgba.len(), 32 * 32 * 4);
+            for size in [16, 24, 32] {
+                let (rgba, width, height) =
+                    tray_icon_rgba(include_bytes!("../assets/icon.png"), size).unwrap();
+                assert_eq!((width, height), (size, size));
+                assert_eq!(rgba.len() as u32, size * size * 4);
+            }
+            assert!((16..=64).contains(&system_tray_icon_size()));
         }
 
         #[test]
@@ -352,6 +411,8 @@ mod tests {
             state.resolve_event(TrayEvent::LeftClick(start), false),
             Some(TrayIntent::HideWindow)
         );
+        let debounce = state.debounce;
+        assert!(debounce > Duration::from_millis(200));
         // 双击产生的第二次 LeftClick / DoubleClick 落在去重窗口内。
         assert_eq!(
             state.resolve_event(
@@ -370,7 +431,7 @@ mod tests {
         assert!(state.is_hidden());
         // 超过去重窗口后的单击恢复切换。
         assert_eq!(
-            state.resolve_event(TrayEvent::LeftClick(start + LEFT_CLICK_DEBOUNCE), false),
+            state.resolve_event(TrayEvent::LeftClick(start + debounce), false),
             Some(TrayIntent::ShowWindow)
         );
         assert!(!state.is_hidden());
@@ -411,6 +472,10 @@ mod tests {
     fn toggle_label_tracks_window_state() {
         assert_eq!(toggle_label(false), "隐藏主窗口");
         assert_eq!(toggle_label(true), "显示主窗口");
+        // 最小化到任务栏时点击托盘应恢复窗口，菜单文案不能仍写“隐藏主窗口”。
+        assert_eq!(toggle_label_for(false, true), "显示主窗口");
+        assert_eq!(toggle_label_for(true, false), "显示主窗口");
+        assert_eq!(toggle_label_for(false, false), "隐藏主窗口");
     }
 
     #[test]
@@ -423,10 +488,7 @@ mod tests {
         assert!(!state.is_hidden());
         // 恢复后再点一次才是隐藏。
         assert_eq!(
-            state.resolve_event(
-                TrayEvent::LeftClick(Instant::now() + LEFT_CLICK_DEBOUNCE),
-                false
-            ),
+            state.resolve_event(TrayEvent::LeftClick(Instant::now() + state.debounce), false),
             Some(TrayIntent::HideWindow)
         );
         assert!(state.is_hidden());
