@@ -152,3 +152,91 @@ jobs:
       - run: python src/tools/verify_bundle.py --binary-only native
       - run: python src/tools/verify_no_credentials.py native
       - run: python src/tools/verify_native.py native
+
+  macos-rust:
+    name: rust checks (macOS)
+    runs-on: macos-latest
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/registry/cache
+          key: cargo-${{ runner.os }}-${{ hashFiles('src/rust-gui/Cargo.lock', 'src/rust-worker/Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: 确认 Cargo 版本
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(cargo +stable --version | awk '{print $2}')"
+          echo "Cargo $version"
+          IFS=. read -r major minor _ <<< "$version"
+          if (( major < 1 || (major == 1 && minor < 97) )); then
+            echo "Cargo 1.97+ is required, got $version" >&2
+            exit 1
+          fi
+      - name: 检查 GUI、Worker 与共享布局库
+        shell: bash
+        run: |
+          set -euo pipefail
+          python src/tools/check_rust.py gui
+          python src/tools/check_rust.py worker
+          cargo test --manifest-path src/rust-layout/Cargo.toml
+      - name: macOS 打包脚本单元测试
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check -q pytest
+          python -m pytest -q tests/test_macos_packaging.py
+
+  macos-bundle:
+    name: macOS bundle smoke
+    runs-on: macos-latest
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/registry/cache
+          key: cargo-${{ runner.os }}-${{ hashFiles('src/rust-gui/Cargo.lock', 'src/rust-worker/Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: 合成插件夹具、打包并校验 bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          plugin_dir="$RUNNER_TEMP/weread-macos-plugin/weread.koplugin"
+          rm -rf "$plugin_dir"
+          mkdir -p "$plugin_dir/weread/lib"
+          for module in crypto reader_state protocol annotation_source content annotations; do
+            printf 'return {}\n' > "$plugin_dir/weread/lib/$module.lua"
+          done
+          export WEREAD_PLUGIN_DIR="$plugin_dir"
+          python src/tools/sync_version.py --check
+          python src/tools/package_macos.py
+          version="$(python -c 'import sys; sys.path.insert(0, "src/tools"); from sync_version import read_app_version; print(read_app_version())')"
+          app="release-macos/WeReadDownloader.app"
+          test "$("$app/Contents/MacOS/WeReadDesktop" --version)" = "WeReadDesktop@${version};"
+          test "$("$app/Contents/MacOS/WeReadWorker" --version)" = "WeReadWorker@${version};"
+          python src/tools/verify_macos.py "$app"

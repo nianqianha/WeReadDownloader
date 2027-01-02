@@ -107,7 +107,14 @@ impl App {
                     ui.horizontal_wrapped(|ui| {
                         let mut open_done = self.open_when_done;
                         if ui
-                            .checkbox(&mut open_done, "下载完成后在资源管理器中定位 EPUB")
+                            .checkbox(
+                                &mut open_done,
+                                if cfg!(target_os = "macos") {
+                                    "下载完成后在访达中定位 EPUB"
+                                } else {
+                                    "下载完成后在资源管理器中定位 EPUB"
+                                },
+                            )
                             .on_hover_text("队列全部结束后只定位一次")
                             .changed()
                             && self.save_pref("open_output_when_done", Value::Bool(open_done))

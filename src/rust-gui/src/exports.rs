@@ -81,11 +81,11 @@ pub(crate) fn export_book_id(name: &str) -> String {
 }
 
 fn plain_dir(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|m| plain(&m) && m.is_dir())
+    layout::plain_dir_path(path)
 }
 
 fn plain_root(path: &Path) -> bool {
-    std::path::absolute(path).is_ok_and(|absolute| absolute.ancestors().all(plain_dir))
+    std::path::absolute(path).is_ok_and(|absolute| absolute.ancestors().all(layout::plain_dir_path))
 }
 
 pub(crate) fn contained_export_path(path: &Path, root: &Path) -> Option<PathBuf> {

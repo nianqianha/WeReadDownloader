@@ -1,4 +1,4 @@
-"""Sync APP_VERSION to Inno Setup and both Cargo manifests and lockfiles.
+"""Sync APP_VERSION to Inno Setup, macOS Info.plist and both Cargo manifests and lockfiles.
 
 Run with --check to report drift without modifying any files.
 """
@@ -12,12 +12,17 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 VERSION_FILE = ROOT / "src" / "weread" / "version.py"
 ISS_FILE = ROOT / "packaging" / "installer" / "WeReadDesktop.iss"
+PLIST_FILE = ROOT / "packaging" / "macos" / "Info.plist"
 CARGO_FILE = ROOT / "src" / "rust-worker" / "Cargo.toml"
 GUI_CARGO_FILE = ROOT / "src" / "rust-gui" / "Cargo.toml"
 
 _VERSION_RE = re.compile(r'''(?m)^APP_VERSION[ \t]*=[ \t]*(["'])(\d+\.\d+\.\d+)\1[ \t]*(?:#.*)?\r?$''')
 _ISS_DEFINE_RE = re.compile(r'(?m)^([ \t]*#define[ \t]+MyAppVersion[ \t]+)"[^"\r\n]*"')
 _CARGO_VERSION_RE = re.compile(r'(?m)^([ \t]*version[ \t]*=[ \t]*)"[^"\r\n]*"')
+_PLIST_VERSION_RE = re.compile(
+    r'(<key>[ \t]*(CFBundleShortVersionString|CFBundleVersion)[ \t]*</key>\s*<string>)([^<\r\n]*)(</string>)'
+)
+_PLIST_VERSION_KEYS = ("CFBundleShortVersionString", "CFBundleVersion")
 _SECTION = re.compile(r'(?m)^[ \t]*(\[[^\r\n#]*?\])[ \t]*(?:#.*)?\r?$')
 
 
@@ -45,6 +50,15 @@ def _root_package(text: str, package: str, locked: bool) -> tuple[int, int]:
     return matches[0]
 
 
+def _update_plist_versions(text: str, version: str) -> str:
+    matches = list(_PLIST_VERSION_RE.finditer(text))
+    if sorted(m.group(2) for m in matches) != sorted(_PLIST_VERSION_KEYS):
+        raise ValueError(
+            f"expected one {' and one '.join(_PLIST_VERSION_KEYS)} field"
+        )
+    return _PLIST_VERSION_RE.sub(lambda m: m.group(1) + version + m.group(4), text)
+
+
 def sync(check: bool = False) -> int:
     changes = {}
     path = VERSION_FILE
@@ -53,18 +67,22 @@ def sync(check: bool = False) -> int:
         targets = [(ISS_FILE, None)]
         for manifest, package in ((CARGO_FILE, "weread-worker"), (GUI_CARGO_FILE, "weread-desktop")):
             targets.extend([(manifest, package), (manifest.with_suffix(".lock"), package)])
+        targets.append((PLIST_FILE, None))
         for path, package in targets:
             text = path.read_bytes().decode("utf-8")
-            start, end = 0, len(text)
-            pattern = _ISS_DEFINE_RE
-            if package:
-                start, end = _root_package(text, package, path.suffix == ".lock")
-                pattern = _CARGO_VERSION_RE
-            matches = list(pattern.finditer(text, start, end))
-            if len(matches) != 1:
-                raise ValueError("expected one version field")
-            m = matches[0]
-            updated = text[:m.end(1)] + f'"{version}"' + text[m.end():]
+            if path == PLIST_FILE:
+                updated = _update_plist_versions(text, version)
+            else:
+                start, end = 0, len(text)
+                pattern = _ISS_DEFINE_RE
+                if package:
+                    start, end = _root_package(text, package, path.suffix == ".lock")
+                    pattern = _CARGO_VERSION_RE
+                matches = list(pattern.finditer(text, start, end))
+                if len(matches) != 1:
+                    raise ValueError("expected one version field")
+                m = matches[0]
+                updated = text[:m.end(1)] + f'"{version}"' + text[m.end():]
             if updated != text:
                 changes[path] = updated
         for path, updated in changes.items():

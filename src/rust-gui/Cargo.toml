@@ -26,6 +26,13 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 [target.'cfg(windows)'.dependencies]
 tray-icon = { version = "0.29", default-features = false }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3.7"
+tray-icon = { version = "0.29", default-features = false }
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSData", "NSString"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSAppearance", "NSImage"] }
+
 [profile.release]
 opt-level = "s"
 lto = "thin"

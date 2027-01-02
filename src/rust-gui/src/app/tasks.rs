@@ -93,7 +93,7 @@ impl App {
         .ok_or("书籍 ID 无效，无法开始下载。")?;
         let command = self
             .job_command(&args)
-            .ok_or("下载组件未找到：WeReadWorker.exe")?;
+            .ok_or_else(|| format!("下载组件未找到：{}", crate::core::WORKER_NAME))?;
         self.progress = 0.0;
         self.retry_book = None;
         let job = self.alloc_job(JobAction::Export, &book.book_id, &book.title);
