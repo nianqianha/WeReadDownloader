@@ -315,6 +315,67 @@ ISCC.exe packaging\installer\WeReadDesktop.iss
 
 产物为 `release-installer\WeReadDownloader-Setup.exe`。CI 的原生组件检查不包含完整安装包。交付前还需在隔离环境中测试安装、升级、桌面操作与卸载。
 
+### macOS 开发与运行
+
+macOS 版本先支持 Apple Silicon（arm64），Intel 与 universal2 构建在后续版本处理。需要 macOS 12 或以上、Xcode Command Line Tools（提供 clang 及 `sips`、`iconutil`、`codesign`、`hdiutil`、`ditto`）、Rust stable（Cargo 1.97 或以上，含 rustfmt 与 Clippy）和 Python 3.9 或以上；不需要 Inno Setup、Visual Studio 或 PowerShell。首次使用先安装 Xcode Command Line Tools：
+
+```bash
+xcode-select --install
+```
+
+在仓库根目录运行下面的命令。外部 Lua 插件不随仓库分发，开发与打包前需要手动准备已核对来源、版本和分发许可的 `weread.koplugin` 目录，并用 `WEREAD_PLUGIN_DIR` 指定。调试时可用 `WEREAD_PRIVATE` 指向独立的测试目录，避免读写日常数据。
+
+```bash
+export WEREAD_PLUGIN_DIR=/path/to/weread.koplugin
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements-dev.txt
+python src/tools/sync_version.py --check
+python src/tools/check_rust.py gui
+python src/tools/check_rust.py worker
+cargo test --manifest-path src/rust-layout/Cargo.toml
+```
+
+打包脚本调用 `cargo +stable build --release --locked` 构建 `WeReadDesktop` 与 `weread-worker`（应用内命名为 `WeReadWorker`），校验插件目录，用 `sips` 和 `iconutil` 生成浅色与深色图标，组装 `release-macos/WeReadDownloader.app`，执行 ad-hoc 签名 `codesign --force --deep --sign -` 并用 `codesign --verify --deep --strict` 验证，最后生成 DMG 与 ZIP 并打印 SHA-256。可用 `--skip-build` 复用已有 release 二进制，用 `--output-dir`、`--app-dir`、`--icons` 调整输出位置与图标源，用 `--gui-binary`、`--worker-binary` 在跳过构建时指定二进制。
+
+```bash
+python3 src/tools/package_macos.py
+python3 src/tools/verify_macos.py release-macos/WeReadDownloader.app
+open release-macos/WeReadDownloader.app
+```
+
+产物目录：
+
+```
+release-macos/
+├── WeReadDownloader.app/
+│   └── Contents/
+│       ├── Info.plist
+│       ├── MacOS/
+│       │   ├── WeReadDesktop
+│       │   └── WeReadWorker
+│       └── Resources/
+│           ├── AppIcon.icns
+│           ├── AppIcon-Dark.icns
+│           ├── LICENSE
+│           ├── THIRD_PARTY_LICENSES.txt
+│           └── kindle_data/03_插件源码与解压文件/weread.koplugin/
+├── WeReadDownloader-macOS-arm64.dmg
+└── WeReadDownloader-macOS-arm64.zip
+```
+
+`Info.plist` 的 `CFBundleShortVersionString` 与 `CFBundleVersion` 由 `src/tools/sync_version.py` 和 `APP_VERSION` 同步；`sync_version.py --check` 同时检查 Inno Setup、两个 Cargo 清单和锁文件以及该文件。Bundle ID 为 `com.nianqianha.weread-downloader`。
+
+`verify_macos.py` 离线检查 bundle 布局、Info.plist 版本与配置、二进制可执行权限、arm64 Mach-O 架构、插件与许可文件，并复用 `verify_no_credentials.py` 扫描凭据与敏感信息；在 macOS 上还会运行两个二进制的 `--version` 并核对版本。Worker 的导出离线校验与 Windows 一致：
+
+```bash
+release-macos/WeReadDownloader.app/Contents/MacOS/WeReadWorker --verify-exports /path/to/exports
+```
+
+签名采用 ad-hoc（`codesign --sign -`），未经 Apple Developer ID 签名和公证。首次打开时需要右键或按住 Control 点击应用，选择「打开」并在提示中确认；之后可正常启动。macOS 上的登录凭证由系统 Keychain 保存（Windows 使用 DPAPI），数据目录与路径处理由 macOS 平台实现负责。
+
+macOS 版本当前限制：仅提供 arm64 构建；仅 ad-hoc 签名且未公证；应用内不提供自动更新或打开发布页；外部 Lua 插件不进入仓库，需手动放置并在打包时设置 `WEREAD_PLUGIN_DIR`；DMG 只包含应用本体，不含安装向导。
+
 ---
 
 ## 许可证
