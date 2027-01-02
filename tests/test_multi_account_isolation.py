@@ -536,6 +536,20 @@ def test_installer_closes_the_running_apps() -> None:
     )
 
 
+def test_installer_relaunches_app_as_original_user() -> None:
+    """Program Files 下的“立即启动”不能以管理员身份运行托盘程序。"""
+    import re
+    from pathlib import Path
+
+    iss = Path(__file__).resolve().parents[1] / "packaging" / "installer" / "WeReadDesktop.iss"
+    text = iss.read_text(encoding="utf-8-sig")
+    match = re.search(r"(?ms)^\[Run\]\s*$(.*?)(?=^\[)", text)
+    assert match, "[Run] section is missing"
+    assert re.search(r"(?i)\brunasoriginaluser\b", match.group(1)), (
+        "postinstall launch must use runasoriginaluser so the tray app is not elevated"
+    )
+
+
 def test_installer_leaves_unknown_files_in_place() -> None:
     """Only recorded payload files may be overwritten or uninstalled.
 
