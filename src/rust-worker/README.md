@@ -31,6 +31,7 @@ cargo run --locked --manifest-path $manifest --bin weread-worker -- --help
 ## 与 GUI 的约定
 
 - `--serve` 预加载运行时并发送 `ready`。有效请求使用唯一 ID，依次产生 `begin`、业务输出、`done` 或 `error`，最后用 `end` 返回退出码。启动失败可返回 `fatal`。
+- `export` 请求可省略 `args.jobs`，填写时只接受 JSON 整数 `1`。其他值（包括字符串 `"1"`）在 `begin` 前返回 `error` 和退出码为 `2` 的 `end`。
 - `--login` 独立处理扫码和验证码。GUI 取消登录或切换账号后应忽略旧请求返回的事件。
 - `--probe-book` 成功时输出 `PROBE_OK;` 开头的行。手动检查到此结束。单书自动预检通过后才启动导出，队列直接逐本导出。`--jobs` 只接受 `1`。
 - 导出完成需要成功退出、有效的 `DONE` 路径以及匹配的本机 EPUB 和清单。`OMISSIONS` 描述缺图等情况。正文不完整时应保留断点。

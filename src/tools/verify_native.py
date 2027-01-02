@@ -1,5 +1,6 @@
-"""Smoke-test an adjacent Windows GUI / Worker build without credentials or plugins."""
+"""Smoke-test adjacent Windows GUI / Worker builds with synthetic, offline inputs."""
 import argparse
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -7,7 +8,7 @@ import tempfile
 import zipfile
 
 from sync_version import read_app_version
-from verify_bundle import GUI, WORKER, verify
+from verify_bundle import GUI, MODULES, WORKER, verify
 
 
 def sample(path: Path, broken: bool = False) -> None:
@@ -36,6 +37,47 @@ xmlns:epub="http://www.idpf.org/2007/ops"><head><title>目录</title></head>
 <head><title>第一章</title></head><body><h1 id="first">示例正文</h1></body></html>""")
 
 
+def check_service(worker: Path, tmp: Path, env: dict) -> None:
+    # --serve loads these modules at startup. Rejected requests must never
+    # enter the export path or need a real plugin, session or remote service.
+    plugin = tmp / "fixture"
+    lib = plugin / "weread" / "lib"
+    lib.mkdir(parents=True)
+    for module in MODULES:
+        (lib / f"{module}.lua").write_text("return {}\n", encoding="utf-8")
+    requests = [
+        {"id": 1, "cmd": "export", "args": {"bookId": "1001", "jobs": 2}},
+        {"id": 2, "cmd": "export", "args": {"bookId": "1002", "jobs": "2"}},
+        {"id": 3, "cmd": "quit"},
+    ]
+    result = subprocess.run(
+        [str(worker), "--serve"], cwd=tmp, env={**env, "WEREAD_PLUGIN_DIR": str(plugin)},
+        input="".join(json.dumps(request) + "\n" for request in requests),
+        capture_output=True, timeout=30, check=True, encoding="utf-8",
+    )
+    frames = [json.loads(line) for line in result.stdout.splitlines()]
+    # Python compares True, 1 and 1.0 as equal. The GUI requires JSON integers.
+    for frame in frames:
+        if not isinstance(frame, dict) or any(
+            type(frame[key]) is not int for key in ("id", "code") if key in frame
+        ):
+            raise RuntimeError("invalid --serve response or non-integer ID/exit code")
+    events = [(f.get("id"), f.get("event"), f.get("code")) for f in frames]
+    if events != [
+        (None, "ready", None),
+        (1, "error", None), (1, "end", 2),
+        (2, "error", None), (2, "end", 2),
+        (3, "end", 0),
+    ]:
+        raise RuntimeError(f"unexpected --serve response sequence: {events}")
+    for request, error in zip(requests, (frames[1], frames[3])):
+        message = error.get("message")
+        if (error.get("bookId") != request["args"]["bookId"]
+                or not isinstance(message, str) or "jobs" not in message):
+            raise RuntimeError("missing book ID or serial mode error in --serve response")
+    print("PASS --serve rejected invalid jobs and accepted quit")
+
+
 def check(root: Path) -> None:
     binaries = {}
     for name in (GUI, WORKER):
@@ -61,6 +103,7 @@ def check(root: Path) -> None:
             if run(name, "--version") != [f"{name}@{read_app_version()};"]:
                 raise RuntimeError(f"{name} --version did not report the expected version")
 
+        check_service(binaries[WORKER], tmp, env)
         for ok, fail in ((0, 0), (3, 0), (3, 1)):
             if ok == 3 and not fail:
                 for number in range(ok):

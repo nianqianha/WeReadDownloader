@@ -280,10 +280,8 @@ fn serve_command_argv(command: &str, cmd_args: &Value) -> Result<Vec<String>, St
             if book_id.is_empty() {
                 return Err("export requires bookId".into());
             }
-            if let Some(Value::Number(n)) = cmd_args.get("jobs") {
-                if n.as_i64() != Some(1) {
-                    return Err("export only supports serial mode (jobs=1)".into());
-                }
+            if cmd_args.get("jobs").is_some_and(|v| v.as_i64() != Some(1)) {
+                return Err("export only supports serial mode (jobs=1)".into());
             }
             let mut v = vec![book_id];
             let output = arg_str("output");
@@ -465,7 +463,25 @@ mod tests {
         for value in ["-1", "0", "2", "bad"] {
             assert!(parse_args(&["123".into(), "--jobs".into(), value.into()]).is_err());
         }
-        for value in [json!(-1), json!(0), json!(2), json!(1.5)] {
+        let default = serve_command_argv("export", &json!({"bookId":"123"})).unwrap();
+        assert_eq!(
+            default,
+            serve_command_argv("export", &json!({"bookId":"123","jobs":1})).unwrap()
+        );
+        for value in [
+            json!(-1),
+            json!(0),
+            json!(2),
+            json!(1.0),
+            json!(1.5),
+            json!("1"),
+            json!("2"),
+            json!(true),
+            json!(false),
+            json!(null),
+            json!([]),
+            json!({}),
+        ] {
             assert!(serve_command_argv("export", &json!({"bookId":"123","jobs":value})).is_err());
         }
     }
