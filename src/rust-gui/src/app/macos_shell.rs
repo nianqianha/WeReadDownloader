@@ -130,7 +130,6 @@ mod platform {
     use objc2::{ffi, sel, AllocAnyThread, MainThreadMarker};
     use objc2_app_kit::{NSApplication, NSImage};
     use objc2_foundation::{ns_string, NSArray, NSData, NSString};
-    use std::ffi::c_char;
     use std::sync::{Arc, Mutex, OnceLock};
     use std::time::{Duration, Instant};
     use tray_icon::menu::{Menu, MenuEvent, MenuEventHandler, MenuItem, PredefinedMenuItem};
