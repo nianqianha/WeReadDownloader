@@ -186,6 +186,8 @@ pub struct App {
     underline_marks: bool,
     open_when_done: bool,
     show_star_card: bool,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    close_to_tray: bool,
 
     raw_log: Vec<String>,
     run_log: Vec<String>,
@@ -261,6 +263,10 @@ impl App {
             .get("show_star_card")
             .and_then(|v| v.as_bool())
             .unwrap_or(true);
+        let close_to_tray = prefs
+            .get("close_to_tray")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
         let mut app = App {
             backend,
             rx,
@@ -292,6 +298,7 @@ impl App {
             underline_marks,
             open_when_done,
             show_star_card,
+            close_to_tray,
             raw_log: Vec::new(),
             run_log: Vec::new(),
             shelf_rows: Vec::new(),
@@ -1117,7 +1124,8 @@ impl App {
             }
         }
         if ctx.input(|input| input.viewport().close_requested())
-            && self.tray_state.on_close_request() == crate::windows_tray::CloseIntent::HideToTray
+            && self.tray_state.on_close_request(self.close_to_tray)
+                == crate::windows_tray::CloseIntent::HideToTray
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));

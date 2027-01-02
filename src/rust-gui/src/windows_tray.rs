@@ -90,9 +90,9 @@ impl TrayState {
         self.hidden = false;
     }
 
-    /// 标题栏关闭按钮：退出流程放行，否则隐藏到托盘。
-    pub(crate) fn on_close_request(&mut self) -> CloseIntent {
-        if self.quitting {
+    /// 标题栏关闭按钮：退出流程或用户选择直接关闭时放行，否则隐藏到托盘。
+    pub(crate) fn on_close_request(&mut self, close_to_tray: bool) -> CloseIntent {
+        if self.quitting || !close_to_tray {
             CloseIntent::Exit
         } else {
             self.hidden = true;
@@ -379,7 +379,7 @@ mod tests {
     #[test]
     fn close_hides_until_exit_is_requested() {
         let mut state = TrayState::new();
-        assert_eq!(state.on_close_request(), CloseIntent::HideToTray);
+        assert_eq!(state.on_close_request(true), CloseIntent::HideToTray);
         assert!(state.is_hidden());
 
         assert_eq!(
@@ -391,7 +391,20 @@ mod tests {
             Some(TrayIntent::Quit)
         );
         assert!(state.quitting);
-        assert_eq!(state.on_close_request(), CloseIntent::Exit);
+        assert_eq!(state.on_close_request(true), CloseIntent::Exit);
+    }
+
+    #[test]
+    fn close_button_exits_when_minimize_to_tray_is_disabled() {
+        let mut state = TrayState::new();
+        assert_eq!(state.on_close_request(false), CloseIntent::Exit);
+        assert!(!state.is_hidden());
+        // 托盘菜单退出仍可退出，且不影响左键切换显示/隐藏。
+        assert_eq!(
+            state.resolve_event(TrayEvent::Menu(TrayAction::Quit), false),
+            Some(TrayIntent::Quit)
+        );
+        assert!(state.quitting);
     }
 
     #[test]
@@ -428,7 +441,7 @@ mod tests {
     #[test]
     fn note_window_shown_resyncs_hidden_state() {
         let mut state = TrayState::new();
-        state.on_close_request();
+        state.on_close_request(true);
         assert!(state.is_hidden());
         // 第二实例通过 ShowWindow 恢复窗口后，托盘左键应当直接隐藏而不是再次显示。
         state.note_window_shown();

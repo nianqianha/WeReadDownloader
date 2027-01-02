@@ -127,6 +127,7 @@ impl App {
             underline_marks: true,
             open_when_done: false,
             show_star_card: true,
+            close_to_tray: true,
             raw_log: Vec::new(),
             run_log: Vec::new(),
             shelf_rows: books.clone(),
