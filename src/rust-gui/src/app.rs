@@ -1247,7 +1247,11 @@ impl App {
 impl eframe::App for App {
     /// eframe 在窗口可见时依次调用 `logic` 和 `ui`，隐藏或最小化时只调用 `logic`。
     /// 后台工作统一放在 `logic`，避免隐藏到托盘后下载队列和事件循环停摆。
-    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+    fn logic(
+        &mut self,
+        ctx: &egui::Context,
+        #[cfg_attr(not(windows), allow(unused_variables))] frame: &mut eframe::Frame,
+    ) {
         #[cfg(target_os = "macos")]
         self.poll_macos_shell(ctx);
 
