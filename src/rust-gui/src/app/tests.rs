@@ -789,7 +789,7 @@ fn shelf_is_committed_only_on_success_and_late_account_events_are_ignored() {
     let initial = app.shelf_rows.len();
     app.start_shelf();
     let first = job_id(&app, JobAction::Shelf);
-    app.handle_line(first, "SHELF\t[]");
+    app.handle_line(first, "SHELF	[]");
     assert_eq!(app.shelf_rows.len(), initial);
     end(&mut app, &ctx, first, 2);
     assert!(!app.shelf_loaded);
@@ -797,7 +797,7 @@ fn shelf_is_committed_only_on_success_and_late_account_events_are_ignored() {
     assert!(render_app_frames(&mut app, &ctx).contains("刷新失败"));
     app.start_shelf();
     let next = job_id(&app, JobAction::Shelf);
-    app.handle_line(next, "SHELF\t[]");
+    app.handle_line(next, "SHELF	[]");
     end(&mut app, &ctx, next, 0);
     assert!(app.shelf_loaded && app.shelf_rows.is_empty());
     assert!(render_app_frames(&mut app, &ctx).contains("暂无书籍"));
@@ -825,4 +825,76 @@ fn unfinished_search_keeps_partial_results_and_retry() {
     assert_eq!(app.results.len(), 1);
     let text = render_app_frames(&mut app, &ctx);
     assert!(text.contains("前一条有效结果") && text.contains("重新搜索"));
+}
+
+#[test]
+fn cover_cache_eviction_releases_requested_marker() {
+    let mut covers: HashMap<String, ()> = HashMap::new();
+    let mut requested: HashSet<String> = HashSet::new();
+    let mut order: VecDeque<String> = VecDeque::new();
+    for i in 0..MAX_COVER_CACHE + 2 {
+        let id = format!("book-{i}");
+        requested.insert(id.clone());
+        order.push_back(id.clone());
+        covers.insert(id, ());
+        evict_cover_entries(
+            &mut covers,
+            &mut requested,
+            &mut order,
+            MAX_COVER_CACHE,
+            &format!("book-{i}"),
+        );
+    }
+    assert_eq!(covers.len(), MAX_COVER_CACHE);
+    assert!(!covers.contains_key("book-0"));
+    assert!(!requested.contains("book-0"));
+    assert!(!requested.contains("book-1"));
+    assert!(requested.contains("book-2"));
+    assert!(requested.contains(&format!("book-{}", MAX_COVER_CACHE + 1)));
+}
+
+#[test]
+fn bulk_protocol_lines_are_not_logged_or_added_to_run_log() {
+    assert!(is_bulk_protocol_line(JobAction::Shelf, "SHELF\t[]"));
+    assert!(is_bulk_protocol_line(JobAction::Search, "123\t书名\t作者"));
+    assert!(is_bulk_protocol_line(JobAction::BookInfo, "BOOK_INFO\t{}"));
+    assert!(!is_bulk_protocol_line(JobAction::Shelf, "FAILED x"));
+    assert!(plain_run_line("123\t书名\t作者").is_empty());
+}
+
+#[test]
+fn notice_theme_keeps_success_with_omissions_positive_and_errors_red() {
+    let omissions = "插图 1 张未能取回（无法取回）";
+    assert_eq!(notice_theme("下载成功（附说明）", omissions).0, ACCENT);
+    assert_eq!(notice_theme("队列下载完成（附说明）", omissions).0, ACCENT);
+    assert_eq!(
+        notice_theme("设置未保存", "设置未保存，已保留原值。x").0,
+        RED
+    );
+    assert_eq!(notice_theme("清理未完成", "x").0, RED);
+}
+
+#[test]
+fn login_button_label_follows_auth_status_not_only_saved_credentials() {
+    let ctx = egui::Context::default();
+    let mut app = App::demo_app(&ctx, Page::Workshop);
+    assert_eq!(app.login_button_label(), "示例账号");
+    app.auth_ok = false;
+    app.auth_text = "需要登录".into();
+    assert_eq!(app.login_button_label(), "需重新登录");
+    app.auth_text = "检查中…".into();
+    assert_eq!(app.login_button_label(), "检查登录中…");
+    app.creds_ok = false;
+    assert_eq!(app.login_button_label(), "登录 / 切换账号");
+}
+
+#[test]
+fn account_invalidation_clears_queue_and_cover_cache() {
+    let ctx = egui::Context::default();
+    let mut app = App::demo_app(&ctx, Page::Workshop);
+    assert!(!app.queue.pending.is_empty());
+    app.cover_requested.insert("x".into());
+    app.invalidate_account_view();
+    assert!(app.queue.pending.is_empty());
+    assert!(app.cover_requested.is_empty());
 }

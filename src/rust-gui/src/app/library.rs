@@ -151,8 +151,9 @@ impl App {
                     .auto_shrink([false, false])
                     .show_rows(ui, 58.0, self.shelf_rows.len(), |ui, range| {
                         for index in range {
-                            let row = &self.shelf_rows[index];
-                            let (selected, download) = self.shelf_row(ui, row);
+                            let row = self.shelf_rows[index].clone();
+                            self.request_cover(&row);
+                            let (selected, download) = self.shelf_row(ui, &row);
                             if selected || download {
                                 let book = row.clone();
                                 self.select_book(book.clone());
@@ -180,6 +181,17 @@ impl App {
         if resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
+        if resp.has_focus() {
+            painter.rect_stroke(
+                rect,
+                4.0,
+                Stroke::new(1.5, ACCENT),
+                egui::StrokeKind::Inside,
+            );
+        }
+        resp.widget_info(|| {
+            egui::WidgetInfo::selected(egui::Role::Button, true, false, row.title.clone())
+        });
         let inner = rect.shrink2(Vec2::new(10.0, 5.0));
         let cover = self.covers.get(&row.book_id);
         let mut download_clicked = false;

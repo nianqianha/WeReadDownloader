@@ -20,10 +20,12 @@ impl App {
         self.login_otp_needed = false;
         match ev {
             LoginEvent::Qr(path) => {
-                match contained_qr_path(&path)
-                    .and_then(|p| fs::read(&p).ok())
-                    .and_then(|b| decode_image_limited(&b, 1024, 16 * 1024 * 1024))
-                {
+                let image_bytes = contained_qr_path(&path).and_then(|p| {
+                    let bytes = fs::read(&p).ok();
+                    let _ = fs::remove_file(&p);
+                    bytes
+                });
+                match image_bytes.and_then(|b| decode_image_limited(&b, 1024, 16 * 1024 * 1024)) {
                     Some(img) => {
                         let rgba = img.to_rgba8();
                         let color = egui::ColorImage::from_rgba_unmultiplied(

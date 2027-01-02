@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -120,6 +120,8 @@ pub struct Backend {
     service_tx: Sender<ServiceRequest>,
     waker: Waker,
     kills: Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>>,
+    shutdown: Arc<AtomicBool>,
+    service_pid: Arc<Mutex<Option<u32>>>,
 }
 
 pub fn create_backend(waker: Waker) -> (Backend, std::sync::mpsc::Receiver<Event>) {
@@ -128,7 +130,13 @@ pub fn create_backend(waker: Waker) -> (Backend, std::sync::mpsc::Receiver<Event
     let tx_thread = tx.clone();
     let waker_thread = waker.clone();
     let kills: Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>> = Arc::new(Mutex::new(HashMap::new()));
-    thread::spawn(move || service_loop(service_rx, tx_thread, waker_thread));
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let service_pid = Arc::new(Mutex::new(None));
+    let loop_shutdown = shutdown.clone();
+    let loop_pid = service_pid.clone();
+    thread::spawn(move || {
+        service_loop(service_rx, tx_thread, waker_thread, loop_shutdown, loop_pid)
+    });
     (
         Backend {
             dry: false,
@@ -136,6 +144,8 @@ pub fn create_backend(waker: Waker) -> (Backend, std::sync::mpsc::Receiver<Event
             service_tx,
             waker,
             kills,
+            shutdown,
+            service_pid,
         },
         rx,
     )
@@ -151,6 +161,8 @@ pub fn dry_backend() -> Backend {
         service_tx,
         waker: Arc::new(|| {}),
         kills: Arc::new(Mutex::new(HashMap::new())),
+        shutdown: Arc::new(AtomicBool::new(false)),
+        service_pid: Arc::new(Mutex::new(None)),
     }
 }
 
@@ -217,6 +229,24 @@ impl Backend {
         });
     }
 
+    /// Stop all child workers before the GUI exits so none keeps writing files
+    /// or holding export locks after the window is gone.
+    pub fn shutdown(&self) {
+        if self.dry {
+            return;
+        }
+        self.shutdown.store(true, Ordering::SeqCst);
+        if let Ok(map) = self.kills.lock() {
+            for flag in map.values() {
+                flag.store(true, Ordering::SeqCst);
+            }
+        }
+        let pid = self.service_pid.lock().ok().and_then(|guard| *guard);
+        if let Some(pid) = pid {
+            terminate_process(pid);
+        }
+    }
+
     pub fn kill_job(&self, job: u64) {
         if let Ok(map) = self.kills.lock() {
             if let Some(flag) = map.get(&job) {
@@ -226,62 +256,14 @@ impl Backend {
     }
 
     pub fn fetch_cover(&self, book_id: String, url: String) {
-        if self.dry {
+        if self.dry || url.trim().is_empty() || !is_allowed_cover_url(&url) {
             return;
         }
-
-        if url.trim().is_empty() {
-            return;
-        }
-        let tx = self.tx.clone();
-        let waker = self.waker.clone();
-        thread::spawn(move || {
-            let bytes = if !is_allowed_cover_url(&url) {
-                None
-            } else {
-                reqwest::blocking::Client::builder()
-                    .timeout(Duration::from_secs(12))
-                    .connect_timeout(Duration::from_secs(6))
-                    .redirect(reqwest::redirect::Policy::custom(|attempt| {
-                        if attempt.previous().len() >= 3
-                            || !is_allowed_cover_url(attempt.url().as_str())
-                        {
-                            attempt.stop()
-                        } else {
-                            attempt.follow()
-                        }
-                    }))
-                    .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36 Edg/135.0.0.0")
-                    .build()
-                    .ok()
-                    .and_then(|c| c.get(&url).send().ok())
-                    .and_then(|resp| {
-                        if !resp.status().is_success() {
-                            return None;
-                        }
-                        if !is_allowed_cover_url(resp.url().as_str()) {
-                            return None;
-                        }
-                        if resp
-                            .content_length()
-                            .map(|n| n > MAX_COVER_BYTES as u64)
-                            .unwrap_or(false)
-                        {
-                            return None;
-                        }
-                        let mut body = Vec::new();
-                        resp.take(MAX_COVER_BYTES as u64 + 1)
-                            .read_to_end(&mut body)
-                            .ok()?;
-                        if body.len() > MAX_COVER_BYTES {
-                            None
-                        } else {
-                            Some(body)
-                        }
-                    })
-            };
-            let _ = tx.send(Event::Cover { book_id, bytes });
-            waker();
+        let _ = cover_jobs().send(CoverJob {
+            book_id,
+            url,
+            tx: self.tx.clone(),
+            waker: self.waker.clone(),
         });
     }
 
@@ -448,6 +430,87 @@ impl Drop for LoginHandle {
     fn drop(&mut self) {
         self.cancel();
     }
+}
+
+struct CoverJob {
+    book_id: String,
+    url: String,
+    tx: Sender<Event>,
+    waker: Waker,
+}
+
+fn cover_client() -> Option<&'static reqwest::blocking::Client> {
+    static CLIENT: OnceLock<Option<reqwest::blocking::Client>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::blocking::Client::builder()
+                .timeout(Duration::from_secs(12))
+                .connect_timeout(Duration::from_secs(6))
+                .https_only(true)
+                .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                    if attempt.previous().len() >= 3
+                        || !is_allowed_cover_url(attempt.url().as_str())
+                    {
+                        attempt.stop()
+                    } else {
+                        attempt.follow()
+                    }
+                }))
+                .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36 Edg/135.0.0.0")
+                .build()
+                .ok()
+        })
+        .as_ref()
+}
+
+fn fetch_cover_bytes(url: &str) -> Option<Vec<u8>> {
+    let resp = cover_client()?.get(url).send().ok()?;
+    if !resp.status().is_success() || !is_allowed_cover_url(resp.url().as_str()) {
+        return None;
+    }
+    if resp
+        .content_length()
+        .map(|n| n > MAX_COVER_BYTES as u64)
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    let mut body = Vec::new();
+    resp.take(MAX_COVER_BYTES as u64 + 1)
+        .read_to_end(&mut body)
+        .ok()?;
+    if body.len() > MAX_COVER_BYTES {
+        None
+    } else {
+        Some(body)
+    }
+}
+
+fn cover_jobs() -> &'static Sender<CoverJob> {
+    static JOBS: OnceLock<Sender<CoverJob>> = OnceLock::new();
+    JOBS.get_or_init(|| {
+        let (tx, rx) = channel::<CoverJob>();
+        let rx = Arc::new(Mutex::new(rx));
+        for _ in 0..4 {
+            let rx = rx.clone();
+            thread::spawn(move || loop {
+                let job = {
+                    let guard = rx.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.recv()
+                };
+                let Ok(job) = job else {
+                    break;
+                };
+                let bytes = fetch_cover_bytes(&job.url);
+                let _ = job.tx.send(Event::Cover {
+                    book_id: job.book_id,
+                    bytes,
+                });
+                (job.waker)();
+            });
+        }
+        tx
+    })
 }
 
 fn spawn_login(worker_args: &[String], tx: Sender<Event>, waker: Waker) -> Option<LoginHandle> {
@@ -833,15 +896,56 @@ impl ServiceProcess {
     }
 }
 
-fn service_loop(rx: std::sync::mpsc::Receiver<ServiceRequest>, tx: Sender<Event>, waker: Waker) {
+#[cfg(windows)]
+fn terminate_process(pid: u32) {
+    use std::ffi::c_void;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        fn TerminateProcess(handle: *mut c_void, code: u32) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+    const PROCESS_TERMINATE: u32 = 0x0001;
+    unsafe {
+        let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
+        if !handle.is_null() {
+            TerminateProcess(handle, 1);
+            CloseHandle(handle);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn terminate_process(pid: u32) {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    unsafe {
+        kill(pid as i32, 9);
+    }
+}
+
+fn service_loop(
+    rx: std::sync::mpsc::Receiver<ServiceRequest>,
+    tx: Sender<Event>,
+    waker: Waker,
+    shutdown: Arc<AtomicBool>,
+    service_pid: Arc<Mutex<Option<u32>>>,
+) {
     let mut process: Option<ServiceProcess> = None;
     loop {
+        if shutdown.load(Ordering::SeqCst) {
+            break;
+        }
         let request = if process.is_some() {
             rx.recv_timeout(Duration::from_millis(500))
         } else {
             rx.recv()
                 .map_err(|_| std::sync::mpsc::RecvTimeoutError::Disconnected)
         };
+        if shutdown.load(Ordering::SeqCst) {
+            break;
+        }
         // Unsolicited output (including a late duplicate end) belongs to no
         // request. Discard the process before sending it another command.
         if process.as_ref().is_some_and(|p| {
@@ -851,6 +955,9 @@ fn service_loop(rx: std::sync::mpsc::Receiver<ServiceRequest>, tx: Sender<Event>
             )
         }) {
             process = None;
+            if let Ok(mut guard) = service_pid.lock() {
+                *guard = None;
+            }
         }
         let req = match request {
             Ok(req) => req,
@@ -862,7 +969,12 @@ fn service_loop(rx: std::sync::mpsc::Receiver<ServiceRequest>, tx: Sender<Event>
                 .ok_or_else(|| "缺少下载组件 WeReadWorker.exe".to_string())
                 .and_then(|command| ServiceProcess::start(&command));
             match start {
-                Ok(p) => process = Some(p),
+                Ok(p) => {
+                    if let Ok(mut guard) = service_pid.lock() {
+                        *guard = Some(p.child.0.id());
+                    }
+                    process = Some(p);
+                }
                 Err(reason) => {
                     finish_job(
                         &tx,
@@ -884,6 +996,9 @@ fn service_loop(rx: std::sync::mpsc::Receiver<ServiceRequest>, tx: Sender<Event>
             Ok(code) => finish_job(&tx, &waker, req.id, code, response.failure),
             Err(reason) => {
                 process = None;
+                if let Ok(mut guard) = service_pid.lock() {
+                    *guard = None;
+                }
                 let failure = response
                     .failure
                     .unwrap_or_else(|| format!("WorkerProtocol {reason}"));
@@ -894,6 +1009,9 @@ fn service_loop(rx: std::sync::mpsc::Receiver<ServiceRequest>, tx: Sender<Event>
     if let Some(mut p) = process {
         let _ = p.requests.try_send(json!({"cmd":"quit"}).to_string());
         p.child.wait_for_exit(Duration::from_millis(1500));
+    }
+    if let Ok(mut guard) = service_pid.lock() {
+        *guard = None;
     }
 }
 
