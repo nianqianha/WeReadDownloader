@@ -829,7 +829,7 @@ fn unfinished_search_keeps_partial_results_and_retry() {
     assert!(text.contains("前一条有效结果") && text.contains("重新搜索"));
 }
 
-// 窗口隐藏到托盘后 eframe 不再调用 paint/ui，只能靠 App::logic 里的 tick 推进事件。
+// 窗口隐藏到托盘或菜单栏后 eframe 不再调用 paint/ui，只能靠 App::logic 里的 tick 推进事件。
 #[test]
 fn background_tick_processes_worker_events_without_any_ui_frame() {
     let ctx = egui::Context::default();

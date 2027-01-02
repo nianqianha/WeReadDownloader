@@ -47,23 +47,26 @@ impl App {
                 self.focus_login_input = true;
             }
             LoginEvent::Ok(account) => {
-                // The worker writes the DPAPI-sealed session overlay. The base
-                // Lua file only carries the api_key; never write session cookies
-                // into that plaintext file.
-                let session = settings::load_saved_session();
-                let api_key = session
-                    .get("api_key")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
                 self.login_handle = None;
-                let saved = !api_key.is_empty()
-                    && settings::write_settings(&settings::settings_path(), &api_key).is_ok();
+                // macOS 钥匙串模式下登录子进程已保存完整凭据，GUI 不再直接读取钥匙串；
+                // 其他平台由 GUI 把 api_key 写入基础设置文件。
+                let saved = if settings::uses_keychain_bridge() {
+                    true
+                } else {
+                    let session = settings::load_saved_session();
+                    let api_key = session
+                        .get("api_key")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    !api_key.is_empty()
+                        && settings::write_settings(&settings::settings_path(), &api_key).is_ok()
+                };
                 self.refresh_credentials();
                 if !saved || !self.creds_ok {
                     self.creds_ok = false;
                     self.login_status =
-                        "本机未能保存或读取完整凭证。请检查文件权限再重新登录。".into();
+                        "本机未能保存或读取完整凭证。请检查系统钥匙串或文件权限后重试。".into();
                     return;
                 }
                 self.creds_api_input.clear();
@@ -115,7 +118,7 @@ impl App {
         self.login_status = "正在获取二维码…".into();
         let args = vec!["--login".to_string()];
         let Some(command) = self.job_command(&args) else {
-            self.login_status = "缺少下载组件 WeReadWorker.exe，无法登录。".into();
+            self.login_status = format!("缺少下载组件 {}，无法登录。", crate::core::WORKER_NAME);
             return;
         };
         match self.backend.start_login(&command) {
@@ -427,15 +430,28 @@ impl App {
             if removed {
                 if scope == "all" {
                     self.set_status("已清除本机凭证。可重新扫码或手动填写凭证。");
-                    self.persist_line(0, "[LOGOUT] session-cookies.json and weread-live-settings.lua removed by the user");
+                    if settings::uses_keychain_bridge() {
+                        self.persist_line(0, "[LOGOUT] macOS Keychain credentials and legacy files removed by the user");
+                    } else {
+                        self.persist_line(0, "[LOGOUT] session-cookies.json and weread-live-settings.lua removed by the user");
+                    }
                 } else {
                     self.set_status("已退出登录，保留了 API Key。下载前请重新登录。");
-                    self.persist_line(0, "[LOGOUT] session-cookies.json removed; api_key kept");
+                    if settings::uses_keychain_bridge() {
+                        self.persist_line(
+                            0,
+                            "[LOGOUT] macOS Keychain session cleared; api_key kept",
+                        );
+                    } else {
+                        self.persist_line(0, "[LOGOUT] session-cookies.json removed; api_key kept");
+                    }
                 }
             } else if scope == "session" {
-                self.set_status("没有可清除的登录会话，或清除失败；请检查文件权限后重试。");
+                self.set_status(
+                    "没有可清除的登录会话，或清除失败；请检查系统钥匙串或文件权限后重试。",
+                );
             } else {
-                self.set_status("没有可清除的本地凭证，或清除失败；请检查文件权限。");
+                self.set_status("没有可清除的本地凭证，或清除失败；请检查系统钥匙串或文件权限。");
             }
             self.modal = Modal::None;
         } else if !close {

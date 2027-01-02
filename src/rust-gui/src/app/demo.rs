@@ -166,6 +166,10 @@ impl App {
             tray_retry_at: None,
             #[cfg(windows)]
             tray_state: crate::windows_tray::TrayState::new(),
+            // 离屏截图/测试不创建真实的 NSStatusItem。
+            // 离屏截图/测试不创建真实的 NSStatusItem。
+            #[cfg(target_os = "macos")]
+            macos_shell: None,
         }
     }
 

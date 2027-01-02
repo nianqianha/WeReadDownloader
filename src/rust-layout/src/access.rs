@@ -4,7 +4,7 @@ use std::{fs, io, path::Path};
 
 pub fn plain_dir_exists(path: &Path) -> io::Result<bool> {
     match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_dir() && crate::plain(&meta) => Ok(true),
+        Ok(_) if crate::plain_dir_path(path) => Ok(true),
         Ok(_) => Err(io::Error::other(format!(
             "目录无效或经过文件系统链接：{}",
             path.display()

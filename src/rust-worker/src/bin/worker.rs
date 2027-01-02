@@ -434,6 +434,90 @@ fn print_help() {
     );
 }
 
+fn bridge_exit(value: Value) -> i32 {
+    let ok = value.get("ok").and_then(Value::as_bool).unwrap_or(false);
+    println!("{value}");
+    let _ = std::io::stdout().flush();
+    if ok {
+        0
+    } else {
+        1
+    }
+}
+
+fn bridge_error(message: impl Into<String>) -> Value {
+    json!({"ok": false, "error": message.into()})
+}
+
+fn read_stdin_json() -> Result<Value, String> {
+    use std::io::Read;
+    let mut raw = String::new();
+    std::io::stdin()
+        .read_to_string(&mut raw)
+        .map_err(|e| format!("读取输入失败：{e}"))?;
+    serde_json::from_str(&raw).map_err(|_| "输入不是有效 JSON".to_string())
+}
+
+fn input_string(input: &Value, key: &str) -> Result<String, String> {
+    input
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| format!("缺少 {key}"))
+}
+
+fn run_credential_status() -> i32 {
+    match creds::credential_status() {
+        Ok(st) => bridge_exit(json!({
+            "ok": true,
+            "has_api_key": st.has_api_key,
+            "has_session": st.has_session,
+            "creds_ok": st.creds_ok,
+            "account_name": st.account_name,
+        })),
+        Err(e) => bridge_exit(bridge_error(e)),
+    }
+}
+
+fn run_save_manual_credentials() -> i32 {
+    let result = read_stdin_json().and_then(|input| {
+        let api_key = input_string(&input, "api_key")?;
+        let skey = input_string(&input, "skey")?;
+        creds::save_manual_credentials(&api_key, &skey)
+    });
+    match result {
+        Ok(()) => bridge_exit(json!({"ok": true})),
+        Err(e) => bridge_exit(bridge_error(e)),
+    }
+}
+
+fn run_set_api_key() -> i32 {
+    let result = read_stdin_json().and_then(|input| {
+        let api_key = input_string(&input, "api_key")?;
+        creds::set_api_key(&api_key)
+    });
+    match result {
+        Ok(()) => bridge_exit(json!({"ok": true})),
+        Err(e) => bridge_exit(bridge_error(e)),
+    }
+}
+
+fn run_clear_session() -> i32 {
+    match creds::clear_session_preserving_api_key() {
+        Ok(removed) => bridge_exit(json!({"ok": true, "removed": removed})),
+        Err(e) => bridge_exit(bridge_error(e)),
+    }
+}
+
+fn run_clear_all_credentials() -> i32 {
+    match creds::clear_all_credentials() {
+        Ok(removed) => bridge_exit(json!({"ok": true, "removed": removed})),
+        Err(e) => bridge_exit(bridge_error(e)),
+    }
+}
+
 fn main() {
     if std::env::args_os().nth(1).is_some_and(|v| v == "--version") {
         println!(concat!("WeReadWorker@", env!("CARGO_PKG_VERSION"), ";"));
@@ -443,6 +527,19 @@ fn main() {
     if args.iter().skip(1).any(|a| a == "--help" || a == "-h") {
         print_help();
         std::process::exit(0);
+    }
+    for arg in args.iter().skip(1) {
+        let code = match arg.as_str() {
+            "--credential-status" => Some(run_credential_status()),
+            "--save-manual-credentials" => Some(run_save_manual_credentials()),
+            "--set-api-key" => Some(run_set_api_key()),
+            "--clear-session" => Some(run_clear_session()),
+            "--clear-all-credentials" => Some(run_clear_all_credentials()),
+            _ => None,
+        };
+        if let Some(code) = code {
+            std::process::exit(code);
+        }
     }
     if args.len() > 1 && args[1..].iter().any(|a| a == "--login") {
         std::process::exit(login::run_login());
