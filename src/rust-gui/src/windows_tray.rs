@@ -113,6 +113,10 @@ impl TrayState {
         self.quitting = true;
     }
 
+    pub(crate) fn is_quitting(&self) -> bool {
+        self.quitting
+    }
+
     /// 外部把窗口恢复可见（例如再次启动程序时单实例逻辑调用 ShowWindow）后同步状态，
     /// 避免下一次托盘左键先执行一次无意义的“显示”。
     pub(crate) fn note_window_shown(&mut self) {
@@ -122,6 +126,7 @@ impl TrayState {
     /// 标题栏关闭按钮：退出流程或用户选择直接关闭时放行，否则隐藏到托盘。
     pub(crate) fn on_close_request(&mut self, close_to_tray: bool) -> CloseIntent {
         if self.quitting || !close_to_tray {
+            self.request_exit();
             CloseIntent::Exit
         } else {
             self.hidden = true;
@@ -460,6 +465,7 @@ mod tests {
         let mut state = TrayState::new();
         assert_eq!(state.on_close_request(false), CloseIntent::Exit);
         assert!(!state.is_hidden());
+        assert!(state.is_quitting());
         // 托盘菜单退出仍可退出，且不影响左键切换显示/隐藏。
         assert_eq!(
             state.resolve_event(TrayEvent::Menu(TrayAction::Quit), false),

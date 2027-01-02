@@ -151,6 +151,13 @@ enum Modal {
     Update { release: updater::Release },
 }
 
+enum ExitWait {
+    Idle,
+    Workers(Instant),
+    SlowWorkers,
+    Events(Instant),
+}
+
 pub struct App {
     backend: Backend,
     rx: Receiver<Event>,
@@ -232,6 +239,7 @@ pub struct App {
     tray_retry_at: Option<Instant>,
     #[cfg(windows)]
     tray_state: crate::windows_tray::TrayState,
+    exit_wait: ExitWait,
 }
 
 impl App {
@@ -339,6 +347,7 @@ impl App {
             tray_retry_at: None,
             #[cfg(windows)]
             tray_state: crate::windows_tray::TrayState::new(),
+            exit_wait: ExitWait::Idle,
         };
         app.refresh_credentials();
         if app.creds_ok {
@@ -721,6 +730,20 @@ impl App {
     }
 
     fn handle_event(&mut self, ev: Event, ctx: &egui::Context) {
+        if self.exiting() {
+            // An update can request an exit halfway through a batch. Only the
+            // active export may finish. Skip per-line log writes and other jobs.
+            match ev {
+                Event::JobLine { job, line } if Some(job) == self.current_export_job => {
+                    self.handle_line(job, &line);
+                }
+                Event::JobEnd { job, code } if Some(job) == self.current_export_job => {
+                    self.handle_job_end(job, code, ctx);
+                }
+                _ => {}
+            }
+            return;
+        }
         match ev {
             Event::JobStarted { .. } => {}
             Event::JobLine { job, line } => {
@@ -985,12 +1008,70 @@ impl App {
     /// 无界面也能推进的后台工作：轮询本机扫描、下载事件和队列续跑。
     /// 窗口隐藏或最小化到托盘时 eframe 只调用 `logic`，必须在这里维持下载队列。
     fn tick(&mut self, ctx: &egui::Context) {
+        if self.exiting() {
+            self.finish_on_exit(ctx, self.backend.poll_shutdown());
+            return;
+        }
         self.exports.poll();
         self.try_start_export(ctx);
         self.history.poll();
         self.drain_events(ctx);
-        self.maybe_periodic_auth_check(ctx);
-        self.start_local_reads(ctx);
+        if !self.exiting() {
+            self.maybe_periodic_auth_check(ctx);
+            self.start_local_reads(ctx);
+        }
+    }
+
+    fn finish_on_exit(&mut self, ctx: &egui::Context, stopped: bool) {
+        let close_requested = ctx.input(|i| i.viewport().close_requested());
+        // A process can exit before its reader threads send the final lines.
+        // Keep pumping frames without blocking the UI or starting another job.
+        self.drain_events(ctx);
+        let mut ready = stopped;
+        let now = Instant::now();
+        if !stopped {
+            match self.exit_wait {
+                ExitWait::Idle => self.exit_wait = ExitWait::Workers(now + Duration::from_secs(3)),
+                ExitWait::Workers(deadline) if now >= deadline => {
+                    // A delayed shutdown must not leave an invisible, unresponsive tray icon.
+                    self.exit_wait = ExitWait::SlowWorkers;
+                    #[cfg(windows)]
+                    self.tray_state.note_window_shown();
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                }
+                _ => {}
+            }
+        } else if let Some(job) = self
+            .current_export_job
+            .filter(|_| self.pending_export.is_none())
+        {
+            match self.exit_wait {
+                ExitWait::Events(deadline) if now >= deadline => {
+                    // DONE without a matching exit code cannot prove success.
+                    self.handle_job_end(job, -1, ctx);
+                }
+                ExitWait::Events(_) => ready = false,
+                _ => {
+                    self.exit_wait = ExitWait::Events(now + Duration::from_secs(2));
+                    ready = false;
+                }
+            }
+        }
+        if !ready {
+            if close_requested {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            }
+            let delay = if matches!(self.exit_wait, ExitWait::SlowWorkers) {
+                250
+            } else {
+                30
+            };
+            ctx.request_repaint_after(Duration::from_millis(delay));
+        } else if !close_requested {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            ctx.request_repaint();
+        }
     }
 
     /// 渲染一帧界面。eframe 主程序与离屏截图工具共用这条路径，保证截图与正式界面一致。
@@ -1103,12 +1184,20 @@ impl App {
         self.show_modals(&ctx);
     }
 
+    fn exiting(&self) -> bool {
+        #[cfg(windows)]
+        return self.tray_state.is_quitting();
+        #[cfg(not(windows))]
+        false
+    }
+
     /// 用户主动退出（托盘菜单、安装更新）：先记录退出意图再关窗，避免被关闭到托盘的拦截吞掉。
     fn request_exit(&mut self, ctx: &egui::Context) {
         #[cfg(windows)]
         self.tray_state.request_exit();
+        #[cfg(not(windows))]
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-        // ViewportCommand::Close 只是把 Close 事件排进下一帧；窗口隐藏时也要再跑一帧 logic 才会真正退出。
+        // 隐藏时也要继续运行 logic，等尚在启动的 Worker 回收后再关窗。
         ctx.request_repaint();
     }
 
@@ -1129,10 +1218,6 @@ impl App {
     #[cfg(windows)]
     fn handle_tray(&mut self, ctx: &egui::Context) {
         self.ensure_tray(ctx);
-        if self.tray.is_none() {
-            // 托盘创建失败时保持普通关闭窗口行为（默认框架会直接退出），避免隐藏后无入口恢复。
-            return;
-        }
         let minimized = ctx.input(|input| input.viewport().minimized == Some(true));
         let events = self
             .tray
@@ -1140,6 +1225,9 @@ impl App {
             .map(|tray| tray.drain())
             .unwrap_or_default();
         for event in events {
+            if self.exiting() {
+                break;
+            }
             let Some(intent) = self.tray_state.resolve_event(event, minimized) else {
                 continue;
             };
@@ -1161,7 +1249,9 @@ impl App {
             }
         }
         if ctx.input(|input| input.viewport().close_requested())
-            && self.tray_state.on_close_request(self.close_to_tray)
+            && self
+                .tray_state
+                .on_close_request(self.close_to_tray && self.tray.is_some())
                 == crate::windows_tray::CloseIntent::HideToTray
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -1186,7 +1276,16 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.paint(ui);
+        if self.exiting() {
+            let message = if matches!(self.exit_wait, ExitWait::SlowWorkers) {
+                "仍在等待下载组件停止，确认停止后将自动退出。"
+            } else {
+                "正在退出…"
+            };
+            ui.centered_and_justified(|ui| ui.label(message));
+        } else {
+            self.paint(ui);
+        }
     }
 }
 
@@ -1681,10 +1780,4 @@ pub fn run() -> eframe::Result {
         options,
         Box::new(|cc| Ok(Box::new(App::new(cc)))),
     )
-}
-
-impl Drop for App {
-    fn drop(&mut self) {
-        self.backend.shutdown();
-    }
 }
