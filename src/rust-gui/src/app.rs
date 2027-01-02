@@ -1552,7 +1552,6 @@ pub fn reveal_in_explorer(file: Option<&Path>, fallback_dir: &Path) {
                     return;
                 }
             }
-            }
             if let Some(parent) = f.parent() {
                 if parent.is_dir() {
                     reveal_dir(parent);
