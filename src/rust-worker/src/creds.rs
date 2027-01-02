@@ -40,9 +40,28 @@ fn lua_str(v: Value) -> String {
     }
 }
 
-pub fn load_session_payload(path: Option<&Path>) -> Value {
-    let target = path.map(PathBuf::from).unwrap_or_else(cookie_state_path);
-    let blob = match fs::read(&target) {
+fn load_payload_from_store(store: &dyn keychain::KeychainStore) -> Value {
+    match store.load() {
+        Ok(Some(bytes)) => keychain::parse_session_payload(&bytes)
+            .map(Value::Object)
+            .unwrap_or_else(|| Value::Object(Map::new())),
+        _ => Value::Object(Map::new()),
+    }
+}
+
+fn save_payload_to_store(
+    store: &dyn keychain::KeychainStore,
+    payload: &Value,
+) -> Result<(), String> {
+    let raw = keychain::encode_payload_value(payload)
+        .map_err(|e| format!("Could not save session: {e}"))?;
+    store
+        .save(&raw)
+        .map_err(|e| format!("Could not save session: {e}"))
+}
+
+fn load_session_payload_file(target: &Path) -> Value {
+    let blob = match fs::read(target) {
         Ok(b) => b,
         Err(_) => return Value::Object(Map::new()),
     };
@@ -55,68 +74,27 @@ pub fn load_session_payload(path: Option<&Path>) -> Value {
         // Windows 上会话文件必须经过 DPAPI 封装；明文内容即使是合法 JSON 也不接受。
         return Value::Object(Map::new());
     } else {
-        // 非 Windows 没有 DPAPI，仅接受结构受约束的明文 JSON（见下方校验）。
+        // 非 Windows 的明文会话文件同样要经过结构校验（见 parse_session_payload）。
         blob
     };
-    let state: Value = match serde_json::from_slice(&plain) {
-        Ok(v) => v,
-        Err(_) => return Value::Object(Map::new()),
-    };
-    let obj = match state.as_object() {
-        Some(o) => o,
-        None => return Value::Object(Map::new()),
-    };
-    let cookies = match obj.get("cookies").and_then(|c| c.as_object()) {
-        Some(c) => {
-            let mut m = Map::new();
-            for (k, v) in c {
-                let Value::String(text) = v else {
-                    return Value::Object(Map::new());
-                };
-                m.insert(k.clone(), Value::String(text.clone()));
-            }
-            m
-        }
-        None => return Value::Object(Map::new()),
-    };
-    let mut out = Map::new();
-    out.insert("cookies".into(), Value::Object(cookies));
-    out.insert(
-        "api_key".into(),
-        Value::String(
-            obj.get("api_key")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-        ),
-    );
-    out.insert(
-        "wr_ticket".into(),
-        Value::String(
-            obj.get("wr_ticket")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-        ),
-    );
-    out.insert(
-        "wr_wrpa".into(),
-        Value::String(
-            obj.get("wr_wrpa")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-        ),
-    );
-    if let Some(acc) = obj.get("account") {
-        if acc.is_object() {
-            out.insert("account".into(), acc.clone());
-        }
+    match keychain::parse_session_payload(&plain) {
+        Some(payload) => Value::Object(payload),
+        None => Value::Object(Map::new()),
     }
-    Value::Object(out)
+}
+
+pub fn load_session_payload(path: Option<&Path>) -> Value {
+    if cfg!(target_os = "macos") && path.is_none() {
+        return load_payload_from_store(&keychain::SystemStore);
+    }
+    let target = path.map(PathBuf::from).unwrap_or_else(cookie_state_path);
+    load_session_payload_file(&target)
 }
 
 pub fn save_session_payload(payload: &Value, path: Option<&Path>) -> Result<(), String> {
+    if cfg!(target_os = "macos") && path.is_none() {
+        return save_payload_to_store(&keychain::SystemStore, payload);
+    }
     let target = path.map(PathBuf::from).unwrap_or_else(cookie_state_path);
     let raw = serde_json::to_vec_pretty(payload).map_err(|e| e.to_string())?;
     let stored = dpapi::seal(&raw)?;
@@ -129,6 +107,9 @@ pub fn save_session_payload(payload: &Value, path: Option<&Path>) -> Result<(), 
 #[path = "../../rust-shared/settings_literal.rs"]
 mod settings_literal;
 
+#[path = "../../rust-shared/keychain.rs"]
+mod keychain;
+
 pub use settings_literal::{parse_settings_literal, SettingValue};
 
 #[derive(Clone, Debug, Default)]
@@ -139,12 +120,51 @@ pub struct BaseSettings {
     pub wr_wrpa: String,
 }
 
-pub fn load_credentials() -> Result<Credentials, String> {
-    let settings = settings_path();
+struct LoadedCredentials {
+    credentials: Credentials,
+    account: Option<Value>,
+}
+
+fn credentials_usable(credentials: &Credentials) -> bool {
+    !credentials.api_key.is_empty()
+        && credentials
+            .cookies
+            .get("wr_skey")
+            .is_some_and(|skey| !skey.is_empty())
+}
+
+fn credentials_from_payload(payload: &Map<String, Value>) -> Credentials {
+    let mut cookies = BTreeMap::new();
+    if let Some(c) = payload.get("cookies").and_then(Value::as_object) {
+        for (key, value) in c {
+            if let Some(text) = value.as_str() {
+                cookies.insert(key.clone(), text.to_string());
+            }
+        }
+    }
+    let text = |key: &str| {
+        payload
+            .get(key)
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    };
+    Credentials {
+        api_key: text("api_key"),
+        cookies,
+        wr_ticket: text("wr_ticket"),
+        wr_wrpa: text("wr_wrpa"),
+    }
+}
+
+fn load_credentials_from_files(
+    settings: &Path,
+    session: &Path,
+) -> Result<LoadedCredentials, String> {
     if !settings.is_file() {
         return Err(format!("Credential file not found: {}", settings.display()));
     }
-    let raw = fs::read(&settings).map_err(|e| e.to_string())?;
+    let raw = fs::read(settings).map_err(|e| e.to_string())?;
     let needle = b"\nreturn {";
     let start = raw
         .windows(needle.len())
@@ -180,7 +200,8 @@ pub fn load_credentials() -> Result<Credentials, String> {
         }
     }
     // Overlay: session overlay owns refreshed cookies and tickets; api_key stays from base.
-    let stored = load_session_payload(None);
+    let stored = load_session_payload_file(session);
+    let mut account = None;
     if let Some(obj) = stored.as_object() {
         if let Some(c) = obj.get("cookies").and_then(|c| c.as_object()) {
             for (k, v) in c {
@@ -198,17 +219,81 @@ pub fn load_credentials() -> Result<Credentials, String> {
                 }
             }
         }
+        if let Some(acc) = obj.get("account").filter(|v| v.is_object()) {
+            account = Some(acc.clone());
+        }
     }
-    if result.api_key.is_empty()
-        || result
-            .cookies
-            .get("wr_skey")
-            .map(|s| s.is_empty())
-            .unwrap_or(true)
-    {
+    if !credentials_usable(&result) {
         return Err("Private credentials need an API key and WeRead session".to_string());
     }
-    Ok(result)
+    Ok(LoadedCredentials {
+        credentials: result,
+        account,
+    })
+}
+
+fn payload_from_credentials(loaded: &LoadedCredentials) -> Map<String, Value> {
+    let mut cookies = Map::new();
+    for (key, value) in &loaded.credentials.cookies {
+        cookies.insert(key.clone(), Value::String(value.clone()));
+    }
+    let mut payload = Map::new();
+    payload.insert("cookies".into(), Value::Object(cookies));
+    payload.insert(
+        "api_key".into(),
+        Value::String(loaded.credentials.api_key.clone()),
+    );
+    payload.insert(
+        "wr_ticket".into(),
+        Value::String(loaded.credentials.wr_ticket.clone()),
+    );
+    payload.insert(
+        "wr_wrpa".into(),
+        Value::String(loaded.credentials.wr_wrpa.clone()),
+    );
+    if let Some(account) = &loaded.account {
+        payload.insert("account".into(), account.clone());
+    }
+    payload
+}
+
+fn load_credentials_from_store(
+    store: &dyn keychain::KeychainStore,
+    settings: &Path,
+    session: &Path,
+) -> Result<Credentials, String> {
+    match store.load() {
+        Ok(Some(bytes)) => {
+            if let Some(payload) = keychain::parse_session_payload(&bytes) {
+                let credentials = credentials_from_payload(&payload);
+                if credentials_usable(&credentials) {
+                    return Ok(credentials);
+                }
+            }
+        }
+        Ok(None) => {}
+        Err(e) => return Err(format!("Could not read macOS Keychain: {e}")),
+    }
+    // Keychain 中没有可用凭据时尝试迁移旧明文文件；失败时不删除或改写旧文件。
+    let legacy = load_credentials_from_files(settings, session)?;
+    let payload = payload_from_credentials(&legacy);
+    let raw = keychain::encode_session_payload(&payload)
+        .map_err(|e| format!("Could not migrate credentials to macOS Keychain: {e}"))?;
+    store
+        .save(&raw)
+        .map_err(|e| format!("Could not migrate credentials to macOS Keychain: {e}"))?;
+    let _ = fs::remove_file(settings);
+    let _ = fs::remove_file(session);
+    Ok(legacy.credentials)
+}
+
+pub fn load_credentials() -> Result<Credentials, String> {
+    let settings = settings_path();
+    let session = cookie_state_path();
+    if cfg!(target_os = "macos") {
+        return load_credentials_from_store(&keychain::SystemStore, &settings, &session);
+    }
+    load_credentials_from_files(&settings, &session).map(|loaded| loaded.credentials)
 }
 
 pub fn save_credentials(
@@ -234,10 +319,33 @@ pub fn save_credentials(
 }
 
 pub fn clear_saved_session() -> bool {
+    let settings = settings_path();
+    let session = cookie_state_path();
+    if cfg!(target_os = "macos") {
+        return clear_saved_session_with(&keychain::SystemStore, &settings, &session);
+    }
     // Full local sign-out: remove both the sealed overlay and the legacy Lua
     // base file so no api_key or session cookie survives.
-    let mut removed = fs::remove_file(cookie_state_path()).is_ok();
-    if fs::remove_file(settings_path()).is_ok() {
+    let mut removed = fs::remove_file(session).is_ok();
+    if fs::remove_file(settings).is_ok() {
+        removed = true;
+    }
+    removed
+}
+
+fn clear_saved_session_with(
+    store: &dyn keychain::KeychainStore,
+    settings: &Path,
+    session: &Path,
+) -> bool {
+    let mut removed = match store.delete() {
+        Ok(removed) => removed,
+        Err(_) => return false,
+    };
+    if fs::remove_file(session).is_ok() {
+        removed = true;
+    }
+    if fs::remove_file(settings).is_ok() {
         removed = true;
     }
     removed
@@ -373,5 +481,227 @@ mod security_tests {
         );
         assert!(parse_settings_literal(r#"{ os.execute("calc") }"#).is_err());
         assert!(parse_settings_literal(r#"{ api_key = "x" .. "y" }"#).is_err());
+    }
+}
+
+#[cfg(test)]
+mod keychain_tests {
+    use super::*;
+    use crate::creds::keychain::test_store::MemoryStore;
+    use serde_json::json;
+
+    fn test_key(suffix: &str) -> String {
+        format!("wrk-{suffix}")
+    }
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("weread-creds-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    fn write_legacy_files(root: &Path) -> (PathBuf, PathBuf) {
+        let settings = root.join("weread-live-settings.lua");
+        let session = root.join("session-cookies.json");
+        fs::write(
+            &settings,
+            "-- legacy test\nreturn {\n  api_key = \"wrk-legacy-test-key\",\n  cookies = { [\"wr_skey\"] = \"base-skey\" },\n  wr_ticket = \"base-ticket\",\n  wr_wrpa = \"base-wrpa\",\n}\n",
+        )
+        .unwrap();
+        let legacy_session = json!({
+            "cookies": {"wr_skey": "session-skey", "wr_vid": "vid"},
+            "api_key": "ignored",
+            "wr_ticket": "session-ticket",
+            "wr_wrpa": "",
+            "account": {"name": "测试账号", "user_vid": "123"}
+        });
+        save_session_payload(&legacy_session, Some(&session)).unwrap();
+        (settings, session)
+    }
+
+    #[test]
+    fn credentials_from_keychain_payload_are_validated() {
+        let payload = json!({
+            "cookies": {"wr_skey": "s", "extra": "e"},
+            "api_key": test_key("keychain-test-key"),
+            "wr_ticket": "ticket",
+            "wr_wrpa": "wrpa",
+            "account": {"name": "测试账号"}
+        });
+        let map = keychain::parse_session_value(&payload).unwrap();
+        let credentials = credentials_from_payload(&map);
+        assert_eq!(credentials.api_key, "wrk-keychain-test-key");
+        assert_eq!(
+            credentials.cookies.get("wr_skey").map(String::as_str),
+            Some("s")
+        );
+        assert_eq!(credentials.wr_ticket, "ticket");
+        assert_eq!(credentials.wr_wrpa, "wrpa");
+        assert!(credentials_usable(&credentials));
+    }
+
+    #[test]
+    fn keychain_session_payload_store_roundtrips_and_rejects_corruption() {
+        let store = MemoryStore::new(None);
+        let payload = json!({
+            "cookies": {"wr_skey": "s"},
+            "api_key": test_key("keychain-test-key"),
+            "wr_ticket": "",
+            "wr_wrpa": ""
+        });
+        save_payload_to_store(&store, &payload).unwrap();
+        let loaded = load_payload_from_store(&store);
+        assert_eq!(loaded["cookies"]["wr_skey"], json!("s"));
+        assert_eq!(loaded["api_key"], json!("wrk-keychain-test-key"));
+        let corrupt = MemoryStore::new(Some(b"not json".to_vec()));
+        assert_eq!(load_payload_from_store(&corrupt), json!({}));
+        let bad_cookie = MemoryStore::new(Some(br#"{"cookies":{"wr_skey":7}}"#.to_vec()));
+        assert_eq!(load_payload_from_store(&bad_cookie), json!({}));
+    }
+
+    #[test]
+    fn keychain_credentials_take_priority_over_legacy_files() {
+        let root = temp_root("priority");
+        let (settings, session) = write_legacy_files(&root);
+        let payload = json!({
+            "cookies": {"wr_skey": "kc-skey", "wr_vid": "kc-vid"},
+            "api_key": test_key("keychain-test-key"),
+            "wr_ticket": "kc-ticket",
+            "wr_wrpa": "kc-wrpa"
+        });
+        let store = MemoryStore::new(Some(serde_json::to_vec(&payload).unwrap()));
+        let credentials = load_credentials_from_store(&store, &settings, &session).unwrap();
+        assert_eq!(credentials.api_key, "wrk-keychain-test-key");
+        assert_eq!(
+            credentials.cookies.get("wr_skey").map(String::as_str),
+            Some("kc-skey")
+        );
+        assert_eq!(
+            credentials.cookies.get("wr_vid").map(String::as_str),
+            Some("kc-vid")
+        );
+        assert_eq!(credentials.wr_ticket, "kc-ticket");
+        assert_eq!(credentials.wr_wrpa, "kc-wrpa");
+        assert!(settings.exists());
+        assert!(session.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn legacy_credentials_migrate_to_keychain_store() {
+        let root = temp_root("migrate");
+        let (settings, session) = write_legacy_files(&root);
+        let store = MemoryStore::new(None);
+        let credentials = load_credentials_from_store(&store, &settings, &session).unwrap();
+        assert_eq!(credentials.api_key, "wrk-legacy-test-key");
+        assert_eq!(
+            credentials.cookies.get("wr_skey").map(String::as_str),
+            Some("session-skey")
+        );
+        assert_eq!(
+            credentials.cookies.get("wr_vid").map(String::as_str),
+            Some("vid")
+        );
+        assert_eq!(credentials.wr_ticket, "session-ticket");
+        assert_eq!(credentials.wr_wrpa, "base-wrpa");
+
+        let stored = keychain::parse_session_payload(&store.data().unwrap()).unwrap();
+        assert_eq!(stored["api_key"], json!("wrk-legacy-test-key"));
+        assert_eq!(stored["cookies"]["wr_skey"], json!("session-skey"));
+        assert_eq!(stored["wr_ticket"], json!("session-ticket"));
+        assert_eq!(stored["wr_wrpa"], json!("base-wrpa"));
+        assert_eq!(stored["account"]["name"], json!("测试账号"));
+        assert!(!settings.exists());
+        assert!(!session.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn corrupt_keychain_item_is_replaced_by_migration() {
+        let root = temp_root("migrate-corrupt");
+        let (settings, session) = write_legacy_files(&root);
+        let store = MemoryStore::new(Some(b"not json".to_vec()));
+        let credentials = load_credentials_from_store(&store, &settings, &session).unwrap();
+        assert_eq!(credentials.api_key, "wrk-legacy-test-key");
+        assert!(keychain::parse_session_payload(&store.data().unwrap()).is_some());
+        assert!(!settings.exists());
+        assert!(!session.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn legacy_migration_failure_preserves_plaintext_files() {
+        let root = temp_root("migrate-fail");
+        let (settings, session) = write_legacy_files(&root);
+        let settings_before = fs::read(&settings).unwrap();
+        let session_before = fs::read(&session).unwrap();
+        let store = MemoryStore::new(None);
+        store.set_failures(false, true, false);
+        let error = load_credentials_from_store(&store, &settings, &session).unwrap_err();
+        assert!(error.contains("macOS Keychain"), "{error}");
+        assert_eq!(fs::read(&settings).unwrap(), settings_before);
+        assert_eq!(fs::read(&session).unwrap(), session_before);
+        assert!(store.data().is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn keychain_read_error_is_not_masked_by_legacy_migration() {
+        let root = temp_root("read-fail");
+        let (settings, session) = write_legacy_files(&root);
+        let store = MemoryStore::new(None);
+        store.set_failures(true, false, false);
+        let error = load_credentials_from_store(&store, &settings, &session).unwrap_err();
+        assert!(error.contains("macOS Keychain"), "{error}");
+        assert!(settings.exists());
+        assert!(session.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn legacy_migration_does_not_consume_unusable_files() {
+        let root = temp_root("migrate-invalid");
+        let settings = root.join("weread-live-settings.lua");
+        let session = root.join("session-cookies.json");
+        fs::write(
+            &settings,
+            "-- incomplete\nreturn {\n  api_key = \"wrk-legacy-test-key\",\n  cookies = {},\n}\n",
+        )
+        .unwrap();
+        let before = fs::read(&settings).unwrap();
+        let store = MemoryStore::new(None);
+        let error = load_credentials_from_store(&store, &settings, &session).unwrap_err();
+        assert_eq!(
+            error,
+            "Private credentials need an API key and WeRead session"
+        );
+        assert_eq!(fs::read(&settings).unwrap(), before);
+        assert!(store.data().is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn clear_saved_session_removes_keychain_and_legacy_files() {
+        let root = temp_root("clear");
+        let (settings, session) = write_legacy_files(&root);
+        let store = MemoryStore::new(Some(b"{\"cookies\":{}}".to_vec()));
+        assert!(clear_saved_session_with(&store, &settings, &session));
+        assert!(store.data().is_none());
+        assert!(!settings.exists());
+        assert!(!session.exists());
+        assert!(!clear_saved_session_with(&store, &settings, &session));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn clear_saved_session_reports_keychain_delete_failure() {
+        let root = temp_root("clear-fail");
+        let (settings, session) = write_legacy_files(&root);
+        let store = MemoryStore::new(Some(b"{\"cookies\":{}}".to_vec()));
+        store.set_failures(false, false, true);
+        assert!(!clear_saved_session_with(&store, &settings, &session));
+        assert!(store.data().is_some());
+        let _ = fs::remove_dir_all(&root);
     }
 }
