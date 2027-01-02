@@ -22,6 +22,11 @@ pub fn private_dir() -> PathBuf {
     platform::private_dir()
 }
 
+/// macOS 默认数据目录使用系统钥匙串；WEREAD_PRIVATE 或非 macOS 走文件。
+pub fn macos_keychain_enabled() -> bool {
+    platform::macos_keychain_enabled()
+}
+
 pub fn default_output_dir() -> PathBuf {
     private_dir().join("exports")
 }
@@ -145,6 +150,7 @@ fn instance_lock_path(key: &str) -> PathBuf {
 // flock 锁随打开的文件描述存活；首实例把 File 保存在静态表中直到进程退出。
 #[cfg(target_os = "macos")]
 fn acquire_instance_lock(path: &Path) -> std::io::Result<Option<fs::File>> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     use std::os::unix::io::AsRawFd;
     #[link(name = "System")]
     extern "C" {
@@ -153,15 +159,29 @@ fn acquire_instance_lock(path: &Path) -> std::io::Result<Option<fs::File>> {
     const LOCK_EX: i32 = 2;
     const LOCK_NB: i32 = 4;
     const EWOULDBLOCK: i32 = 35;
+    // O_NOFOLLOW：拒绝被预置成符号链接的锁文件。
+    const O_NOFOLLOW: i32 = 0x0100;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
+        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+    }
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if !meta.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "instance lock path is not a regular file",
+            ));
+        }
     }
     let file = fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
+        .mode(0o600)
+        .custom_flags(O_NOFOLLOW)
         .open(path)?;
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
     if unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) } == 0 {
         return Ok(Some(file));
     }

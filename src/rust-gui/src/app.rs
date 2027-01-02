@@ -430,11 +430,14 @@ impl App {
 
     fn refresh_credentials(&mut self) {
         self.invalidate_account_view();
-        let settings_path = settings::settings_path();
-        self.creds_ok = settings::credentials_usable(&settings_path);
-        self.has_api_key = settings::has_api_key(&settings_path);
-        self.has_session = settings::has_saved_session();
-        self.account_name = settings::account_name();
+        let snapshot = settings::credential_snapshot();
+        self.creds_ok = snapshot.creds_ok;
+        self.has_api_key = snapshot.has_api_key;
+        self.has_session = snapshot.has_session;
+        self.account_name = snapshot.account_name;
+        if !snapshot.error.is_empty() {
+            self.set_status(format!("读取本机登录凭证失败：{}", snapshot.error));
+        }
         // Do not copy the stored api_key into UI state on every refresh.
     }
 
@@ -943,17 +946,31 @@ impl App {
     }
 
     /// macOS：处理菜单栏/Dock 事件、关闭按钮隐藏与 Dock 图标明暗切换。
-    /// 隐藏窗口时 eframe 只调用 `logic`，所以 `logic` 与 `paint` 都走这个幂等入口。
+    /// 只在 `logic` 调用：窗口隐藏时 eframe 仍会周期性调用它。
     #[cfg(target_os = "macos")]
     fn poll_macos_shell(&mut self, ctx: &egui::Context) {
         let mut open_dir = false;
         let mut open_releases = false;
+        let minimized = ctx.input(|input| input.viewport().minimized == Some(true));
+        let mut restore_window = false;
         if let Some(shell) = self.macos_shell.as_mut() {
+            let hidden = shell.state().hidden();
             for command in shell.drain_commands() {
                 match command {
                     macos_shell::ShellCommand::OpenDownloadDir => open_dir = true,
                     macos_shell::ShellCommand::OpenReleases => open_releases = true,
-                    other => shell.state_mut().apply(other),
+                    other => {
+                        let resolved = macos_shell::resolve_command(other, hidden, minimized);
+                        shell.state_mut().apply(resolved);
+                        if matches!(
+                            resolved,
+                            macos_shell::ShellCommand::ShowWindow
+                                | macos_shell::ShellCommand::ToggleWindow
+                        ) && !shell.state().hidden()
+                        {
+                            restore_window = true;
+                        }
+                    }
                 }
             }
             let close_requested = ctx.input(|input| input.viewport().close_requested());
@@ -965,7 +982,7 @@ impl App {
                 if let Some(visible) = state.take_visibility_command() {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(visible));
                     if visible {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                        restore_window = true;
                     }
                     ctx.request_repaint();
                 }
@@ -973,6 +990,12 @@ impl App {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     ctx.request_repaint();
                 }
+            }
+            if restore_window {
+                // winit 的 Visible(true)/Focus 不会把已最小化的窗口从 Dock 还原。
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                ctx.request_repaint();
             }
             shell.poll(ctx);
         }
@@ -984,16 +1007,19 @@ impl App {
         }
     }
 
+    /// 无界面也能推进的后台工作：窗口隐藏到菜单栏时 eframe 只调用 `logic`。
+    fn tick(&mut self, ctx: &egui::Context) {
+        self.exports.poll();
+        self.try_start_export(ctx);
+        self.history.poll();
+        self.drain_events(ctx);
+        self.maybe_periodic_auth_check(ctx);
+        self.start_local_reads(ctx);
+    }
+
     /// 渲染一帧界面。eframe 主程序与离屏截图工具共用这条路径，保证截图与正式界面一致。
     pub fn paint(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        #[cfg(target_os = "macos")]
-        self.poll_macos_shell(&ctx);
-        self.exports.poll();
-        self.try_start_export(&ctx);
-        self.history.poll();
-        self.drain_events(&ctx);
-        self.maybe_periodic_auth_check(&ctx);
         let modal_open = !matches!(self.modal, Modal::None);
         if !modal_open {
             self.shortcuts(&ctx);
@@ -1099,15 +1125,15 @@ impl App {
                 }
             });
         self.show_modals(&ctx);
-        self.start_local_reads(&ctx);
     }
 }
 
 impl eframe::App for App {
-    #[cfg(target_os = "macos")]
+    /// eframe 在窗口可见时依次调用 `logic` 和 `ui`，隐藏或最小化时只调用 `logic`。
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // 窗口隐藏到菜单栏时 eframe 不跑 UI pass，只调用 logic；托盘/菜单事件在这里生效。
+        #[cfg(target_os = "macos")]
         self.poll_macos_shell(ctx);
+        self.tick(ctx);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -1474,7 +1500,11 @@ pub fn open_url(url: &str) {
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = std::process::Command::new("open").arg(url).status();
+        if let Ok(mut child) = std::process::Command::new("/usr/bin/open").arg(url).spawn() {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
     }
     #[cfg(all(not(windows), not(target_os = "macos")))]
     {
@@ -1493,7 +1523,10 @@ pub fn reveal_dir(path: &Path) {
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = std::process::Command::new("open").arg(path).spawn();
+        let _ = prepare_output_dir(path);
+        let _ = std::process::Command::new("/usr/bin/open")
+            .arg(path)
+            .spawn();
     }
     #[cfg(all(not(windows), not(target_os = "macos")))]
     {
@@ -1546,7 +1579,7 @@ pub fn reveal_in_explorer(file: Option<&Path>, fallback_dir: &Path) {
     {
         if let Some(f) = file {
             if f.is_file() {
-                let mut cmd = std::process::Command::new("open");
+                let mut cmd = std::process::Command::new("/usr/bin/open");
                 cmd.arg("-R").arg(f);
                 if cmd.spawn().is_ok() {
                     return;

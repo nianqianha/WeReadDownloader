@@ -37,7 +37,7 @@ impl App {
                 ui.add_space(8.0);
                 let resp = ui.add(
                     egui::TextEdit::singleline(&mut self.output_dir_input)
-                        .hint_text("例如 D:\\WeReadExport")
+                        .hint_text(if cfg!(target_os = "macos") { "例如 /Users/Shared/WeReadExport" } else { "例如 D:\\WeReadExport" })
                         .desired_width(ui.available_width().min(520.0)),
                 );
                 if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
@@ -136,7 +136,11 @@ impl App {
                 ui.add_space(8.0);
                 let resp = ui.add(
                     egui::TextEdit::singleline(&mut self.history_path_input)
-                        .hint_text("例如 D:\\history-export.json")
+                        .hint_text(if cfg!(target_os = "macos") {
+                            "例如 /Users/Shared/history-export.json"
+                        } else {
+                            "例如 D:\\history-export.json"
+                        })
                         .desired_width(ui.available_width().min(520.0)),
                 );
                 if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {

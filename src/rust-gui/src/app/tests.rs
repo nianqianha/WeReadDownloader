@@ -159,6 +159,7 @@ fn update_dialog_renders_markdown_notes_not_raw() {
 }
 
 fn render_app_frames(app: &mut App, ctx: &egui::Context) -> String {
+    app.tick(ctx);
     let raw = egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(
             egui::pos2(0.0, 0.0),
@@ -194,6 +195,7 @@ fn press_key(app: &mut App, ctx: &egui::Context, key: egui::Key) {
             ..Default::default()
         };
         ctx.run_ui(raw, |ui| app.paint(ui)).textures_delta.clear();
+        app.tick(ctx);
     }
 }
 
@@ -825,4 +827,23 @@ fn unfinished_search_keeps_partial_results_and_retry() {
     assert_eq!(app.results.len(), 1);
     let text = render_app_frames(&mut app, &ctx);
     assert!(text.contains("前一条有效结果") && text.contains("重新搜索"));
+}
+
+// 窗口隐藏到菜单栏后 eframe 不再调用 paint/ui，只能靠 App::logic 里的 tick 推进事件和队列。
+#[test]
+fn background_tick_processes_worker_events_without_any_ui_frame() {
+    let ctx = egui::Context::default();
+    let mut app = App::demo_app(&ctx, Page::Workshop);
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.rx = rx;
+    app.update_downloading = true;
+    tx.send(Event::SetupDownloaded {
+        path: None,
+        version: "1.0.14".into(),
+        sha256: String::new(),
+    })
+    .unwrap();
+    app.tick(&ctx);
+    assert!(!app.update_downloading);
+    assert!(matches!(app.modal, Modal::Notice { .. }));
 }

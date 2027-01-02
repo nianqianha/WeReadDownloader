@@ -235,42 +235,14 @@ impl WeRead {
         if changed.is_empty() {
             return;
         }
-        let prev = creds::load_session_payload(None);
-        let prev_obj = prev.as_object();
-        let prev_cookies = prev_obj
-            .and_then(|o| o.get("cookies"))
-            .and_then(|c| c.as_object());
-        let mut merged_cookies: BTreeMap<String, String> = BTreeMap::new();
-        if let Some(m) = prev_cookies {
-            for (k, v) in m {
-                merged_cookies.insert(k.clone(), str_of(v));
-            }
-        }
-        for (k, v) in &changed {
-            merged_cookies.insert(k.clone(), v.clone());
-        }
-        let prev_str = |key: &str| -> String {
-            prev_obj
-                .and_then(|o| o.get(key))
-                .map(str_of)
-                .unwrap_or_default()
-        };
-        let api_key = prev_str("api_key");
-        let wr_ticket = if !self.wr_ticket.is_empty() {
-            self.wr_ticket.clone()
-        } else {
-            prev_str("wr_ticket")
-        };
-        let wr_wrpa = if !self.wr_wrpa.is_empty() {
-            self.wr_wrpa.clone()
-        } else {
-            prev_str("wr_wrpa")
-        };
-        let account = prev_obj
-            .and_then(|o| o.get("account"))
-            .cloned()
-            .filter(|v| v.is_object());
-        if creds::save_credentials(&merged_cookies, &api_key, &wr_ticket, &wr_wrpa, account).is_ok()
+        if creds::persist_cookie_refresh(
+            &self.api_key,
+            &self.wr_ticket,
+            &self.wr_wrpa,
+            &current,
+            &changed,
+        )
+        .is_ok()
         {
             for (k, v) in changed {
                 self.initial_cookies.insert(k, v);

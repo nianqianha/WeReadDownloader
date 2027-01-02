@@ -35,6 +35,15 @@ pub fn menu_command(id: &str) -> Option<ShellCommand> {
     }
 }
 
+/// 窗口已最小化到 Dock（没有隐藏）时，点菜单栏图标应当恢复窗口而不是先隐藏。
+pub fn resolve_command(command: ShellCommand, hidden: bool, minimized: bool) -> ShellCommand {
+    if matches!(command, ShellCommand::ToggleWindow) && minimized && !hidden {
+        ShellCommand::ShowWindow
+    } else {
+        command
+    }
+}
+
 /// 主窗口可见性与退出流程的唯一状态机。
 ///
 /// 关闭按钮只把窗口隐藏到菜单栏；只有菜单里的“退出”才设置退出标记并真正关闭。
@@ -128,6 +137,12 @@ mod platform {
     use objc2::rc::Retained;
     use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, Sel};
     use objc2::{ffi, sel, AllocAnyThread, MainThreadMarker};
+
+    // Apple 的 BOOL 在 arm64 上是 C99 bool（编码 B），在 x86_64 上是 signed char（编码 c）。
+    #[cfg(target_arch = "aarch64")]
+    const REOPEN_TYPE_ENCODING: &std::ffi::CStr = c"B@:@B";
+    #[cfg(target_arch = "x86_64")]
+    const REOPEN_TYPE_ENCODING: &std::ffi::CStr = c"c@:@c";
     use objc2_app_kit::{NSApplication, NSImage};
     use objc2_foundation::{ns_string, NSArray, NSData, NSString};
     use std::sync::{Arc, Mutex, OnceLock};
@@ -228,6 +243,10 @@ mod platform {
             &mut self.state
         }
 
+        pub fn state(&self) -> &ShellState {
+            &self.state
+        }
+
         pub fn drain_commands(&self) -> Vec<ShellCommand> {
             self.signal.drain()
         }
@@ -249,9 +268,8 @@ mod platform {
                     self.refresh_appearance(&app);
                 }
             }
-            if !self.state.hidden() {
-                ctx.request_repaint_after(APPEARANCE_CHECK_INTERVAL);
-            }
+            // 隐藏到菜单栏时也继续定时检查外观，Dock 图标才能跟随系统明暗切换。
+            ctx.request_repaint_after(APPEARANCE_CHECK_INTERVAL);
         }
 
         fn refresh_appearance(&mut self, app: &NSApplication) {
@@ -301,7 +319,7 @@ mod platform {
                     cls as *const AnyClass as *mut AnyClass,
                     selector,
                     imp,
-                    c"c@:@c".as_ptr(),
+                    REOPEN_TYPE_ENCODING.as_ptr(),
                 );
                 self.reopen_installed = added.as_bool();
             }
@@ -496,6 +514,26 @@ mod tests {
         assert!(!state.hidden());
         assert_eq!(state.take_visibility_command(), Some(true));
         assert!(!state.quit_requested());
+    }
+
+    #[test]
+    fn minimized_window_toggle_restores_instead_of_hiding() {
+        assert_eq!(
+            resolve_command(ShellCommand::ToggleWindow, false, true),
+            ShellCommand::ShowWindow
+        );
+        assert_eq!(
+            resolve_command(ShellCommand::ToggleWindow, true, true),
+            ShellCommand::ToggleWindow
+        );
+        assert_eq!(
+            resolve_command(ShellCommand::ToggleWindow, false, false),
+            ShellCommand::ToggleWindow
+        );
+        assert_eq!(
+            resolve_command(ShellCommand::Quit, false, true),
+            ShellCommand::Quit
+        );
     }
 
     #[test]

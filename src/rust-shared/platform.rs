@@ -42,6 +42,19 @@ pub fn private_dir() -> PathBuf {
     )
 }
 
+/// macOS 默认使用系统 Keychain 保存凭据；设置 WEREAD_PRIVATE 进入隔离测试目录时改用文件，
+/// 避免调试或测试读写日常登录项。
+pub fn macos_keychain_enabled_for(weread_private: Option<&str>, macos: bool) -> bool {
+    macos && weread_private.is_none_or(|v| v.trim().is_empty())
+}
+
+pub fn macos_keychain_enabled() -> bool {
+    macos_keychain_enabled_for(
+        std::env::var("WEREAD_PRIVATE").ok().as_deref(),
+        cfg!(target_os = "macos"),
+    )
+}
+
 /// Worker 可执行文件名：Windows 为 WeReadWorker.exe，macOS 为 WeReadWorker。
 pub const fn worker_file_name(macos: bool) -> &'static str {
     if macos {
@@ -196,5 +209,14 @@ mod tests {
     fn output_dir_hint_names_platform_example() {
         assert!(output_dir_hint(false).contains("D:\\WeReadExport"));
         assert!(output_dir_hint(true).contains("/Users/Shared/WeReadExport"));
+    }
+
+    #[test]
+    fn keychain_is_disabled_for_isolated_private_dirs() {
+        assert!(macos_keychain_enabled_for(None, true));
+        assert!(macos_keychain_enabled_for(Some("  "), true));
+        assert!(!macos_keychain_enabled_for(Some("/tmp/test"), true));
+        assert!(!macos_keychain_enabled_for(None, false));
+        assert!(!macos_keychain_enabled_for(Some("/tmp/test"), false));
     }
 }
